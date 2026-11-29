@@ -3594,7 +3594,8 @@ summary .lb-id-btn[data-facwatch].lb-watch-on:hover{color:#fbbf24}   /* v4681：
 .lb-km-pclr:hover{color:#fca5a5}   /* v5263 */
 /* v5220：按键反查视图 + 行高亮闪现 */
 /* v5308（用户口径「按按键的手风琴标题栏底色为啥没对齐按动作」）：逐项对齐 .lb-km-ghead td —— 底色 #1e1e29 / 内边距 8px 8px 7px 8px / box-shadow 分隔线 / bold / 首组去线 */
-.lb-km-kv-ghead{padding:8px 8px 7px 8px;background:#1e1e29;color:#b9b9cc;font-size:12.5px;cursor:pointer;border-top:none;box-shadow:inset 0 1px 0 #32323f;user-select:none;font-weight:bold}   /* v5306：按按键支持手风琴折叠 */
+.lb-km-kv-ghead{padding:8px 8px 7px 8px;background:#1e1e29;color:#b9b9cc;font-size:12.5px;cursor:pointer;border-top:none;box-shadow:inset 0 1px 0 #32323f;user-select:none;font-weight:bold;display:flex;align-items:center;gap:6px}   /* v5306：按按键支持手风琴折叠；v7127：加组图标（flex 对齐） */
+.lb-km-gico{font-size:14px;line-height:1;opacity:.9;flex:0 0 auto}   /* v7127：组标题代表图标 */
 .lb-km-kv-ghead:first-child{box-shadow:none}   /* v5308：与 tr.lb-km-ghead:first-child td 同口径 */
 .lb-km-kv-ghead.on{background:#2c2c3e;color:#e8e8f2}   /* v5306：展开组高亮，与 .lb-km-ghead.on 同口径（v5241） */
 .lb-km-kv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:6px;padding:8px 0}   /* v5230：92→116；v5267 116→128，容纳「一行一功能」布局；v5309（用户口径）：左右 padding 清 0，卡片贴容器左右边缘 */
@@ -4334,3 +4335,89 @@ summary .lb-id-btn[data-facwatch].lb-watch-on:hover{color:#fbbf24}   /* v4681：
    二级 TAB 条右端的「更新于 xxx」：margin-left:auto 推到最右，样式与顶部条 meta 一致。 */
 #lbNews .lb-news-sub .lb-news-sub-meta{margin-left:auto;font-size:10.5px;color:#6b7280;
   white-space:nowrap;font-variant-numeric:tabular-nums;padding:0 2px;line-height:1.2}
+
+/* ===== v7071：按按键「模拟视图」（只读浮层）—— 独立命名空间，不改动原有样式 ===== */
+.lb-kmsim-entry{display:inline-flex;align-items:center;gap:3px;margin-left:8px;font-size:11px;line-height:15px;
+  color:#7d7d90;border:1px dashed #3a3a4a;border-radius:5px;padding:0 6px;cursor:pointer;vertical-align:middle}
+.lb-kmsim-entry:hover{color:#a78bfa;border-color:#7c5cd6}
+.lb-kmsim{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;overflow-y:auto;z-index:100000;
+  background:rgba(0,0,0,.9);padding:80px 20px 20px;display:none}
+.lb-kmsim.on{display:block}
+/* v7086：移动端真横屏 —— 整块 .lb-kmsim-wrap 按「横屏尺寸」重新布局（宽=视口高、高=视口宽）后再 -90° 旋转，
+   而不是只转里面的图（旧写法 .lb-kmsim.rot>div>div{rotate(90deg)} 容器宽高没换，看起来仍是竖屏）。
+   用户指定方向：内容逆时针 -90°（手机向右躺看）。 */
+.lb-kmsim-wrap{position:relative;display:flex;flex-direction:column;min-height:100%}
+/* v7093（用户口径「非移动端手柄位置不对」）：非横屏时 stage 原按 aspect-ratio:2/1 定高
+   （宽 1024 → 高 512），夹在标题与底部之间 ⇒ 图顶在上面、下面空一大片。
+   改：中间层 flex:1 吃掉剩余高度，stage 撑满它，canvas 依旧在 stage 内居中 ⇒ 图居中且更大。
+   （横屏 .lb-kmsim.rot 的同类规则特异性更高，不受影响） */
+.lb-kmsim-wrap>div:nth-child(2){flex:1 1 auto;min-height:0;width:100%}
+/* v7094（实测根因）：该层带 margin:0 auto，flex 里左右 auto 外边距会**取消 stretch** ⇒ 按内容收缩；
+   里面 .lb-kmsim-stage 是 width:100%（父宽未知）⇒ 也 0 ⇒ 整条链塌成 0 宽，
+   于是面板 width:36% 变成 0+padding=21px（"缩成一个点"）。这里显式 width:100% 兜住。 */
+.lb-kmsim.rot{overflow:hidden;padding:0}
+.lb-kmsim.rot>.lb-kmsim-wrap{position:absolute;top:50%;left:50%;
+  width:100vh;height:100vw;                       /* 旧浏览器兜底 */
+  width:100dvh;height:100dvw;
+  min-height:0;padding:0;                 /* v7088：内边距归零，手柄吃满可用区 */
+  transform:translate(-50%,-50%) rotate(-90deg);transform-origin:center center}
+/* v7088（用户口径「手柄尽量大，但别被遮住」）：横屏下标题不再占布局，降级成角落小字浮层，
+   这样手柄不再被标题那条挤掉宽度；按钮则在下方贴屏幕侧边，落在手柄左右空白带里。 */
+.lb-kmsim.rot .lb-kmsim-wrap>div:first-child{position:absolute;left:6px;top:4px;margin:0!important;
+  font-size:10px!important;line-height:1.2;text-align:left!important;opacity:.55;z-index:5;pointer-events:none}
+/* v7091（用户口径「关闭按钮放回原位」）：撤销 v7089 的「移到上边」，回到 wrap 底部居中
+   —— 横屏 -90° 后 wrap 底部 = 屏幕右侧，即 v7088 的位置；手柄区恢复占满整个 wrap。 */
+.lb-kmsim.rot .lb-kmsim-foot{position:absolute!important;top:auto!important;bottom:0!important;height:auto;z-index:40}
+.lb-kmsim.rot .lb-kmsim-wrap>div:nth-child(2){position:relative;left:auto;right:auto;top:auto;bottom:auto;
+  flex:1 1 auto;min-height:0;max-width:none;width:100%;margin:0!important}
+/* v7087：舞台的父层是普通 div（不是 flex 容器），flex:1 对它无效 ⇒ height:auto 会塌成 0。
+   ⇒ 父层设为 flex 项撑满，舞台用 absolute 填满父层（尺寸由父层决定，draw 才量得到真实宽高）。 */
+.lb-kmsim.rot .lb-kmsim-wrap>div:nth-child(2){flex:1 1 auto;min-height:0;max-width:none;margin:0!important}
+.lb-kmsim.rot .lb-kmsim-stage{position:absolute;left:0;top:0;right:0;bottom:0;
+  width:auto;height:auto;max-width:none;aspect-ratio:auto}
+.lb-kmsim-stage{position:absolute;left:0;top:0;right:0;bottom:0;width:auto;height:auto;
+  aspect-ratio:auto;overflow:visible}
+/* v7095（实测）：height:100% 对「被 flex 撑高的父层」解析为 0 ⇒ stage 高 0、
+   canvas 停在旧位置、面板被 max-height:calc(100% - 20px) 压成 21px。
+   改绝对定位填满父层（父层 inline 已 position:relative），尺寸随父层走。 */
+.lb-kmsim-canvas{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}
+.lb-kmsim-sil{display:block;color:#3d3d4a;line-height:1}
+.lb-kmsim-hs{position:absolute;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;cursor:pointer;color:#d2d2e0}
+.lb-kmsim-hs:hover{color:#a78bfa}
+.lb-kmsim-hs.lb-kmsim-empty{opacity:.35}
+/* v7100（用户口径「在模拟视图 实体键傍边 要标出 改的 功能列表」）：只读标注，不参与任何键位写入 */
+.lb-kmsim-tags{position:absolute;display:flex;flex-direction:column;gap:2px;align-items:flex-start;z-index:6;pointer-events:none}   /* v7101：left/top = 左上角（去掉 translateY），宽度由 JS 写入 inline width ⇒ 碰撞计算尺寸 == 实际尺寸 */
+/* v7103（用户口径「看不出和实体键的归属」「标签要尽量简洁」）：引线 + 极简标签 */
+.lb-kmsim-leads{position:absolute;left:0;top:0;pointer-events:none;z-index:2;overflow:visible}
+.lb-kmsim-leads polyline{stroke:rgba(150,124,235,.4);stroke-width:1;fill:none;stroke-linejoin:round;stroke-linecap:round}
+.lb-kmsim-leads circle{fill:rgba(160,136,240,.6)}
+.lb-kmsim-tags.right{align-items:flex-end}
+.lb-kmsim-tag{display:inline-flex;align-items:center;gap:3px;max-width:100%;padding:0 var(--kmsim-pad,4px);border-radius:3px;background:rgba(34,30,48,.76);color:#cbc4e2;font-size:var(--kmsim-fz,10px);line-height:var(--kmsim-lh,15px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lb-kmsim-tag .lbk{font-size:calc(var(--kmsim-fz,10px) * 1.05);line-height:1}
+.lb-kmsim-tag.more{background:rgba(58,47,85,.82);color:#a89dd6}
+.lb-kmsim-panel{position:absolute;right:10px;top:10px;width:min(300px,36%);max-height:calc(100% - 20px);overflow:auto;
+  background:#1a1a24f2;border:1px solid #33333f;border-radius:10px;padding:10px;display:none;z-index:20}
+.lb-kmsim-panel.show{display:block}
+.lb-kmsim-panel h3{margin:0 0 6px;font-size:12.5px;color:#a78bfa;display:flex;align-items:center;gap:6px}
+.lb-kmsim-row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:6px;background:#20202b;margin-bottom:4px;font-size:12px;cursor:pointer}
+.lb-kmsim-row:hover{background:#2a2340}
+.lb-kmsim-row .fill{flex:1 1 auto}
+.lb-kmsim-row.chg{background:#3a2f55;border:1px solid #4a3f6e;box-shadow:inset 0 -2px 0 #2a2140}
+.lb-kmsim-row.chg span,.lb-kmsim-row.chg .lb-kmsim-rk{color:#fff}
+.lb-kmsim-rk{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;color:#c9c9d6}
+.lb-kmsim-x{position:absolute;right:14px;top:12px;width:34px;height:34px;border-radius:8px;border:1px solid #333;background:#15151f;color:#999;
+  display:flex;align-items:center;justify-content:center;font-size:18px;cursor:pointer;z-index:30}
+.lb-kmsim-x:hover{color:#fff;border-color:#a78bfa}
+.lb-kmsim-hint{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);font-size:11px;color:#6b6b7d;
+  border:1px dashed #333342;border-radius:5px;padding:2px 8px;white-space:nowrap}
+
+/* v7072：模拟视图入口改为子 TAB（复用 .lb-km-tab）；底图改 canvas 绘制 */
+#lbKmsimSilc{display:block}
+
+/* v7079：模拟视图「其他键位」区（未上图的键一个不丢） */
+.lb-kmsim-extra{position:absolute;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;align-items:center;gap:6px;
+  padding:4px 6px;background:rgba(0,0,0,.45);border-radius:8px;max-height:34%;overflow:auto}
+.lb-kmsim-extra-h{font-size:11px;color:#8a8a9c;margin-right:2px}
+.lb-kmsim-xk{display:inline-flex;align-items:center;justify-content:center;cursor:pointer;color:#d2d2e0}
+.lb-kmsim-xk:hover{color:#a78bfa}
+.lb-kmsim-xk.empty{opacity:.4}

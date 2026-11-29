@@ -498,10 +498,10 @@ var LB_KEYMAP_ACTIONS = [
   {g:'移动', id:'dive_sustain', zh:'持续下潜',      zhPad:'持续下潜',        pad:{k:['xbox_stick_r_press'], hold:1}, kbm:{k:['keyboard_c'], hold:1},  note:'水中 · R3 长按'},   // v5359：同上，长按与 prone 同款
   {g:'移动', id:'sprint',    zh:'跑步', zhPad:'跑步',            pad:'xbox_stick_l_press',               kbm:'keyboard_shift_left',            note:''},
   {g:'移动', id:'walk',      zh:'缓慢行走',        pad:null,                               kbm:'keyboard_alt_left',              note:'手柄推杆幅度'},   // v5280 新增
-  {g:'移动', id:'move_fwd',  zh:'向前',            zhPad:'向前', pad:{k:['xbox_stick_l_vertical']},      kbm:'keyboard_w',                note:'左摇杆 上下'},   // v5352：挂左摇杆上下；v5356：手柄叫法各自独立，不合并（一个功能一行）
-  {g:'移动', id:'move_back', zh:'向后',            zhPad:'向后', pad:{k:['xbox_stick_l_vertical']},      kbm:'keyboard_s',                note:'左摇杆 上下'},   // v5352：挂左摇杆上下；v5356：手柄叫法各自独立，不合并（一个功能一行）
-  {g:'移动', id:'move_left', zh:'向左平移',          zhPad:'向左平移', pad:{k:['xbox_stick_l_horizontal']},    kbm:'keyboard_a',                note:'左摇杆 左右'},   // v5352：挂左摇杆左右；v5356：手柄叫法各自独立，不合并（一个功能一行）
-  {g:'移动', id:'move_right',zh:'向右平移',          zhPad:'向右平移', pad:{k:['xbox_stick_l_horizontal']},    kbm:'keyboard_d',                note:'左摇杆 左右'},   // v5352：挂左摇杆左右；v5356：手柄叫法各自独立，不合并（一个功能一行）
+  {g:'移动', id:'move_fwd', zh:'向前', zhPad:'向前', pad:{k:['xbox_stick_l_up']}, kbm:'keyboard_w', note:'左摇杆 上'}, // v5352：挂左摇杆上下；v7117：拆到单方向 _up
+  {g:'移动', id:'move_back', zh:'向后', zhPad:'向后', pad:{k:['xbox_stick_l_down']}, kbm:'keyboard_s', note:'左摇杆 下'}, // v5352；v7117：拆到单方向 _down
+  {g:'移动', id:'move_left', zh:'向左平移', zhPad:'向左平移', pad:{k:['xbox_stick_l_left']}, kbm:'keyboard_a', note:'左摇杆 左'}, // v5352；v7117：拆到单方向 _left
+  {g:'移动', id:'move_right',zh:'向右平移', zhPad:'向右平移', pad:{k:['xbox_stick_l_right']}, kbm:'keyboard_d', note:'左摇杆 右'}, // v5352；v7117：拆到单方向 _right
   {g:'移动', id:'run_toggle', toggle:1,zh:'跑步',      pad:null,                               kbm:'keyboard_shift_right',            note:'右键 Shift（RightShift）'},   // v5280 权威：RightShift；v5355（用户口径「手柄里 切换跑步 和跑步重复，只保留跑步」）：手柄侧解绑，改由 sprint 独占左摇杆按下
   {g:'移动', id:'auto_run', toggle:1,  zh:'自动奔跑',   pad:null,                               kbm:'',                          note:'键鼠默认未分配'},   // v5289：按权威键鼠截图补条目（该行键值被裁切，按用户口径视为未分配）
   {g:'界面', id:'inventory', zh:'物品栏',          pad:'xbox_button_b',                    kbm:'keyboard_i',                note:''},   // v5283 图校
@@ -592,10 +592,10 @@ var LB_KEYMAP_ACTIONS = [
   {g:'镜头', id:'hud_ext',     zh:'更多HUD信息',  pad:{k:['xbox_button_view'], hold:1},  kbm:'keyboard_h',   note:'键鼠 H；View 长按'},   // v5279：View 长按；v5345 曾解绑给 func_wheel；v5384（用户口径「长按 有2个功能都要保留 是2条」）：恢复 View 长按，与 func_wheel 并存为两条独立记录
   {g:'镜头', id:'func_wheel', zh:'功能转盘', zhPad:'功能转盘', pad:{k:['xbox_button_view'], hold:1}, kbm:'', note:'View 长按', dev:'pad'},   // v5345：View 长按；v5384（用户口径「长按 有2个功能都要保留 是2条」）：与 hud_ext 并存，同为 View 长按两条记录；id 不入 LB_KM_KBSHOT => 键鼠页不新增行
   {g:'镜头', id:'hud_hide', toggle:1,    zh:'HUD',       pad:null,                             kbm:'keyboard_backspace',        note:''},
-  {g:'镜头', id:'turn_left',  zh:'向左转',         pad:{k:['xbox_stick_r_horizontal']},                               kbm:'keyboard_arrow_left',       note:'右摇杆 左右'},   // v5280 新增；v5358：手柄挂右摇杆左右
-  {g:'镜头', id:'turn_right', zh:'向右转',         pad:{k:['xbox_stick_r_horizontal']},                               kbm:'keyboard_arrow_right',      note:'右摇杆 左右'},   // v5280 新增；v5358：手柄挂右摇杆左右
-  {g:'镜头', id:'look_up',    zh:'向上看',         pad:{k:['xbox_stick_r_vertical']},                               kbm:'keyboard_arrow_up',         note:'右摇杆 上下'},   // v5280 新增；v5358：手柄挂右摇杆上下
-  {g:'镜头', id:'look_down',  zh:'向下看',         pad:{k:['xbox_stick_r_vertical']},                               kbm:'keyboard_arrow_down',       note:'右摇杆 上下'},   // v5280 新增；v5358：手柄挂右摇杆上下
+  {g:'镜头', id:'turn_left', zh:'向左转', pad:{k:['xbox_stick_r_left']}, kbm:'keyboard_arrow_left', note:'右摇杆 左'}, // v5280 新增；v5358 挂右摇杆左右；v7117 拆到单方向 _left
+  {g:'镜头', id:'turn_right', zh:'向右转', pad:{k:['xbox_stick_r_right']}, kbm:'keyboard_arrow_right', note:'右摇杆 右'}, // v5280；v5358；v7117 拆到单方向 _right
+  {g:'镜头', id:'look_up', zh:'向上看', pad:{k:['xbox_stick_r_up']}, kbm:'keyboard_arrow_up', note:'右摇杆 上'}, // v5280；v5358 挂右摇杆上下；v7117 拆到单方向 _up
+  {g:'镜头', id:'look_down', zh:'向下看', pad:{k:['xbox_stick_r_down']}, kbm:'keyboard_arrow_down', note:'右摇杆 下'}, // v5280；v5358；v7117 拆到单方向 _down
   {g:'镜头', id:'cam_selfie', toggle:1, zh:'自拍镜头',   pad:null,                               kbm:'keyboard_alt_right',              note:'右 Alt'},   // v5280 新增
   {g:'镜头', id:'nameplate',   zh:'名牌显示距离',   pad:null,                             kbm:'keyboard_end',              note:''}
 ];
