@@ -1,0 +1,42 @@
+{
+    "github.copilot.chat.mcp.servers": {
+        "pylance": {
+            "disabled": true
+        }
+    },
+    "files.watcherExclude": {
+        "**/.venv*/**": true,
+        "**/__pycache__/**": true,
+        "**/*.bak*": true,
+        "**/_thumbs_tmp/**": true,
+        "**/tmp/**": true,
+        "**/node_modules/**": true,
+        "**/.git/objects/**": true
+    },
+    "search.exclude": {
+        "**/.venv*/**": true,
+        "**/__pycache__/**": true,
+        "**/*.bak*": true,
+        "**/_thumbs_tmp/**": true,
+        "**/tmp/**": true,
+        "**/node_modules/**": true
+    },
+    "python.defaultInterpreterPath": "b:\\项目\\Hass ASA Server Monitor\\.venv-1\\Scripts\\python.exe",
+    "python.analysis.exclude": [
+        "**/.venv*/**",
+        "**/__pycache__/**",
+        "**/*.bak*"
+    ],
+    "sshfs.configs": [
+        {
+            "name": "Hass",
+            "host": "whiterober.mycloudnas.com",
+            "port": 25322,
+            "username": "root",
+            "password": "1219Wu1219@",
+            "root": "/config",
+            "agent": false,
+            "readyTimeout": 10000
+        }
+    ]
+}

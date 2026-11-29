@@ -1,0 +1,44 @@
+[
+	{
+		"name": "Copilot",
+		"vendor": "copilot",
+		"settings": {
+			"gpt-5.4-mini": {
+				"reasoningEffort": "high"
+			},
+			"gpt-5.2-codex": {
+				"reasoningEffort": "high"
+			}
+		}
+	},
+	{
+		"name": "Custom Endpoint",
+		"vendor": "customendpoint",
+		"apiKey": "${input:chat.lm.secret.4979ecb3}",
+		"apiType": "responses"
+	},
+	{
+		"name": "DeepSeek",
+		"vendor": "deepseek",
+		"settings": {
+			"deepseek-v4-flash": {
+				"reasoningEffort": "max"
+			},
+			"deepseek-flash": {
+				"reasoningEffort": "max"
+			}
+		}
+	},
+	{
+		"name": "Copilot",
+		"vendor": "agent-host-copilotcli",
+		"settings": {
+			"deepseek/deepseek-v4-flash": {
+				"thinkingLevel": "max"
+			},
+			"deepseek/deepseek-flash": {
+				"thinkingLevel": "max"
+			}
+		}
+	}
+]

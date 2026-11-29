@@ -3040,7 +3040,12 @@ summary .lb-id-btn[data-facwatch].lb-watch-on:hover{color:#fbbf24}   /* v4681：
    · 尺寸对齐服务器控制/服务器更新的 chips（32px 高 + 上下内边距），保证正方形
    · hover 不变色（不再有「能点」的视觉暗示）
    · pointer-events:none 彻底禁点 */
-.lb-taskpanel-overlay .server-tab{height:32px;padding:8px 8px 4px;cursor:default;pointer-events:none}
+/* v7039（用户口径 2026-11-28「服务器 浮窗 地图TAB没有tips」）：
+   `pointer-events:none` 会让鼠标事件**完全穿透** ⇒ 悬停命中不到 .server-tab ⇒
+   既没有自定义 tips，连浏览器原生 title 都不触发。改为 auto：
+   「不可点」由 JS 保证（_ro=true 时 lbSrvCtlChipsHtml 不输出 onclick），
+   hover 视觉仍是不变色（下行 hover 规则已锁定底色）。 */
+.lb-taskpanel-overlay .server-tab{height:32px;padding:8px 8px 4px;cursor:default;pointer-events:auto}
 .lb-taskpanel-overlay .server-tab:hover{background:#1a1a24;border-color:#333}
 .lb-taskpanel-overlay .server-tab.active:hover{background:#7c3aed;border-color:#7c3aed}
 /* v6162（用户口径）：IP 失效由「左上紫点」改为「TAB 1px 紫色内描边」—— 不占空间、不与右上角标打架；

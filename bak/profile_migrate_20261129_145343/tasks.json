@@ -1,0 +1,44 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "同步 Prompt 到所有 Profile",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-Command",
+        "$profiles = @('625a288b', '-168c55f0'); $src = \"$env:APPDATA\\Code\\User\\prompts\\*.prompt.md\"; foreach ($p in $profiles) { $dst = \"$env:APPDATA\\Code\\User\\profiles\\$p\\prompts\"; New-Item -ItemType Directory -Path $dst -Force | Out-Null; Copy-Item $src $dst -Force; Write-Host \"OK: $dst\" }; Write-Host '同步完成'"
+      ],
+      "problemMatcher": [],
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "panel": "shared"
+      }
+    },
+    {
+      "label": "新建便签并打开",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "$env:USERPROFILE\\.vscode\\new-note.ps1"
+      ],
+      "problemMatcher": [],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "presentation": {
+        "echo": false,
+        "reveal": "never",
+        "focus": false,
+        "panel": "shared"
+      }
+    }
+  ]
+}

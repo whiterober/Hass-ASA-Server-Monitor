@@ -2760,21 +2760,15 @@ function lbRoleProbe(){
 function lbSrvDomainApiBase(){ return (typeof LB_API === 'string' && LB_API) ? LB_API : 'https://data.whiterober.ccwu.cc'; }
 function lbSrvDomainLoad(){
   var el = document.getElementById('lbSrvDomain');
-  var tk = document.getElementById('lbAsaToken');
   var ck = document.getElementById('lbCfKey');
   var gk = document.getElementById('lbGKey');   /* v6458：Google API Key（Drive v3） */
-  if(!el && !tk && !ck && !gk) return;   /* P3.5：输入框任一存在就拉（同一接口，零额外请求） */
+  var sc0 = document.getElementById('lbScmdPath');   /* v7021：服务端 SteamCMD 路径 */
+  if(!el && !ck && !gk && !sc0) return;   /* P3.5：输入框任一存在就拉（同一接口，零额外请求） */
   fetch(lbSrvDomainApiBase() + '/api/server_config?t=' + Date.now(), { cache: 'no-store' })
     .then(function(r){ return r.ok ? r.json() : null; })
     .then(function(d){
       if(d && typeof d.server_domain === 'string' && el) el.value = d.server_domain;
-      /* P3.5：ASA token 只回填**掩码**，永不回显明文 */
       if(d){
-        var tm = document.getElementById('lbAsaTokenMsg');
-        if(tk) tk.placeholder = d.asa_configured ? ('已保存 ' + (d.asa_token_masked || '') + '（留空＝不修改）') : 'API Token（未配置）';
-        if(tm) tm.innerHTML = d.asa_configured
-          ? ('<span style="color:#22c55e">已配置 ' + escapeHtml(d.asa_token_masked || '') + '</span>')
-          : '<span style="color:#f59e0b">未配置</span>';
         /* v6282：CurseForge API Key 掩码回填（永不回显明文） */
         var cp = document.getElementById('lbCfKey');
         var cm = document.getElementById('lbCfKeyMsg');
@@ -2791,6 +2785,21 @@ function lbSrvDomainLoad(){
         if(gm2) gm2.innerHTML = d.google_api_key_configured
           ? ('<span style="color:#22c55e">已配置 ' + escapeHtml(d.google_api_key_masked || '') + '</span>')
           : '<span style="color:#f59e0b">未配置</span>';
+        /* v7021：服务端 SteamCMD 路径回填（路径不敏感，明文显示 + 显示后端解析结果） */
+        var sc = document.getElementById('lbScmdPath');
+        var sm = document.getElementById('lbScmdMsg');
+        var sr = d.steamcmd_resolved || {};
+        if(sc && document.activeElement !== sc) sc.value = String(d.steamcmd_path || '');
+        if(sm){
+          if(sr.ok){
+            var _srcTxt = (sr.src === 'config') ? '按你的配置' : (sr.src === 'auto' ? '自动探测' : '');
+            sm.innerHTML = '<span style="color:#22c55e">已识别（' + _srcTxt + '）：'
+              + escapeHtml(sr.exe || '') + '</span>';
+          } else {
+            sm.innerHTML = '<span style="color:#f59e0b">未识别：' + escapeHtml(sr.err || '未配置')
+              + (sr.exe ? ('（尝试：' + escapeHtml(sr.exe) + '）') : '') + '</span>';
+          }
+        }
         /* v6284：MOD 策略回填 */
         var mpb = document.getElementById('lbMpBob');
         var mpc = document.getElementById('lbMpCommon');
@@ -2824,6 +2833,141 @@ function lbSrvDomainSave(btn){
   }).catch(function(e){
     if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
     if(msg) msg.innerHTML = '<span style="color:#ef4444">' + escapeHtml(String((e && e.message) || e)) + '</span>';
+  });
+}
+/* v7021（用户口径）：服务端 SteamCMD 路径保存
+   · 傻瓜化：填**目录**或填 **steamcmd.exe 完整路径** 都行，后端自动识别
+   · 留空并勾「清空」= 恢复自动探测；留空不勾 = 不修改 */
+function lbScmdSave(btn){
+  var el = document.getElementById('lbScmdPath');
+  var msg = document.getElementById('lbScmdMsg');
+  var a = null; try{ a = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
+  if(!a || !a.user){ if(msg) msg.innerHTML = '<span style="color:#ef4444">未登录</span>'; return; }
+  var v = (el && el.value || '').trim();
+  var body;
+  if(!v){ body = { steamcmd_path_clear: true }; }
+  else { body = { steamcmd_path: v }; }
+  var old = btn ? btn.innerHTML : '';
+  if(btn){ btn.disabled = true; btn.style.opacity = '.5'; btn.innerHTML = '⏳ 保存中…'; }
+  fetch(lbSrvDomainApiBase() + '/api/server_config?username=' + encodeURIComponent(a.user) + '&nick=' + encodeURIComponent(a.nick || ''), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  }).then(function(r){ return r.json().then(function(j){ return { s: r.status, j: j }; }); }).then(function(x){
+    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
+    if(x.s === 401){ if(msg) msg.innerHTML = '<span style="color:#ef4444">未登录或账号不匹配</span>'; return; }
+    if(x.s === 403){ if(msg) msg.innerHTML = '<span style="color:#ef4444">仅系统拥有者可用</span>'; return; }
+    if(x.s !== 200){ if(msg) msg.innerHTML = '<span style="color:#ef4444">保存失败：' + escapeHtml((x.j && x.j.error) || ('HTTP ' + x.s)) + '</span>'; return; }
+    var sr = (x.j && x.j.steamcmd_resolved) || {};
+    var saved = (x.j && x.j.steamcmd_path) || '';
+    if(el) el.value = saved;
+    if(sr.ok){
+      /* v7023：区分「保存」与「清空（回落自动探测）」两种结果文案 */
+      if(msg) msg.innerHTML = saved
+        ? ('<span style="color:#22c55e">已保存并识别：' + escapeHtml(sr.exe || '') + '（即时生效）</span>')
+        : ('<span style="color:#22c55e">已清空配置，当前走自动探测：' + escapeHtml(sr.exe || '') + '</span>');
+      if(typeof lbToast === 'function') lbToast(saved ? 'SteamCMD 路径已保存' : '已清空，恢复自动探测');
+    } else {
+      if(msg) msg.innerHTML = saved
+        ? ('<span style="color:#f59e0b">已保存，但未识别到 steamcmd.exe：' + escapeHtml(sr.err || '') + '</span>')
+        : ('<span style="color:#f59e0b">已清空配置，但自动探测未找到 steamcmd.exe，请手动填写路径</span>');
+      if(typeof lbToast === 'function') lbToast(saved ? '已保存，但未识别到 steamcmd.exe' : '已清空，但未找到 steamcmd');
+    }
+  }).catch(function(e){
+    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
+    if(msg) msg.innerHTML = '<span style="color:#ef4444">' + escapeHtml(String((e && e.message) || e)) + '</span>';
+  });
+}
+/* v7026（阶段 4 用户口径）：更新缓存自动拉取 —— 状态加载 / 保存设置 / 立即检测
+   · 只拉缓存，绝不自动分发（分发仍走「更新」浮窗人工确认）
+   · 默认关闭；门限（间隔/磁盘余量）由后端判定，前端只负责展示与设置 */
+/* v7031（用户口径「label 要用项目统一样式」）：lb-upd-tgx 胶囊勾选的选中态/图标同步
+   · 任意 `<label class="lb-upd-tgx"><input type=checkbox><i class="mdi"><span>` 组合可复用
+   · 图标只用 MDI（mdi-check / mdi-checkbox-blank-outline），不出现 ✓/✗ 符号 */
+function lbUpdTgxTint(lbId, on){
+  var lb = document.getElementById(lbId);
+  if(!lb) return;
+  if(on) lb.classList.add('on'); else lb.classList.remove('on');
+  var i = lb.querySelector('i');
+  if(i) i.className = 'mdi ' + (on ? 'mdi-check' : 'mdi-checkbox-blank-outline');
+}
+function lbUpdCacheAutoRender(j){
+  if(!j) return;
+  var e = document.getElementById('lbUcaEnabled'),
+      iv = document.getElementById('lbUcaInterval'),
+      dg = document.getElementById('lbUcaDiskMin'),
+      m = document.getElementById('lbUcaMsg');
+  if(e && document.activeElement !== e){
+      e.checked = !!j.enabled;
+      try{ lbUpdTgxTint('lbUcaEnabledLb', !!j.enabled); }catch(eT){}
+    }
+  if(iv && document.activeElement !== iv) iv.value = Math.round((Number(j.interval) || 1800) / 60);
+  if(dg && document.activeElement !== dg) dg.value = Number(j.diskMinGB || 20);
+  if(m){
+    var t = [j.enabled ? '<span style="color:#22c55e">已启用</span>' : '<span style="color:#6b7280">已关闭</span>'];
+    if(j.lastAt) t.push('上次 ' + escapeHtml(String(j.lastAt)));
+    if(j.nextAt && j.enabled) t.push('下次 ' + escapeHtml(String(j.nextAt)));
+    if(j.lastResult) t.push(escapeHtml(String(j.lastResult)));
+    if(Number(j.fails) > 0) t.push('<span style="color:#f59e0b">连续失败 ' + Number(j.fails) + '</span>');
+    m.innerHTML = t.join(' · ');
+  }
+}
+function lbUpdCacheAutoLoad(){
+  if(!document.getElementById('lbUcaEnabled')) return;
+  var a = null; try{ a = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
+  if(!a || !a.user) return;
+  fetch(lbSrvDomainApiBase() + '/api/update/cache/auto?username=' + encodeURIComponent(a.user)
+        + '&nick=' + encodeURIComponent(a.nick || '') + '&t=' + Date.now(), { cache: 'no-store' })
+    .then(function(r){ return r.ok ? r.json() : null; })
+    .then(function(j){ if(j && j.ok) lbUpdCacheAutoRender(j); })
+    .catch(function(){});
+}
+function lbUpdCacheAutoSave(btn){
+  var a = null; try{ a = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
+  var m = document.getElementById('lbUcaMsg');
+  if(!a || !a.user){ if(m) m.innerHTML = '<span style="color:#ef4444">未登录</span>'; return; }
+  var e = document.getElementById('lbUcaEnabled'),
+      iv = document.getElementById('lbUcaInterval'),
+      dg = document.getElementById('lbUcaDiskMin');
+  var _min = parseInt((iv && iv.value) || '30', 10);
+  if(!(_min > 0)) _min = 30;
+  _min = Math.max(5, Math.min(1440, _min));
+  var _dg = parseFloat((dg && dg.value) || '20');
+  if(!(_dg >= 0)) _dg = 20;
+  var old = btn ? btn.innerHTML : '';
+  if(btn){ btn.disabled = true; btn.style.opacity = '.5'; btn.innerHTML = '\u23f3 保存中…'; }
+  fetch(lbSrvDomainApiBase() + '/api/update/cache/auto?username=' + encodeURIComponent(a.user)
+        + '&nick=' + encodeURIComponent(a.nick || ''), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: !!(e && e.checked), interval: _min * 60, diskMinGB: _dg })
+  }).then(function(r){ return r.json().then(function(j){ return { s: r.status, j: j }; }); }).then(function(x){
+    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
+    if(x.s === 401){ if(m) m.innerHTML = '<span style="color:#ef4444">未登录或账号不匹配</span>'; return; }
+    if(x.s === 403){ if(m) m.innerHTML = '<span style="color:#ef4444">仅二级管理员可用</span>'; return; }
+    if(x.s !== 200){ if(m) m.innerHTML = '<span style="color:#ef4444">保存失败：' + escapeHtml((x.j && x.j.error) || ('HTTP ' + x.s)) + '</span>'; return; }
+    lbUpdCacheAutoRender(x.j);
+    if(typeof lbToast === 'function') lbToast('自动拉取已' + ((x.j && x.j.enabled) ? '开启' : '关闭'));
+  }).catch(function(e){
+    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
+    if(m) m.innerHTML = '<span style="color:#ef4444">' + escapeHtml(String((e && e.message) || e)) + '</span>';
+  });
+}
+function lbUpdCacheAutoRun(btn){
+  var a = null; try{ a = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
+  var m = document.getElementById('lbUcaMsg');
+  if(!a || !a.user){ if(m) m.innerHTML = '<span style="color:#ef4444">未登录</span>'; return; }
+  var old = btn ? btn.innerHTML : '';
+  if(btn){ btn.disabled = true; btn.style.opacity = '.5'; btn.innerHTML = '\u23f3 检测中…'; }
+  fetch(lbSrvDomainApiBase() + '/api/update/cache/auto?username=' + encodeURIComponent(a.user)
+        + '&nick=' + encodeURIComponent(a.nick || ''), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ runOnce: true })
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
+    var act = String((j && j.act) || '');
+    var col = (act === 'start') ? '#22c55e' : (act === 'skip' ? '#f59e0b' : '#9ca3af');
+    if(m) m.innerHTML = '<span style="color:' + col + '">' + escapeHtml(String((j && j.reason) || act || '完成')) + '</span>';
+    if(j && j.status) lbUpdCacheAutoRender(j.status);
+  }).catch(function(e){
+    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
+    if(m) m.innerHTML = '<span style="color:#ef4444">' + escapeHtml(String((e && e.message) || e)) + '</span>';
   });
 }
 /* v6284（用户口径）：MOD 策略保存（Bob 固定 + 其他服统一列表） */
@@ -2996,59 +3140,6 @@ function lbGKeyTest(btn){
       done('<span style="color:#ef4444">直连异常：' + escapeHtml(String((e && e.message) || e)) + '（多为 CORS 或 key 未生效）</span>');
     }
   })();
-}
-/* P3.5（计划 §7.3）：ASA Token 配置（仅系统拥有者；后端强制 owner only）
-   · 留空 ⇒ 不修改（不会误清空）
-   · 明文永不回显，只显示掩码 ****+后6位 */
-function lbAsaTokenSave(btn){
-  var el = document.getElementById('lbAsaToken');
-  var msg = document.getElementById('lbAsaTokenMsg');
-  var a = null; try{ a = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
-  if(!a || !a.user){ if(msg) msg.innerHTML = '<span style="color:#ef4444">未登录</span>'; return; }
-  var v = (el && el.value || '').trim();
-  if(!v){ if(msg) msg.innerHTML = '<span style="color:#f59e0b">请输入 Token（留空＝不修改）</span>'; return; }
-  var old = btn ? btn.innerHTML : '';
-  if(btn){ btn.disabled = true; btn.style.opacity = '.5'; btn.innerHTML = '⏳ 保存中…'; }
-  fetch(lbSrvDomainApiBase() + '/api/server_config?username=' + encodeURIComponent(a.user) + '&nick=' + encodeURIComponent(a.nick || ''), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ asa_token: v })
-  }).then(function(r){ return r.json().then(function(j){ return { s: r.status, j: j }; }); }).then(function(x){
-    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
-    if(x.s === 401){ if(msg) msg.innerHTML = '<span style="color:#ef4444">未登录或账号不匹配</span>'; return; }
-    if(x.s === 403){ if(msg) msg.innerHTML = '<span style="color:#ef4444">仅系统拥有者可用</span>'; return; }
-    if(x.s !== 200){ if(msg) msg.innerHTML = '<span style="color:#ef4444">保存失败：' + escapeHtml((x.j && x.j.error) || ('HTTP ' + x.s)) + '</span>'; return; }
-    if(el) el.value = '';   /* 保存成功后清空输入框，不留明文 */
-    if(el) el.placeholder = '已保存 ' + (x.j.asa_token_masked || '') + '（留空＝不修改）';
-    if(msg) msg.innerHTML = '<span style="color:#22c55e">已保存 ' + escapeHtml(x.j.asa_token_masked || '') + '（即时生效，无需重启）</span>';
-    if(typeof lbToast === 'function') lbToast('ASA Token 已保存');
-  }).catch(function(e){
-    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
-    if(msg) msg.innerHTML = '<span style="color:#ef4444">' + escapeHtml(String((e && e.message) || e)) + '</span>';
-  });
-}
-function lbAsaTest(btn){
-  var msg = document.getElementById('lbAsaTokenMsg');
-  var a = null; try{ a = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
-  if(!a || !a.user){ if(msg) msg.innerHTML = '<span style="color:#ef4444">未登录</span>'; return; }
-  var old = btn ? btn.innerHTML : '';
-  if(btn){ btn.disabled = true; btn.style.opacity = '.5'; btn.innerHTML = '⏳ 测试中…'; }
-  fetch(lbSrvDomainApiBase() + '/api/asa_test?username=' + encodeURIComponent(a.user) + '&nick=' + encodeURIComponent(a.nick || ''), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({})
-  }).then(function(r){ return r.json(); }).then(function(j){
-    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
-    if(j && j.ok){
-      if(msg) msg.innerHTML = '<span style="color:#22c55e">连通 OK · ' + (j.count || 0) + ' 台 · ' + (j.ms || 0) + 'ms</span>';
-      if(typeof lbToast === 'function') lbToast('ASA 连通正常（' + (j.count || 0) + ' 台）');
-    } else {
-      var txt = '';
-      if(j && j.code === 'asa_no_token') txt = 'Token 未配置';
-      else if(j && j.code === 'asa_unauthorized') txt = 'Token 无效或已过期';
-      else txt = (j && j.error) || '连接失败';
-      if(msg) msg.innerHTML = '<span style="color:#ef4444">' + escapeHtml(String(txt)) + '</span>';
-    }
-  }).catch(function(e){
-    if(btn){ btn.disabled = false; btn.style.opacity = ''; btn.innerHTML = old; }
-    if(msg) msg.innerHTML = '<span style="color:#ef4444">' + escapeHtml(String((e && e.message) || e)) + '</span>';
-  });
 }
 /* v6155（用户口径「不依赖计划任务」）：系统管理浮窗 → 后端服务（状态 + 两级 spawn 重启） */
 function lbBackendFmtUptime(sec){
@@ -3442,14 +3533,15 @@ function lbOpenServerAdminModal(){
     + '<span id="lbSrvDomainMsg" style="font-size:11px;color:#888"></span>'
     + '</div>'
     + '</div>'
+    /* v7021（用户口径）：服务端 SteamCMD 路径（更新游戏本体用，不再写死在代码里） */
     + '<div style="margin-top:18px;padding-top:14px;border-top:1px solid #2a2a3a">'
-    + '<div style="font-size:13px;font-weight:bold;color:#ddd;margin-bottom:6px">🔑 ASA Token</div>'
-    + '<div style="font-size:11px;color:#666;margin-bottom:6px">服务器管理中台令牌（仅存服务器本地，前端只显示尾号）</div>'
-    + '<input id="lbAsaToken" type="password" style="'+inp+'" placeholder="API Token" autocomplete="new-password">'
+    + '<div style="font-size:13px;font-weight:bold;color:#ddd;margin-bottom:6px">🛠️ 服务端 SteamCMD 路径</div>'
+    + '<div style="font-size:11px;color:#666;margin-bottom:6px">「更新游戏本体」用（Valve 官方工具，非 ASM）。'
+    + '<b>填目录或填 steamcmd.exe 完整路径都行</b>，后端自动识别；留空并保存＝恢复自动探测。</div>'
+    + '<input id="lbScmdPath" style="'+inp+'" placeholder="例如 D:\\SteamCMD" autocomplete="off">'
     + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-    + '<button onclick="lbAsaTokenSave(this)" style="'+btn+'">保存 Token</button>'
-    + '<button onclick="lbAsaTest(this)" style="padding:7px 14px;border-radius:6px;border:1px solid #333;background:transparent;color:#bbb;cursor:pointer;font-size:13px">测试连通</button>'
-    + '<span id="lbAsaTokenMsg" style="font-size:11px;color:#888"></span>'
+    + '<button onclick="lbScmdSave(this)" style="'+btn+'">保存路径</button>'
+    + '<span id="lbScmdMsg" style="font-size:11px;color:#888"></span>'
     + '</div>'
     + '</div>'
     + '<div style="margin-top:18px;padding-top:14px;border-top:1px solid #2a2a3a">'
@@ -3486,6 +3578,25 @@ function lbOpenServerAdminModal(){
     + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
     + '<button onclick="lbMpSave(this)" style="'+btn+'">保存 MOD 策略</button>'
     + '<span id="lbMpMsg" style="font-size:11px;color:#888"></span>'
+    + '</div>'
+    + '</div>'
+    + '<div style="margin-top:18px;padding-top:14px;border-top:1px solid #2a2a3a">'
+    + '<div style="font-size:13px;font-weight:bold;color:#ddd;margin-bottom:6px">🔄 更新缓存自动拉取</div>'
+    + '<div style="font-size:11px;color:#666;margin-bottom:6px">定期比对 Steam 官方最新版本 vs 本地缓存，落后就自动拉取到缓存（<b style="color:#f59e0b">只拉缓存，绝不自动分发给服务器</b>）。默认关闭。</div>'
+    + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px">'
+    /* v7031（用户口径）：改用项目统一样式 lb-upd-tgx（胶囊勾选 + MDI 图标），与本项目其它开关一致 */
+    + '<label id="lbUcaEnabledLb" class="lb-upd-tgx" style="position:relative;flex:0 0 auto">'
+    + '<input id="lbUcaEnabled" type="checkbox" style="position:absolute;opacity:0;width:0;height:0;pointer-events:none" onchange="lbUpdTgxTint(\'lbUcaEnabledLb\',this.checked)">'
+    + '<i class="mdi mdi-checkbox-blank-outline"></i><span>启用自动拉取</span></label>'
+    + '<span style="font-size:11px;color:#9ca3af">间隔(分钟)</span>'
+    + '<input id="lbUcaInterval" type="number" min="5" max="1440" style="width:80px;'+inp+'" placeholder="30">'
+    + '<span style="font-size:11px;color:#9ca3af">磁盘门限(GB)</span>'
+    + '<input id="lbUcaDiskMin" type="number" min="0" max="2000" style="width:80px;'+inp+'" placeholder="20">'
+    + '</div>'
+    + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+    + '<button onclick="lbUpdCacheAutoSave(this)" style="'+btn+'">保存设置</button>'
+    + '<button onclick="lbUpdCacheAutoRun(this)" style="padding:7px 14px;border-radius:6px;border:1px solid #333;background:transparent;color:#bbb;cursor:pointer;font-size:13px">立即检测一次</button>'
+    + '<span id="lbUcaMsg" style="font-size:11px;color:#888"></span>'
     + '</div>'
     + '</div>'
     + '<div style="margin-top:18px;padding-top:14px;border-top:1px solid #2a2a3a">'
@@ -3583,6 +3694,7 @@ function lbOpenServerAdminModal(){
      渲染落地后把独立功能模块包成折叠块（默认收起 / 手风琴互斥 / 不记忆） */
   try { lbSysFoldify(overlay.querySelector('.lw-body')); } catch (eF) {}
   lbSrvDomainLoad();
+  try{ lbUpdCacheAutoLoad(); }catch(eC){ }   /* v7026：阶段 4 自动拉取状态 */
   try{ lbBackendProbe(); }catch(eB){ }   /* v6155：开窗即拉一次后端状态 */
   try{ lbIpDrillLoad(); }catch(eD){ }    /* v6218：IP 切换演练状态 */
   try{ lbUpdDryLoad(); }catch(eU){ }     /* v6233：服务器更新预演状态 */
@@ -5871,6 +5983,9 @@ function lbSrvCtlOpen(){
   lbSrvCtlRender();
   lbSrvCtlFetch();
   try { lbSrvCtlTipsWatch(); } catch(e){}   /* v5991：统一 tips 引擎挂载 */
+  /* v7038（用户口径）：地图 TAB tips 要显示激活的 MOD 名字 —— 本浮窗原先没拉 /api/mods/status，
+     这里补一次（60s 节流）；拿到后重绘并重新挂 tips。 */
+  try { lbModsNamesEnsure(function(){ try { lbSrvCtlRender(); } catch(eM1){} try { lbSrvCtlTips(); } catch(eM2){} }); } catch(eM0){}
   /* v6021：接管后端可能仍在跑的启动队列（刷新页面后浮窗重开不再「假死」） */
   try { lbSrvCtlQueueResume(1); } catch(e){}
 }
@@ -6216,51 +6331,6 @@ var LB_UPD_CF = { open: false, sel: [], cb: null, data: null, news: null,
                      t0 记起点算耗时，chkAt/ms 让「检查过了」在界面上看得见。 */
                   t0: 0, chkAt: 0, ms: 0 };
 
-/* ===== v6928（用户口径 2026-11-27）：换 MOD 后「重启 ASM + 恢复开服」编排进度 =====
-   后端 v6926：POST /api/mods/deploy 带 resetAsm 时 → 写完磁盘 → 检查全服已停
-   → kill/start ASM → 后台等 API（用户点按钮）→ 自动把原本在跑的服开回来。
-   本函数每 5s 轮询 /api/asm/restart/status，阶段变化时 toast，结束自动停。 */
-var LB_ASM_RR = { timer: null, lastStage: '' };
-
-function lbAsmRrWatch(){
-  if (LB_ASM_RR.timer) return;
-  LB_ASM_RR.lastStage = '';
-  var api = (typeof lbSrvCtlApi === 'function') ? lbSrvCtlApi() : '';
-  var _tk = function(){ try { return (typeof lbSrvCtlToken === 'function') ? lbSrvCtlToken() : ''; } catch(e){ return ''; } };
-  LB_ASM_RR.timer = setInterval(function(){
-    var hd = { cache: 'no-store' };
-    var t = _tk();
-    if (t) hd['Authorization'] = 'Bearer ' + t;
-    fetch(api + '/api/asm/restart/status', { headers: hd, cache: 'no-store' })
-      .then(function(r){ return r.json(); })
-      .then(function(j){
-        var st = (j && j.status) || {};
-        var stage = String(st.stage || '');
-        if (stage && stage !== LB_ASM_RR.lastStage){
-          LB_ASM_RR.lastStage = stage;
-          var map = {
-            kill: '正在停止 ASM…',
-            start: '正在启动 ASM…',
-            wait_api: 'ASM 已启动 —— 请到 ASM 界面点「启动 API」，点完会自动恢复开服',
-            resume: 'API 已就绪，正在恢复开服…',
-            done: '已完成：ASM 已重启，服务器已恢复',
-            need_manual: '等待超时：请点「启动 API」后重新触发恢复',
-            abort: '已中止：' + (st.msg || ''),
-            fail: '失败：' + (st.msg || '')
-          };
-          var m = map[stage];
-          if (m && typeof lbToast === 'function') lbToast(m);
-        }
-        if (!st.running && (stage === 'done' || stage === 'fail' ||
-                            stage === 'need_manual' || stage === 'abort')){
-          clearInterval(LB_ASM_RR.timer);
-          LB_ASM_RR.timer = null;
-        }
-      })
-      .catch(function(){});
-  }, 5000);
-}
-
 /* ===== v6284（用户口径）：MOD / API 分发（独立接口，与本体/汉化分发并行） ===== */
 function lbUpdModsDeploy(servers){
   /* v6322（用户口径）：先 dry 预演 → 明细确认浮窗 → 再真跑
@@ -6284,10 +6354,10 @@ function lbUpdModsDeploy(servers){
     }).then(function(r){ return r.json().then(function(j){ return { s: r.status, j: j }; }); });
   }
   function _real(){
-    /* v6928（用户口径 2026-11-27）：换 MOD 必须重启 ASM 才生效（实测：ASM 只在自身启动时
-       扫描 MOD 清单，改 modInfos.json / CustomCommand 都无效）⇒ 真跑固定带 resetAsm，
-       后端会：写完磁盘 → 检查全服已停 → 重启 ASM → 等你点「启动 API」→ 自动恢复开服。 */
-    return _post({ servers: servers, dry: false, confirm: 'DEPLOY', username: u, resetAsm: true })
+    /* v7017（用户口径 2026-11-28）：起服参数由后端 `_srv_direct_plan` 按 MOD 策略**现拼**
+       （剥掉旧 `-mods=` 再追加新的）⇒ 写完磁盘后**每台校验通过就立即起服**，
+       既不需要重启中控，也不需要等全部服停完；前端不再传 resetAsm。 */
+    return _post({ servers: servers, dry: false, confirm: 'DEPLOY', username: u })
       .then(function(x){
         var j = x.j || {};
         if (j.ok){
@@ -6295,7 +6365,6 @@ function lbUpdModsDeploy(servers){
           if (typeof lbToast === 'function')
             lbToast('MOD 分发已开始 · 批次 ' + (j.batchId || '-') + (bad ? ('（' + bad + ' 项无源已跳过）') : ''));
           try { lbTaskSyncStart(); } catch (e0) { }
-          try { lbAsmRrWatch(); } catch (e_rr) { }
         } else if (j.noop){
           if (typeof lbToast === 'function') lbToast('所选服的 MOD 已符合策略，无需分发');
         } else {
@@ -6327,20 +6396,17 @@ function lbUpdModsDeploy(servers){
       lines.push('【说明】先把同 pid 的旧目录整目录移进备份，再复制新版本（不会残留旧文件）');
       lines.push('自动跳过开场视频 LoadingScreen.bk2（服务端不需要）');
       lines.push('');
-      lines.push('【换 MOD 必须重启 ASM】');
-      lines.push('ASM 只在自身启动时扫描 MOD 清单（实测改文件无效）⇒ 分发完成后会：');
-      lines.push('  1) 统一停止 ASM  2) 重新启动 ASM');
-      lines.push('  3) 等你在 ASM 界面点「启动 API」（它的自动启动功能失效）');
-      lines.push('  4) 自动把原本在跑的服重新开起来（带新 MOD）');
+      lines.push('【换 MOD 生效方式】');
+      lines.push('命令行由后端按服务器注册表渲染（`-mods` 直接拼进启动参数），');
+      lines.push('ASM 不再是中转层 ⇒ 分发完成后**直接起服**即可，不再需要重启 ASM。');
       lines.push('');
-      lines.push('注意：重启 ASM 会中断所有正在运行的服 ⇒ 后端会先检查；');
-      lines.push('      若还有服在跑会直接拒绝并告诉你哪几台。');
+      lines.push('注意：分发会先停下正在跑的服（整目录备份 → 换新 → 校验 → 自动开回来）。');
       var ok = false;
       try {
         ok = lbAskCard({ tone: 'danger', badge: 'MOD 分发', title: '分发 MOD',
                          servers: sv,
                          steps: ['停服(仅运行中)', '备份旧目录', '复制新版本', '校验',
-                                 '重启ASM', '点启动API', '恢复开服'],
+                                 '直接起服'],
                          note: lines.join('\n'),
                          okText: '确认分发', cancelText: '取消', onOk: _real });
       } catch (e) { ok = false; }
@@ -12803,11 +12869,19 @@ function lbArkBkUndoGo(cn){
     })
     .catch(function (e) { LB_ARKBK.busy = ''; try { lbToast('撤销失败：' + e); } catch (e2) {} lbArkBkRender(); });
 }
-function lbSrvCtlFetch(){
+function lbSrvCtlFetch(opts){
+  /* v7008（用户口径「只针对确认变化的服更新」）：opts.servers = ['Cen','Sco'] 时
+     只拉这几台（后端 `?servers=` 已支持过滤），并把结果**合并**进 LB_SRVCTL.data，
+     不覆盖其它服 —— 配合 lbSrvCtlRevTick() 的签名比对，稳态下不再全量拉取。 */
+  opts = opts || {};
+  var _only = (opts.servers && opts.servers.length) ? opts.servers.slice() : null;
   var u = lbSrvCtlUser();
   if (!u){ LB_SRVCTL.err = '请先登录'; LB_SRVCTL.loading = false; lbSrvCtlRender(); return; }
-  try { lbSrvCtlIpFetch(); } catch(e){}   /* v6158：并行拉 IP 监视（IP 失效角标） */
-  lbSrvCtlFetchW(lbSrvCtlApi() + '/api/srvctl/status?username=' + encodeURIComponent(u) + '&t=' + Date.now(), { cache: 'no-store' })
+  if (!_only) { try { lbSrvCtlIpFetch(); } catch(e){} }   /* v6158：全量时才并行拉 IP 监视 */
+  var _url = lbSrvCtlApi() + '/api/srvctl/status?username=' + encodeURIComponent(u)
+           + (_only ? ('&servers=' + encodeURIComponent(_only.join(','))) : '')
+           + '&t=' + Date.now();
+  lbSrvCtlFetchW(_url, { cache: 'no-store' })
     .then(function(r){ return r.json().then(function(j){ return { s: r.status, j: j }; }); })
     .then(function(x){
       LB_SRVCTL.loading = false;
@@ -12821,7 +12895,22 @@ function lbSrvCtlFetch(){
         /* v6335（用户口径）：原成功分支**不清 err** —— 后端重启瞬间某次轮询失败后，
            红字「网络异常：Failed to fetch」会一直挂着（只有手点「刷新状态」才清）。 */
         LB_SRVCTL.err = null;
-        LB_SRVCTL.data = x.j.servers || [];
+        var _inc = x.j.servers || [];
+        if (_only && LB_SRVCTL.data && LB_SRVCTL.data.length){
+          /* v7008：**增量合并** —— 只替换返回的那几台，其余保持原值 */
+          var _map = {};
+          for (var _i = 0; _i < _inc.length; _i++){ if (_inc[_i] && _inc[_i].server) _map[_inc[_i].server] = _inc[_i]; }
+          var _old = LB_SRVCTL.data, _newArr = [], _hit = {};
+          for (var _j = 0; _j < _old.length; _j++){
+            var _o = _old[_j], _k = _o && _o.server;
+            if (_k && (_k in _map)){ _newArr.push(_map[_k]); _hit[_k] = 1; }
+            else { _newArr.push(_o); }
+          }
+          for (var _k2 in _map){ if (!_hit[_k2]) _newArr.push(_map[_k2]); }
+          LB_SRVCTL.data = _newArr;
+        } else {
+          LB_SRVCTL.data = _inc;
+        }
         LB_SRVCTL.official = String(x.j.official || '');   /* v5981：后端解析 patch_pc 得到的官方服务器版本 */
         LB_SRVCTL.officialState = String(x.j.officialState || '');   /* v6280：官方状态词 online/deploying/down/unknown */
         LB_SRVCTL.ts = Date.now();
@@ -12833,6 +12922,32 @@ function lbSrvCtlFetch(){
       LB_SRVCTL.err = '网络异常：' + String((e && e.message) || e);
       lbSrvCtlRender();
     });
+}
+function lbSrvCtlRevTick(){
+  /* v7008（用户口径 2026-11-28「浮窗状态更新很不及时，只针对确认变化的服更新」）：
+     每 2s 拉一次**状态签名**（~200 字节，后端零 ASM/零 RCON/零日志读）。
+     · 签名没变 ⇒ **不拉全量、不重绘**（原来 8s 一次全量 5 接口 + 整窗重渲染）
+     · 签名变了 ⇒ 只对变化的那几台拉 `/api/srvctl/status?servers=X` 并合并
+     签名格式：`r|<pid>` 运行 / `s|<pid>` 启动中 / `x` 已停止 / `?` 未知。 */
+  var u = lbSrvCtlUser();
+  if (!u) return;
+  try {
+    lbSrvCtlFetchW(lbSrvCtlApi() + '/api/srvctl/status/rev?username=' + encodeURIComponent(u)
+                   + '&t=' + Date.now(), { cache: 'no-store' })
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (!j || !j.ok || !j.rev) return;
+        var rev = j.rev, prev = LB_SRVCTL.rev || {}, changed = [], k;
+        for (k in rev){ if (String(rev[k]) !== String(prev[k])) changed.push(k); }
+        LB_SRVCTL.rev = rev;
+        if (!changed.length) return;                       /* 无变化 ⇒ 什么都不做 */
+        if (!LB_SRVCTL.data || !LB_SRVCTL.data.length){    /* 首次/无数据 ⇒ 全量 */
+          lbSrvCtlFetch(); return;
+        }
+        lbSrvCtlFetch({ servers: changed });               /* 只拉变化的那几台 */
+      })
+      .catch(function(){});
+  } catch(e){}
 }
 function lbSrvCtlRefresh(){
   LB_SRVCTL.loading = true;
@@ -13003,7 +13118,68 @@ function lbSrvCtlOnlineWrapHtml(id, onLoading){
    服务器图标 chips 生成的**唯一来源** —— 由 lbSrvCtlRender 原内联段抽出。
    参数：selObj 选中表 / toggleFn 点击函数名 / smap 状态表 / officialVer 官服版本 / ipBadFn 可选 IP 判定
    禁止在其它浮窗复制本函数内的 HTML。 */
-function lbSrvCtlChipsHtml(selObj, toggleFn, smap, officialVer, ipBadFn, badgeFn, zhOldFn, roMode, markFn, noStatus){
+/* ===== v7038（用户口径 2026-11-28）：地图 TAB tips 显示「激活了哪些 MOD」（只要名字）=====
+   唯一数据源：/api/mods/status（后端已有 30s 缓存 + 后台对齐）。
+   口径：**策略内（expect）且 磁盘已装（items 里有该 pid）** —— 这正是起服 `-mods=` 实际加载的集合；
+        策略内但磁盘没装的不算（引擎根本没加载它）。
+   名字优先级：items[].name（.uplugin FriendlyName）→ policyNames[pid]（CurseForge 名称）→ `MOD <pid>`。
+   为什么放这里：地图 TAB chips 全项目只有 lbSrvCtlChipsHtml 一个出口（6 个浮窗共用）⇒ 改一处全部生效。 */
+var LB_MODS_NAMES = { at: 0, data: null, busy: false };
+
+function lbModsNamesSrc(){
+  try { if (window.LB_UPD && LB_UPD.mods && LB_UPD.mods.ok !== false) return LB_UPD.mods; } catch(e0){}
+  return LB_MODS_NAMES.data || null;
+}
+function lbModsNamesMap(){
+  var src = lbModsNamesSrc();
+  if (!src || !src.servers) return {};
+  var out = {};
+  try {
+    (LB.SERVERS || []).forEach(function(s){
+      var sv = (src.servers || {})[s.abbr];
+      if (!sv) return;
+      var exp = sv.expect || [], items = sv.items || [], names = [];
+      for (var i = 0; i < exp.length; i++){
+        var pid = String(exp[i]), it = null;
+        for (var j = 0; j < items.length; j++){
+          if (String(items[j].pid) === pid){ it = items[j]; break; }
+        }
+        if (!it) continue;                    /* 策略内但磁盘没装 ⇒ 未激活 */
+        names.push(it.name || ((src.policyNames || {})[pid]) || ('MOD ' + pid));
+      }
+      if (names.length) out[s.abbr] = names.join('、');
+    });
+  } catch(e1){}
+  return out;
+}
+/* 单服取名字（供 chips 的 modFn 使用） */
+function lbModsNameOf(s){
+  if (!s) return '';
+  try { return (lbModsNamesMap()[s.abbr] || ''); } catch(e0){ return ''; }
+}
+/* 确保有一份 MOD 数据（60 秒节流）；已有 LB_UPD.mods（服务器更新/任务面板拉过）则直接用 */
+function lbModsNamesEnsure(cb){
+  var now = Date.now();
+  if (lbModsNamesSrc()) { try { cb && cb(); } catch(e0){} return; }
+  if (LB_MODS_NAMES.busy) return;
+  if ((now - (LB_MODS_NAMES.at || 0)) < 60000) { try { cb && cb(); } catch(e1){} return; }
+  var u = (typeof lbSrvCtlUser === 'function') ? lbSrvCtlUser() : '';
+  if (!u) return;
+  LB_MODS_NAMES.busy = true;
+  lbSrvCtlFetchW(lbSrvCtlApi() + '/api/mods/status?username=' + encodeURIComponent(u)
+                 + '&t=' + now, { cache: 'no-store' })
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (j && j.ok !== false){ LB_MODS_NAMES.data = j; LB_MODS_NAMES.at = Date.now(); }
+    })
+    .catch(function(){})
+    .then(function(){
+      LB_MODS_NAMES.busy = false;
+      try { cb && cb(); } catch(e2){}
+    });
+}
+
+function lbSrvCtlChipsHtml(selObj, toggleFn, smap, officialVer, ipBadFn, badgeFn, zhOldFn, roMode, markFn, noStatus, modFn){
   /* v6223：新增可选 badgeFn(s, d) -> {text, color, cls, title}
      返回非空时**替代**默认的游戏版本角标（「服务器更新」用它显示 buildId 后 3 位）。
      v6247（用户口径）：新增可选 zhOldFn(s) -> bool —— 返回 true 时按钮加 .zhb **蓝色内描边**
@@ -13079,7 +13255,16 @@ function lbSrvCtlChipsHtml(selObj, toggleFn, smap, officialVer, ipBadFn, badgeFn
                 + (ipB ? ('\n【IP】公网 IP ' + _ipPair + '（' + (ipB.changedAt || '近期') + ' 变更）\n本服启动早于该变更，需重启后才能被搜到') : '')
                 + (zhOld ? '\n【汉化】旧版（该服汉化包落后云端，需分发汉化补丁）' : '')
                 + (_mk ? ((_mk.mod ? '\n【MOD】待升级（与最新版本不一致，需分发 MOD）' : '')
-                        + (_mk.api ? '\n【API】待升级（必需插件缺失或版本落后，需分发 API）' : '')) : '');
+                        + (_mk.api ? '\n【API】待升级（必需插件缺失或版本落后，需分发 API）' : '')) : '')
+                /* v7038（用户口径）：激活的 MOD 名单（只要名字）。
+                   与上面的「【MOD】待升级」不同：那行是**告警**，这行是**实际加载了哪些**。
+                   只有传了 modFn 的浮窗才显示（服务器控制 / 任务进度）。 */
+                + ((function(){
+                     if (typeof modFn !== 'function') return '';
+                     var _mn = '';
+                     try { _mn = String(modFn(s) || ''); } catch(e0){ return ''; }
+                     return _mn ? ('\n【MOD】' + _mn) : '';
+                   })());
     /* v6735（用户口径）：地图 TAB 一律不再拼「【操作】点击切换选中」这类操作说明；
        按钮本身就是操作，tips 只保留真实信息（状态/版本/更新/IP/汉化/MOD/API）。
        这是全项目地图 TAB 的唯一出口（六个浮窗共用）⇒ 改一处全部生效。 */
@@ -13786,6 +13971,17 @@ function lbTaskSync(){
         try {
           if (o.startq) { LB_SRVCTL.q = o.startq; lbSrvCtlQueueLinePaint(); }
         } catch(eQ){}
+        /* v7051（2026-11-28 二次修正，用户口径「Bob 强制终止后状态没更新」）：
+           v7050 把活跃态评估写在 `changed === false` 早退**之后** ⇒ 稳态（没有任务变化）下
+           每轮都提前 return，那句 `lbActivePoll(...)` **永远执行不到**（实测 LB_ACTIVE_ON 恒 false，
+           浮窗开着也不轮询 = 改了个寂寞）。现提到早退之前：每轮都评估一次（lbActivePoll 自身幂等，
+           状态没变就立刻 return，零开销）。 */
+        try {
+          var _actvNow = (LB_TASKS.items || []).some(function(t){
+            return (t.phase === 'run' || t.phase === 'queue');
+          });
+          lbActivePoll(_actvNow || !!document.getElementById('lbSrvCtl'));
+        } catch (e_actv) {}
         if (o.changed === false){
           LB_TASK_REV = Number(o.rev) || LB_TASK_REV;
           /* v6664：任务空闲时本函数恒在此早退，原来**永不重绘** ⇒ 一旦别处的
@@ -13813,7 +14009,14 @@ function lbTaskSync(){
           var _actv = (LB_TASKS.items || []).some(function(t){
             return (t.phase === 'run' || t.phase === 'queue');
           });
-          lbActivePoll(_actv);
+          /* v7050（用户口径 2026-11-28「Bob 强制终止后状态没更新」）：
+             原条件只看「有没有任务在跑」⇒ 手动点一次终止（1~3s 就结束）期间才轮到 2s 签名轮询，
+             而那一刻后端进程表缓存还是 10s 内的旧表 ⇒ 拉到的仍是 Running；任务一结束 tick 立即停
+             ⇒ 界面**永久**停在「运行中」，只能手点「刷新状态」。
+             现条件追加「服务器控制浮窗打开中」：浮窗开着就一直 2s 探签名（无变化零成本、不重绘），
+             任何来源的状态变化（含后台/别人在别处停服）都会自动跟上。
+             注：后端 v7042 起启停动作后会主动失效进程表缓存，两边合起来才算真正即时。 */
+          lbActivePoll(_actv || !!document.getElementById('lbSrvCtl'));
         } catch(e){}
       })
       .catch(function(){});
@@ -13822,28 +14025,35 @@ function lbTaskSync(){
 /* v6219（P0-3 + P1-2）：活跃态轮询 —— 任务在跑时把「服务器状态 + IP 演练面板」提速到 8s，
    空闲时停掉，避免常驻请求。服务器状态本来**完全没有轮询**（只在开窗/手动操作后拉），
    所以编排把服停了/起了，角标不会变。 */
-var LB_ACTIVE_ON = false, LB_ACTIVE_TIMER = null;
+var LB_ACTIVE_ON = false, LB_ACTIVE_TIMER = null, LB_ACTIVE_SLOW = null;
 function lbActivePoll(on){
   on = !!on;
   if (on === LB_ACTIVE_ON) return;
   LB_ACTIVE_ON = on;
   if (LB_ACTIVE_TIMER){ try{ clearInterval(LB_ACTIVE_TIMER); }catch(e){} LB_ACTIVE_TIMER = null; }
+  if (LB_ACTIVE_SLOW){ try{ clearInterval(LB_ACTIVE_SLOW); }catch(e){} LB_ACTIVE_SLOW = null; }
   if (!on) return;
+  /* v7008（用户口径 2026-11-28「状态更新很不及时，只针对确认变化的服更新」）：
+     原实现每 8s 全量拉 `/api/srvctl/status` + 4 个接口，且整窗重绘 ⇒ 延迟 8s + 稳态白拉。
+     改为两层：
+       · 2s 层：只拉**状态签名**（~200 字节），没变化就什么都不做；变了才拉变化的那几台
+       · 60s 层：慢变化数据（更新浮窗 mods/api、IP 监视） —— 这些秒级变化没有意义 */
   LB_ACTIVE_TIMER = setInterval(function(){
     if (!LB_ACTIVE_ON) return;
-    try { if (typeof lbSrvCtlFetch === 'function') lbSrvCtlFetch(); } catch(e){}
+    try { if (typeof lbSrvCtlRevTick === 'function') lbSrvCtlRevTick(); } catch(e){}
     try { if (typeof lbIpDrillLoad === 'function' && document.getElementById('lbIpDrillInfo')) lbIpDrillLoad(); } catch(e){}
-    /* v6259（用户口径「任务过程中状态就没刷新过 / Bob 的角标没变过」）：
-       更新浮窗开着时，编排期间**同步刷新 chips** —— LB_UPD.srvData 原来只在开窗或点刷新时拉一次，
-       于是编排把服停了/起了，角标一直停在最初那一眼。勾选态存在 LB_UPD.sel（JS 对象）里，
-       重渲染不会丢；仅在无拉取进行中时触发，避免叠请求。 */
+  }, 2000);
+  LB_ACTIVE_SLOW = setInterval(function(){
+    if (!LB_ACTIVE_ON) return;
+    /* v6259：更新浮窗开着时同步刷新 chips（MOD/API 等慢变化，60s 足够） */
     try {
       if (document.getElementById('lbUpd') && typeof lbUpdFetch === 'function'
           && !LB_UPD.loading) {
         lbUpdFetch();
       }
     } catch(e){}
-  }, 8000);
+    try { if (typeof lbSrvCtlIpFetch === 'function') lbSrvCtlIpFetch(); } catch(e){}
+  }, 60000);
 }
 function lbTaskSyncStart(ms){
   /* v6123：无论计时器是否已在跑，都先补齐槽位并渲染一次
@@ -15625,7 +15835,9 @@ function lbSrvCtlRender(){
   /* v5981（用户口径）：官服版本改由后端解析资讯广场 patch_pc 的 Server 补丁（取最大值）给出；
      不再用「各服 version 取众数」——众数会把多数派旧版误当成官方版本。 */
   var _official = lbSrvCtlVer(LB_SRVCTL.official || '').replace(/^v/i, '');
-  var chips = lbSrvCtlChipsHtml(LB_SRVCTL.sel, 'lbSrvCtlToggle', smap, _official);
+  /* v7038（用户口径）：第 11 参 modFn ⇒ 地图 TAB tips 显示激活的 MOD 名字 */
+  var chips = lbSrvCtlChipsHtml(LB_SRVCTL.sel, 'lbSrvCtlToggle', smap, _official,
+                                undefined, null, null, false, null, false, lbModsNameOf);
   /* v6027（用户口径）：「正在获取服务器状态…」合到这一行 —— 加载中显示加载文案，加载完显示更新时间。
      原来它在「启动队列」和「开关控制」之间单独占一行，既与顶部「正在刷新…」重复，又离它描述的服务器 TAB 隔了三行。 */
   var _tsTxt = LB_SRVCTL.loading ? '正在获取服务器状态…'
@@ -16021,6 +16233,9 @@ function lbPwRowBuild(_rlLv) {
   if (_rlLv >= 3) _pwItems.push('<span class="lb-pw-btn" style="' + _pwBtn + '" onclick="lbArkBkOpen()" aria-label="安全回档"><i class="mdi mdi-backup-restore" style="font-size:13px"></i>回档</span>');
   if (_rlLv >= 3) _pwItems.push('<span class="lb-pw-btn" style="' + _pwBtn + '" onclick="lbUpdOpen()" aria-label="综合更新"><i class="mdi mdi-update" style="font-size:13px"></i>更新</span>');
   if (_rlLv >= 3) _pwItems.push('<span class="lb-pw-btn" style="' + _pwBtn + '" onclick="lbPluginCfgOpen()" aria-label="SOK配置"><i class="mdi mdi-tune-variant" style="font-size:13px"></i>插件</span>');
+  /* v7041（用户口径 2026-11-28「span.lb-pw-btn 和附件功能同构，在旁边再做一个"规则"功能；用于配置各个服务器的 启动参数以及2个ini」）：
+     紧贴「插件」右侧，同款胶囊 + MDI（禁用 ✓/✗，禁用原生 checkbox）。 */
+  if (_rlLv >= 3) _pwItems.push('<span class="lb-pw-btn" style="' + _pwBtn + '" onclick="lbRuleCfgOpen()" aria-label="规则"><i class="mdi mdi-file-cog-outline" style="font-size:13px"></i>规则</span>');
   /* v6745（用户口径）：临时监督入口已改为**头部固定入口「回档授权」**（lbArkBkGrantOpen），
      不再挂在本行。下方为原实现留档说明：当年这里按「被授权 + 管理者」才显示。 */
   if (!_pwItems.length) return '';
@@ -21901,8 +22116,9 @@ function lbTaskPanelBodyHtml(){
          · zhOldFn 传 null      ⇒ 不要「汉化旧版」蓝色内描边
          · ipBadFn 传 undefined ⇒ 走默认 lbSrvCtlIpBad，保留「IP失效」紫框
        最后一个参数 true 只关掉 onclick / 光标手型（只读）。 */
+    /* v7038（用户口径）：末参 lbModsNameOf ⇒ 地图 TAB tips 显示激活的 MOD 名字 */
     _chips = lbSrvCtlChipsHtml({}, 'lbTaskPanelNoop', _smap, _official, undefined,
-                               null, null, true);
+                               null, null, true, null, false, lbModsNameOf);
   } catch(e3){}
   var _legend = '';
   /* v6265：图例也用服务器控制原样（运行 / 停止 / 版本旧 / IP失效）—— 不带「汉化旧版」 */
@@ -21911,7 +22127,9 @@ function lbTaskPanelBodyHtml(){
     + '<span class="lb-srvctl-ts">' + lbMdEsc(_tsTxt) + '</span>'
     + '<span class="lb-srvctl-pickcnt">共 <b>' + (LB.SERVERS || []).length + '</b> 台</span>'
     + '<span style="flex:1"></span></div>'
-    + (_chips ? ('<div class="lb-srvctl-chips lb-taskpanel-ro" style="pointer-events:none;cursor:default;user-select:none">'
+    /* v7039：容器不再 pointer-events:none（否则子元素收不到 hover ⇒ tips 全丢）；
+       只读由 chip 自身（_ro ⇒ 无 onclick）保证。 */
+    + (_chips ? ('<div class="lb-srvctl-chips lb-taskpanel-ro" style="cursor:default;user-select:none">'
                  + _chips + '</div>') : '')
     + _legend
     + (function(){ try { return lbSrvCtlOfficialHtml(_official, LB_SRVCTL.officialState); } catch(e5){ return ''; } })()
@@ -21926,6 +22144,8 @@ function lbTaskPanelRepaint(){
   body.innerHTML = lbTaskPanelBodyHtml();
   try { lbTaskRender(); } catch(e){}
   try { lbSrvCtlTips(); } catch(e){}
+  /* v7039：本浮窗在 .lb-taskpanel-overlay 内，`lbSrvCtlTips()` 只扫 #lbSrvCtl ⇒ 必须单独 mark */
+  try { lbTipsMark('lbTaskPanelOv'); } catch(eT0){}
 }
 function lbTaskPanelOpen(){
   var old = document.querySelector('.lb-taskpanel-overlay'); if (old) old.remove();
@@ -21935,6 +22155,7 @@ function lbTaskPanelOpen(){
            + '<path d="M7,5H21V7H7V5M7,13V11H21V13H7M4,4.5A1.5,1.5 0 0,1 5.5,6A1.5,1.5 0 0,1 4,7.5A1.5,1.5 0 0,1 2.5,6A1.5,1.5 0 0,1 4,4.5M4,10.5A1.5,1.5 0 0,1 5.5,12A1.5,1.5 0 0,1 4,13.5A1.5,1.5 0 0,1 2.5,12A1.5,1.5 0 0,1 4,10.5M7,19V17H21V19H7M4,16.5A1.5,1.5 0 0,1 5.5,18A1.5,1.5 0 0,1 4,19.5A1.5,1.5 0 0,1 2.5,18A1.5,1.5 0 0,1 4,16.5Z"/></svg>';
   var ov = document.createElement('div');
   ov.className = 'lb-taskpanel-overlay lb-fs';
+  ov.id = 'lbTaskPanelOv';   /* v7039：给 tips 引擎一个可寻址容器（lbTipsMark/lbTipsWatch 按 id 取） */
   ov.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
   ov.onclick = function(e){ if (e.target === ov) lbTaskPanelClose(); };
   ov.innerHTML = '<div class="lb-taskpanel-box" onclick="event.stopPropagation()" style="background:#17171f;border:1px solid #ffffff33;border-radius:12px;width:640px;max-width:94vw;max-height:86vh;display:flex;flex-direction:column;box-shadow:0 10px 40px rgba(0,0,0,.6)">'
@@ -21949,9 +22170,15 @@ function lbTaskPanelOpen(){
   try { lbTaskSyncStart(); } catch(e5){}
   try { lbTaskRender(); } catch(e6){}
   try { lbSrvCtlTips(); } catch(e7){}
+  /* v7039（用户口径 2026-11-28）：本浮窗地图 TAB 原本**没有 tips** ——
+     ①CSS/容器 pointer-events:none 让悬停穿透 ②tips 引擎只扫 #lbSrvCtl 无人 mark 本窗。
+     这里给它挂上同一个引擎（watch 会自动补 .lb-tipb 并跟随重绘）。 */
+  try { lbTipsWatch('lbTaskPanelOv', 0); } catch(eT1){}
   /* v6263：拉数据 + 定时重绘 */
   try { if (typeof lbSrvCtlFetch === 'function') lbSrvCtlFetch(); } catch(e8){}
   try { if (typeof lbUpdFetch === 'function') lbUpdFetch(); } catch(e9){}
+  /* v7038（用户口径）：本浮窗的 lbUpdFetch 已带 mods，但首帧可能还没回来 ⇒ 补一次保证 + 回填后重绘 */
+  try { lbModsNamesEnsure(function(){ try { lbTaskPanelRepaint(); } catch(eM3){} }); } catch(eM4){}
   /* v6263c：数据回来立刻重绘，别让用户盯着空壳等 8 秒 */
   try { setTimeout(function(){ try { lbTaskPanelRepaint(); } catch(eR1){} }, 1200); } catch(eR2){}
   try { setTimeout(function(){ try { lbTaskPanelRepaint(); } catch(eR3){} }, 3200); } catch(eR4){}
@@ -64895,6 +65122,1377 @@ function lbPluginCfgReset() {
   try { lbPcfgMsg('已撤销未保存的改动', '#9aa0b5'); } catch (eM) {}
 }
 
+/* ===== v7042（用户口径 2026-11-28 第二次纠正）规则浮窗 =====
+   用户原话：「我说的要和插件配置同构，你根本没听；插件配置根本没有地图TAB，并且支持同服批量改；
+   连这个基础结构你都不看」
+   ⇒ 本版**严格照 `lbPluginCfg*` 的基础结构**重做，逐条对齐：
+     · **恒为全服模式，无服务器 chips / 无地图 TAB**   ← 对齐 v6715「去掉服务器下拉框」
+     · `lbRuleCfgLoad()` 并发读 11 台 + `lbRuleBuildAll()` 汇总  ← 对齐 lbPcfgLoadAll / lbPcfgBuildAll
+     · `multi[k]` 判定 → 行内「各服不同」，点它展开分服区（互斥）  ← 对齐 lbPcfgRow / lbPcfgToggleSub
+     · `lbRuleSubRowsArgv()` 分服区逐台展示（P2 逐台改）          ← 对齐 lbPcfgSubRows
+     · 保护锁 `lbRuleIsLocked()`（锁住的服不参与批量）            ← 对齐 lbPcfgIsLocked
+     · 底栏 `[保存并生效][撤销改动][重新读取]` + `#lbRuleDirty`   ← 对齐 lbPluginCfgOpen 底栏
+     · 底部只读区（启动器 / MOD / 模板 / 全服命令行 / 对账）      ← 对齐 lbPluginCfgRender 的 readonly 段
+     · 任务槽 `#lbRuleTasks` + `lbTaskSyncStart()`、tips 引擎
+   ⚠️ TAB 是**数据源切换**（启动参数 / GameUserSettings.ini / Game.ini），不是"地图 TAB"。
+   P1 阶段仍只读：`pending` 恒空，保存按钮提示后续阶段开放。
+   禁用：✓ / ✗ 符号、原生 checkbox —— 一律 MDI 图标。 */
+var LB_RULE = {
+  tab: 'ARGV', q: '', qhits: 0,
+  /* v7046：搜索态下各分组的折叠状态（互斥 gopen 不适用于搜索，因为搜到多组要同时展示）。
+     sq[key]=true 表示「搜索时该组被手动收起」；未收录 = 展开。 */
+  sq: {},
+  /* v7047（用户口径 2026-11-28「要加一个筛选：只看各服不同的项」）：
+     true = 只显示「各服取值不一致」的项（启动参数按 fields 比较、ini 按 11 台同键值比较）。 */
+  multiOnly: false,
+  allList: [], perSrv: {}, data: null, base: {}, multi: {}, open: {}, gopen: '',
+  pending: {}, locks: {}, ro: {},
+  ini: { fk: 'GUS', perSrv: {}, built: null, loading: false, err: '', done: 0, total: 0 }
+};
+var LB_RULE_TABS = [
+  ['ARGV', '启动参数', 'mdi-console-line'],
+  ['GUS', 'GameUserSettings.ini', 'mdi-file-cog-outline'],
+  ['GAME', 'Game.ini', 'mdi-file-cog-outline']
+];
+/* 启动参数字段（顺序即分服区展示顺序；__flags__ 特殊=命令行开关数组） */
+var LB_RULE_ARGV = [
+  ['map', '地图', 'str'], ['sessionName', '会话名 SessionName', 'str'],
+  ['port', '游戏端口', 'num'], ['queryPort', '查询端口', 'num'],
+  ['rconPort', 'RCON 端口', 'num'], ['clusterId', '集群 ID', 'str'],
+  ['clusterDir', '集群目录', 'str'], ['culture', '语言', 'str'],
+  ['maxPlayers', '最大玩家数', 'num'], ['platform', '平台', 'str'],
+  ['useDll', '启动方式', 'seg'], ['__flags__', '命令行开关', 'flags']
+];
+var LB_RULE_GROUPS = [
+  { t: '基本信息', k: ['map', 'sessionName'] },
+  { t: '端口', k: ['port', 'queryPort', 'rconPort'] },
+  { t: '集群', k: ['clusterId', 'clusterDir'] },
+  { t: '运行参数', k: ['culture', 'maxPlayers', 'platform'] },
+  { t: '启动方式', k: ['useDll'] },
+  { t: '附加参数', k: ['__flags__'] }
+];
+
+function lbRuleApi() { return (typeof LB_API === 'string' && LB_API) ? LB_API : 'https://data.whiterober.ccwu.cc'; }
+function lbRuleTok() { return (typeof lbSrvCtlToken === 'function') ? lbSrvCtlToken() : ''; }
+function lbRuleBust() { return '&t=' + Date.now() + Math.random().toString(36).slice(2, 6); }
+function lbRuleMsg(t, col) {
+  var el = document.getElementById('lbRuleMsg');
+  if (!el) return;
+  el.textContent = t || '';
+  el.style.color = col || '#9aa0b5';
+}
+/* 全服清单（与 lbPcfgAllList 同口径：LB.SERVERS 全量，Bob 一并入同构体系） */
+function lbRuleAllList() {
+  var out = [];
+  try { (LB.SERVERS || []).forEach(function (x) { if (x && x.abbr) out.push(x.abbr); }); } catch (e) {}
+  return out;
+}
+function lbRuleSrvName(ab) {
+  try { return LB.servName(ab) || ab; } catch (e) { return ab; }
+}
+function lbRuleTabName(fk) {
+  for (var i = 0; i < LB_RULE_TABS.length; i++) { if (LB_RULE_TABS[i][0] === fk) return LB_RULE_TABS[i][1]; }
+  return fk;
+}
+function lbRuleTypeOf(k) {
+  for (var i = 0; i < LB_RULE_ARGV.length; i++) { if (LB_RULE_ARGV[i][0] === k) return LB_RULE_ARGV[i][2]; }
+  return 'str';
+}
+function lbRuleLabelOf(k) {
+  for (var i = 0; i < LB_RULE_ARGV.length; i++) { if (LB_RULE_ARGV[i][0] === k) return LB_RULE_ARGV[i][1]; }
+  /* ini 键中文复用 LB_CFG_ZH_CI（不另建表） */
+  try {
+    if (LB_CFG_ZH_CI) {
+      var v = LB_CFG_ZH_CI[String(k).toLowerCase()];
+      if (v) return v;
+    }
+  } catch (e) {}
+  return k;
+}
+/* v7045（用户口径 2026-11-28「这个浮窗要有搜索功能，支持中英文」）：
+   匹配范围 = **中文标签（LB_CFG_ZH_CI，与「服务器规则」浮窗同一份）+ 英文键名**，不区分大小写。 */
+function lbRuleQ() { return String(LB_RULE.q || '').trim().toLowerCase(); }
+function lbRuleMatchKey(k) {
+  var q = lbRuleQ();
+  if (!q) return true;
+  var lab = '';
+  try { lab = String(lbRuleLabelOf(k) || '').toLowerCase(); } catch (e) {}
+  return lab.indexOf(q) >= 0 || String(k || '').toLowerCase().indexOf(q) >= 0;
+}
+var LB_RULE_Q_T = null;
+function lbRuleSearch(v) {
+  if (String(LB_RULE.q || '') !== String(v || '')) LB_RULE.sq = {};   /* v7046：换词重置搜索态折叠 */
+  LB_RULE.q = String(v || '');
+  try { if (LB_RULE_Q_T) clearTimeout(LB_RULE_Q_T); } catch (e0) {}
+  LB_RULE_Q_T = setTimeout(function () {
+    LB_RULE_Q_T = null;
+    try { lbRuleCfgRender(); } catch (e1) {}
+  }, 180);
+}
+function lbRuleQCount() {
+  var el = document.getElementById('lbRuleQCnt');
+  if (!el) return;
+  if (!lbRuleQ()) { el.textContent = ''; return; }
+  el.textContent = '匹配 ' + (LB_RULE.qhits || 0) + ' 项';
+}
+
+/* v7047：切换「只看各服不同」 */
+function lbRuleToggleMultiOnly() {
+  LB_RULE.multiOnly = !LB_RULE.multiOnly;
+  LB_RULE.sq = {};
+  var chip = document.getElementById('lbRuleMultiChip');
+  if (chip) {
+    chip.textContent = LB_RULE.multiOnly ? '看全部项' : '只看各服不同';
+    chip.style.background = LB_RULE.multiOnly ? '#7c3aed' : '#2a2a3a';
+    chip.style.color = LB_RULE.multiOnly ? '#fff' : '#a78bfa';
+  }
+  try { lbRuleCfgRender(); } catch (e) {}
+}
+/* v7047：ini 某键在 11 台之间取值是否不一致（判据与渲染里 mf 一致） */
+function lbRuleIniMulti(b, uid) {
+  var ki = (b && b.keyInfo) ? b.keyInfo[uid] : null;
+  if (!ki || !b.okList || !b.okList.length) return false;
+  var first = null;
+  for (var i = 0; i < b.okList.length; i++) {
+    var ab = b.okList[i];
+    var v = JSON.stringify(ki.vals.hasOwnProperty(ab) ? ki.vals[ab] : null);
+    if (i === 0) { first = v; continue; }
+    if (v !== first) return true;
+  }
+  return false;
+}
+function lbRuleIsLocked(ab, key) {
+  var a = LB_RULE.locks && LB_RULE.locks[ab];
+  return !!(a && a.indexOf(key) >= 0);
+}
+function lbRuleLoadingPane(msg) {
+  var pane = document.getElementById('lbRulePane');
+  if (pane) pane.innerHTML = '<div style="font-size:12px;color:#888;padding:10px 0">' + escapeHtml(msg || '读取中…') + '</div>';
+}
+
+/* ---------- 打开：骨架 100% 照 lbPluginCfgOpen（无服务器 chips） ---------- */
+function lbRuleCfgOpen() {
+  if (typeof lbRoleLevel === 'function' && lbRoleLevel() < 3) { lbToast('仅主宰者可用'); return; }
+  var old = document.getElementById('lbRuleOv');
+  if (old) old.remove();
+  LB_RULE.tab = 'ARGV';
+  LB_RULE.perSrv = {};
+  LB_RULE.data = null;
+  LB_RULE.base = {};
+  LB_RULE.multi = {};
+  LB_RULE.open = {};
+  LB_RULE.gopen = '';
+  LB_RULE.pending = {};
+  LB_RULE.ro = {};
+  LB_RULE.q = '';
+  LB_RULE.qhits = 0;
+  LB_RULE.sq = {};
+  LB_RULE.multiOnly = false;
+  LB_RULE.locks = LB_RULE.locks || {};   /* v7055：单服单键锁定表（与插件浮窗同源语义） */
+  LB_RULE.ini = { fk: 'GUS', perSrv: {}, built: null, loading: false, err: '', done: 0, total: 0 };
+  /* v7062：每次打开浮窗清掉切换缓存，避免沿用上一轮数据；状态时间戳归零保证首次必拉 */
+  LB_RULE.iniCache = {};
+  try { if (typeof LB_SRVCTL !== 'undefined' && LB_SRVCTL) LB_SRVCTL.ts = 0; } catch (eTS) {}
+
+  var ov = document.createElement('div');
+  ov.className = 'lb-picker-overlay lb-fs';
+  ov.id = 'lbRuleOv';
+  ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+  var btn = 'padding:7px 14px;border-radius:6px;border:none;background:#7c3aed;color:#fff;cursor:pointer;font-size:13px';
+  var btn2 = 'padding:7px 14px;border-radius:6px;border:1px solid #333;background:transparent;color:#bbb;cursor:pointer;font-size:13px';
+
+  var tabs = LB_RULE_TABS.map(function (t) {
+    var on = (LB_RULE.tab === t[0]);
+    return '<span class="lb-tipb" data-rtab="' + t[0] + '" onclick="lbRuleTab(\'' + t[0] + '\')"'
+      + ' style="cursor:pointer;display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:5px 10px;border-radius:7px;'
+      + 'border:1px solid ' + (on ? '#7c3aed' : '#2a2a3a') + ';background:' + (on ? '#7c3aed' : 'transparent')
+      + ';color:' + (on ? '#fff' : '#8b8ea0') + '"><i class="mdi ' + t[2] + '" style="font-size:14px"></i>' + t[1] + '</span>';
+  }).join('');
+
+  ov.innerHTML = '<div class="lb-modal-scroll" style="background:#1a1a24;border:1px solid #7c3aed55;border-radius:12px;width:660px;max-width:94vw;box-shadow:0 10px 40px rgba(0,0,0,.6);max-height:88vh;overflow:hidden;display:flex;flex-direction:column">'
+    + '<div class="lw-head"><span class="lw-title"><i class="mdi mdi-file-cog-outline"></i> 规则配置</span>'
+    + '<span id="lbRuleMeta" style="font-size:10px;color:#6b6f80;margin-left:auto;margin-right:8px;white-space:nowrap"></span>'
+    + '<button class="lw-x" onclick="document.getElementById(\'lbRuleOv\').remove()" title="关闭" aria-label="关闭"><i class="mdi mdi-close"></i></button></div>'
+    + '<div class="lw-body" style="padding:12px 16px 13px">'
+    + '<div id="lbRuleTabs" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">' + tabs + '</div>'
+    /* v7045：搜索（中文标签 / 英文键名） */
+    + '<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">'
+    + '<div style="flex:1;position:relative">'
+    + '<i class="mdi mdi-magnify" style="position:absolute;left:8px;top:50%;transform:translateY(-50%);font-size:14px;color:#5f6272;pointer-events:none"></i>'
+    + '<input id="lbRuleQ" type="text" autocomplete="off" placeholder="搜索（中文名 / 英文键名）…" oninput="lbRuleSearch(this.value)"'
+    + ' style="width:100%;box-sizing:border-box;padding:6px 8px 6px 28px;border-radius:6px;border:1px solid #2a2a3a;background:#12121a;color:#ddd;font-size:12px">'
+    + '</div>'
+    /* v7047：筛选「只看各服不同」—— 样式对齐「服务器规则」浮窗的 lb-cat-chip */
+    + '<span id="lbRuleMultiChip" class="lb-cat-chip" onclick="lbRuleToggleMultiOnly()"'
+    + ' style="cursor:pointer;padding:3px 9px;border-radius:9px;font-size:12px;background:#2a2a3a;color:#a78bfa;white-space:nowrap;flex:none">只看各服不同</span>'
+    + '<span id="lbRuleQCnt" style="font-size:10px;color:#6b7280;white-space:nowrap;flex:none"></span>'
+    + '</div>'
+    + '<div id="lbRulePane"><div style="font-size:12px;color:#888;padding:10px 0">读取中…</div></div>'
+    + '<div class="lb-srvctl-res lb-task-slot" id="lbRuleTasks" style="margin-top:12px"></div>'
+    + '</div>'
+    + '<div style="flex:none;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-top:1px solid #2a2a3a;background:#181820">'
+    + '<button id="lbRuleSave" onclick="lbRuleCfgSave(this)" style="' + btn + '">保存并生效</button>'
+    + '<button id="lbRuleUndo" onclick="lbRuleCfgReset()" disabled style="' + btn2 + ';opacity:.45;cursor:not-allowed">撤销改动</button>'
+    + '<button onclick="lbRuleCfgReload()" style="' + btn2 + '">重新读取</button>'
+    + '<span id="lbRuleDirty" style="font-size:11px;color:#f59e0b;font-weight:600"></span>'
+    + '<span id="lbRuleMsg" style="font-size:11px;color:#9aa0b5"></span>'
+    + '</div>'
+    + '</div>';
+  document.body.appendChild(ov);
+  /* v6797 教训：不启动任务同步 ⇒ .lb-task-slot 永远是空壳 */
+  try { if (typeof lbTaskSyncStart === 'function') lbTaskSyncStart(); } catch (eT) {}
+  /* v7039 教训：浮窗必须登记 tips 根，否则悬停无气泡 */
+  try { if (typeof lbTipsWatch === 'function') lbTipsWatch('lbRuleOv', 0); } catch (eW) {}
+  try { if (typeof lbTipsMark === 'function') lbTipsMark('lbRuleOv'); } catch (eM) {}
+  /* v7065：锁表回调原先无条件重绘，早于启动参数数据到达 ⇒ 闪一次「读取失败」。
+     ini 页照旧重绘；ARGV 页等 lbRuleCfgLoad 回来自己绘。 */
+  try {
+    lbRuleLocksLoad(function () {
+      try { if (LB_RULE.tab !== 'ARGV' || (LB_RULE.data && LB_RULE.data.ok)) lbRuleCfgRender(); } catch (e0) {}
+    });
+  } catch (e1) {}
+  /* v7061（用户报「div 完全没有」）：打开浮窗默认就是 ARGV，而这里原先从不拉服务器状态 ⇒
+     分服行的「运行中」徽章一个都不出。补一次状态拉取（回调里重绘）。 */
+  try { lbRuleSrvStatusFetch(); } catch (eSS) {}
+  lbRuleCfgLoad();
+}
+
+/* ---------- TAB 切换（数据源，不是地图） ---------- */
+function lbRuleTab(which) {
+  LB_RULE.tab = which || 'ARGV';
+  LB_RULE.open = {};
+  LB_RULE.gopen = '';
+  var box = document.getElementById('lbRuleTabs');
+  if (box) {
+    var kids = box.children;
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i], on = (k.getAttribute('data-rtab') === LB_RULE.tab);
+      k.style.borderColor = on ? '#7c3aed' : '#2a2a3a';
+      k.style.background = on ? '#7c3aed' : 'transparent';
+      k.style.color = on ? '#fff' : '#8b8ea0';
+    }
+  }
+  /* v7060（用户报「启动参数的运行中锁定不见了」）：ARGV 页此前从不拉服务器状态，
+     lbRuleSrvBusyOf 恒 false ⇒ 分服行的「运行中」徽章一个都不显示。
+     修法与 ini 分支一致：先拉状态，拉到后由回调重绘。 */
+  if (LB_RULE.tab === 'ARGV') {
+    try { lbRuleSrvStatusFetch(); } catch (eSTa) {}
+    lbRuleCfgRender();
+    return;
+  }
+  try { lbRuleSrvStatusFetch(); } catch (eST) {}   /* v7054：先拿状态，再决定可编辑性 */
+  if (!LB_CFG_ZH && typeof lbCfgLoadZh === 'function') {
+    lbRuleLoadingPane('加载中文键名…');
+    lbCfgLoadZh(function () { lbRuleIniLoadAll(LB_RULE.tab); });
+    return;
+  }
+  lbRuleIniLoadAll(LB_RULE.tab);
+}
+
+/* ---------- 全服读取（启动参数）：并发 11 台，对齐 lbPcfgLoadAll ---------- */
+function lbRuleCfgLoad() {
+  var meta = document.getElementById('lbRuleMeta');
+  if (meta) meta.textContent = '';
+  lbRuleLoadingPane('读取全服启动参数…');
+  var tk = lbRuleTok();
+  if (!tk) {
+    lbRuleLoadingPane('会话已过期，请重新登录后重试');
+    return;
+  }
+  var list = lbRuleAllList();
+  LB_RULE.allList = list;
+  LB_RULE.perSrv = {};
+  LB_RULE.pending = {};
+  var jobs = list.map(function (ab) {
+    return fetch(lbRuleApi() + '/api/srv/argv?server=' + encodeURIComponent(ab) + lbRuleBust(), {
+      headers: { 'Authorization': 'Bearer ' + tk }, cache: 'no-store'
+    }).then(function (r) { return r.json(); }).then(function (j) { LB_RULE.perSrv[ab] = j; })
+      .catch(function (e) { LB_RULE.perSrv[ab] = { ok: false, error: String(e) }; });
+  });
+  Promise.all(jobs).then(function () { lbRuleBuildAll(); lbRuleCfgRender(); });
+}
+
+/* 汇总（对齐 lbPcfgBuildAll）：items / present / multi / ro */
+function lbRuleBuildAll() {
+  var list = LB_RULE.allList || [];
+  var okList = list.filter(function (ab) { return LB_RULE.perSrv[ab] && LB_RULE.perSrv[ab].ok; });
+  var meta = document.getElementById('lbRuleMeta');
+  if (!okList.length) {
+    LB_RULE.data = { ok: false, error: '全服读取失败', okList: [], total: list.length };
+    if (meta) meta.textContent = '';
+    return;
+  }
+  var items = {}, present = {}, multi = {};
+  LB_RULE_ARGV.forEach(function (f) {
+    var k = f[0];
+    var pairs = okList.map(function (ab) {
+      var j = LB_RULE.perSrv[ab] || {};
+      if (k === '__flags__') return { ab: ab, v: (j.flags || []) };
+      var fl = j.fields || {};
+      return { ab: ab, v: (fl.hasOwnProperty(k) ? fl[k] : null) };
+    });
+    /* 锁定的服不参与「各服不同」判定（对齐 lbPcfgBuildAll 的 free 过滤） */
+    var free = pairs.filter(function (o) { return !lbRuleIsLocked(o.ab, k); });
+    var use = free.length ? free : pairs;
+    var s0 = JSON.stringify(use[0].v);
+    multi[k] = !use.every(function (o) { return JSON.stringify(o.v) === s0; });
+    items[k] = use[0].v;
+    present[k] = true;
+  });
+  LB_RULE.data = { ok: true, items: items, present: present, multi: multi, okList: okList, total: list.length };
+  LB_RULE.base = JSON.parse(JSON.stringify(items));
+  LB_RULE.multi = multi;
+  /* 底部只读区取第一台（与插件 readonly 取 first 同口径） */
+  var first = LB_RULE.perSrv[okList[0]] || {};
+  /* v7044：只读信息块已删，ro 仅保留标题栏要显示的注册表时间 */
+  LB_RULE.ro = { registryAt: (first.mtimes || {}).registry || '' };
+  if (meta) {
+    meta.textContent = '全服 ' + okList.length + '/' + list.length + ' 台读取成功'
+      + (LB_RULE.ro.registryAt ? (' · 注册表 ' + LB_RULE.ro.registryAt) : '');
+  }
+}
+
+/* ---------- 渲染分发 ---------- */
+function lbRuleCfgRender() {
+  var pane = document.getElementById('lbRulePane');
+  if (!pane) return;
+  if (LB_RULE.tab === 'ARGV') {
+    var d = LB_RULE.data;
+    /* v7065（用户报「启动参数每次首次打开都是拉取失败，然后自动变好」）：
+       根因 = 这里把「还没读完」和「读失败」混为一谈。浮窗打开时三条异步线并发，
+       锁表（几十毫秒）先回来就抢着重绘 ⇒ 数据还没到 ⇒ 渲染成红字失败，随后被正常重绘覆盖。
+       修法：未就绪（data 为空）→ 中性「读取中」；只有后端明确失败（data.ok === false）才显红字。 */
+    if (!d) {
+      pane.innerHTML = '<div style="font-size:12px;color:#888;padding:10px 0">读取全服启动参数…</div>';
+      return;
+    }
+    if (!d.ok) {
+      pane.innerHTML = '<div style="font-size:12px;color:#f87171;padding:10px 0">全服读取失败，请点「重新读取」</div>';
+      return;
+    }
+    pane.innerHTML = lbRulePaneArgvHtml();
+  } else {
+    pane.innerHTML = lbRulePaneIniHtml();
+  }
+  try { lbRuleDirtyCount(); } catch (e1) {}
+  try { lbRuleQCount(); } catch (e3) {}
+  try { if (typeof lbTipsMark === 'function') lbTipsMark('lbRuleOv'); } catch (e2) {}
+}
+
+/* ---------- 同构件 ---------- */
+/* v7064（用户口径 2026-11-28「全统一成总体中文 低可视副标题英文」）：
+   ini 折叠项标题 = 中文主标题 + 灰色小字英文原名；未收录的段名主标题仍用原名、不出副标题。 */
+var LB_RULE_SEC_ZH = [
+  ['serversettings', '服务器设置'],
+  ['sessionsettings', '会话设置'],
+  ['oasisaurtweaks', '绿洲龙调整'],
+  ['multihome', '多地址监听'],
+  ['messageoftheday', '每日消息'],
+  ['ragnarok', '仙境地图'],
+  ['scorchedearth', '焦土地图'],
+  ['/script/engine.gamesession', '引擎会话'],
+  ['%2fscript%2fengine.gamesession', '引擎会话'],
+  ['/script/shootergame.shootergamemode', '游戏模式'],
+  ['shootergameusersettings', '用户设置'],
+  ['scalabilitysettings', '画质设置'],
+  ['configoverride', '自定义配置']
+];
+function lbRuleSecZhOf(raw) {
+  var k = String(raw || '').toLowerCase();
+  for (var i = 0; i < LB_RULE_SEC_ZH.length; i++) {
+    if (LB_RULE_SEC_ZH[i][0] === k) return LB_RULE_SEC_ZH[i][1];
+  }
+  return '';
+}
+function lbRuleGroupHead(t, n, pend, skey, onForce, sub) {
+  /* v7045（BUG 修复，用户报「两个ini的折叠项都无法展开」）：
+     v7043 把段名归并成**小写 key**（`s0`）但展示用**原名**（`sDisp`），而折叠回调传的是展示名 ⇒
+     `LB_RULE.gopen === s0` 永不成立 ⇒ 点标题没反应。
+     修法：折叠/展开的键与展示文本分开 —— onclick 传 `skey`，比较也用 `skey`。 */
+  var kk = (skey === undefined || skey === null || skey === '') ? t : skey;
+  /* v7046（用户报「搜索结果里折叠项的箭头方向不对」）：
+     搜索时内容被强制展开，但箭头仍按 gopen 判断 ⇒ 显示「收起箭头 + 已展开内容」。
+     改为由调用方传入**实际展开态** onForce（boolean），保证箭头永远等于真实状态。 */
+  var on = (typeof onForce === 'boolean') ? onForce : (LB_RULE.gopen === kk);
+  var gt = String(kk).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  /* v7063（用户口径 2026-11-28「折叠项的 tips 完全没必要，项数不是已经显示出来了么」）：
+     去掉 title —— 项数与「已改」已经明文写在标题右侧，悬停再弹一遍纯属噪音。 */
+  return '<div onclick="lbRuleToggleGroup(\'' + gt + '\')"'
+    + ' style="cursor:pointer;display:flex;align-items:center;gap:5px;font-size:12px;font-weight:bold;'
+    + 'color:#a78bfa;margin:8px 0 2px;padding:3px 0;user-select:none">'
+    + '<i class="mdi mdi-' + (on ? 'chevron-down' : 'chevron-right') + '" style="font-size:15px"></i>'
+    + '<span>' + escapeHtml(t) + '</span>'
+    + (sub ? ('<span style="font-size:10px;font-weight:400;color:#4b4e5c">' + escapeHtml(sub) + '</span>') : '')
+    + '<span style="font-size:10px;font-weight:400;color:#6b7280">' + n + ' 项'
+    + (pend ? (' · 已改 ' + pend) : '') + '</span>'
+    + '</div>';
+}
+function lbRuleToggleGroup(t) {
+  if (lbRuleQ()) {
+    /* v7046：搜索态不互斥 —— 搜到的多组默认全展开，点哪组就单独收/展哪组 */
+    LB_RULE.sq = LB_RULE.sq || {};
+    LB_RULE.sq[t] = !LB_RULE.sq[t];
+  } else {
+    /* 与插件同规则：点同一个标题=收起，点别的=切过去（互斥，只展开一组） */
+    LB_RULE.gopen = (LB_RULE.gopen === t) ? '' : t;
+  }
+  lbRuleCfgRender();
+}
+function lbRuleToggleSub(uid) {
+  /* 与 lbPcfgToggleSub 同规则：同一时刻只允许展开一项 */
+  var on = !LB_RULE.open[uid];
+  LB_RULE.open = {};
+  if (on) LB_RULE.open[uid] = true;
+  lbRuleCfgRender();
+}
+/* v7045（用户口径 2026-11-28「显示是关的，但实际走 AsaApiLoader.exe；界面没真实反映」）：
+   原用**开关形态**表达 `useDll` —— `关 + AsaApiLoader.exe` 会被读成"没启用"（其实是双重否定：
+   `useDll=false` 的含义是「不用 DLL 直启」⇒ 走 API 加载器）。
+   改成**分段选择**（对齐插件浮窗 seg 圆角切换组 `data-segbox`/`data-seg`）：
+   两段 = 两种启动方式，当前生效项高亮；下方小字给实际 exe。P1 只读 ⇒ cursor:default、无 onclick。 */
+function lbRuleSegHtml(useDll) {
+  var cur = useDll ? 'dll' : 'api';
+  var segs = [['api', 'API 加载器'], ['dll', 'DLL 直启']];
+  var box = '<div data-segbox="1" data-v="' + cur + '" style="display:inline-flex;border:1px solid #2a2a3a;border-radius:7px;overflow:hidden">';
+  segs.forEach(function (sg) {
+    var on = (sg[0] === cur);
+    box += '<span data-seg="' + sg[0] + '" style="padding:4px 10px;font-size:12px;cursor:default;'
+      + 'background:' + (on ? '#7c3aed' : 'transparent') + ';color:' + (on ? '#fff' : '#8b8ea0')
+      + ';font-weight:' + (on ? '600' : '400') + '">' + sg[1] + '</span>';
+  });
+  box += '</div>'
+    + '<div style="font-size:10px;color:#5a5e6e;margin-top:4px">实际启动：'
+    + escapeHtml(useDll ? 'ArkAscendedServer.exe' : 'AsaApiLoader.exe') + '</div>';
+  return box;
+}
+function lbRuleValText(v, typ, missing) {
+  if (typ === 'seg') return lbRuleSegHtml(!!v);
+  /* v7049（用户口径 2026-11-28「每个服的项值都是空的，结果标各服不同」）：
+     缺键（该服 ini 没这一行）与「有键但值为空」在展示上必须分得开 ——
+     判定层把缺键补成 null、空值是 ''，两者 JSON 不等 => 标「各服不同」；
+     但旧展示把所有空都画成「—」，用户看不出差异从哪来。
+     现在：缺键 = 灰字「未配置」，空值 = 「—」。判定口径不动。 */
+  if (missing) {
+    return '<div style="font-size:12px;color:#8b8ea0;word-break:break-all">'
+      + '<span class="lb-tipb" style="cursor:help;border-bottom:1px dashed #4b4e5c"'
+      + ' title="该服 ini 里没有这一行（走游戏默认值），不是写了空值">未配置</span></div>';
+  }
+  var empty = (v === null || v === undefined || v === '');
+  return '<div style="font-size:12px;color:#ddd;word-break:break-all">'
+    + (empty ? '<span style="color:#5a5e6e">—</span>' : escapeHtml(String(v))) + '</div>';
+}
+function lbRuleFlagChips(arr) {
+  if (!arr || !arr.length) return '<div style="font-size:12px;color:#5a5e6e">（无）</div>';
+  return '<div style="display:flex;flex-wrap:wrap;gap:6px">' + arr.map(function (x) {
+    return '<span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:3px 8px;border-radius:7px;'
+      + 'border:1px solid #2a2a3a;background:#12121a;color:#c9c9d6">'
+      + '<i class="mdi mdi-check" style="font-size:12px;color:#22c55e"></i>' + escapeHtml(String(x)) + '</span>';
+  }).join('') + '</div>';
+}
+/* 单行（对齐 lbPcfgRow 的版式：左 40% 标签 + 右值 + 右侧分服按钮） */
+function lbRuleRowHtml(uid, label, sub, multi, ctrl, subRowsHtml, roTip) {
+  var opened = !!LB_RULE.open[uid];
+  var uidq = String(uid).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  var ctrlHtml = multi
+    ? ('<span onclick="lbRuleToggleSub(\'' + uidq + '\')" title="各服取值不同，点此展开逐台查看"'
+       + ' style="cursor:pointer;display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#fbbf24">'
+       + '<i class="mdi mdi-vector-difference" style="font-size:15px"></i>各服不同</span>')
+    : ctrl;
+  var ro = roTip
+    ? ('<span class="lb-tipb" style="font-size:10px;color:#4b4e5c;margin-left:6px;cursor:help" title="'
+       + lbMdEsc(roTip) + '">只读</span>')
+    : '';
+  return '<div data-rowkey="' + escapeHtml(uid) + '" style="padding:6px 0;border-top:1px solid #23232e">'
+    + '<div style="display:flex;gap:10px;align-items:flex-start">'
+    + '<div style="flex:0 0 40%;min-width:0"><div style="font-size:12px;color:#c9c9d6;line-height:1.4">'
+    + escapeHtml(label) + ro + '</div>'
+    + (sub ? ('<div style="font-size:10px;color:#5f6272;word-break:break-all;line-height:1.35">' + escapeHtml(sub) + '</div>') : '')
+    + '</div>'
+    + '<div data-vbox="1" style="flex:1;min-width:0">' + ctrlHtml + '</div>'
+    + '<div style="flex:none;padding-top:1px"><span class="lb-pcfg-subbtn' + (opened ? ' on' : '') + '"'
+    + ' onclick="lbRuleToggleSub(\'' + uidq + '\')" title="分服查看（逐台）">'
+    + '<i class="mdi mdi-' + (opened ? 'chevron-up' : 'tune-variant') + '"></i></span></div>'
+    + '</div>'
+    + (opened ? (subRowsHtml || '') : '')
+    + '</div>';
+}
+
+/* ---------- 启动参数（全服） ---------- */
+function lbRuleValOf(ab, k) {
+  /* v7057（用户口径「与插件浮窗完全一致」）：`__main__` = 主行（全服统一值容器）。
+     插件浮窗的主行改一次会套用到所有「未锁定」服；这里用同一个虚拟服代号承载主 patch。 */
+  if (ab === '__main__') {
+    var d0 = LB_RULE.data || {};
+    if (k === '__flags__') return (d0.items || {}).__flags__ || [];
+    var it0 = (d0.items || {});
+    return it0.hasOwnProperty(k) ? it0[k] : null;
+  }
+  var j = (LB_RULE.perSrv || {})[ab] || {};
+  if (k === '__flags__') return j.flags || [];
+  var f = j.fields || {};
+  return f.hasOwnProperty(k) ? f[k] : null;
+}
+/* ===== v7052（P2-2）：启动参数**编辑** =====
+   pending 键 = `服务器|字段`，值 = 新值（flags 为数组）。
+   对齐「插件配置」浮窗的编辑模型：**逐台改、逐台存**，不做跨服批量套用（方案 §9 不做）。 */
+function lbRulePendingKey(ab, k) { return String(ab) + '|' + String(k); }
+function lbRulePendingOf(ab, k) {
+  var key = lbRulePendingKey(ab, k);
+  return (LB_RULE.pending && LB_RULE.pending.hasOwnProperty(key)) ? LB_RULE.pending[key] : null;
+}
+function lbRuleValNow(ab, k) {
+  var v = lbRulePendingOf(ab, k);
+  return (v === null) ? lbRuleValOf(ab, k) : v;
+}
+function lbRuleSameVal(a, b) {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    var xa = Array.isArray(a) ? a.join(' ') : String(a == null ? '' : a);
+    var xb = Array.isArray(b) ? b.join(' ') : String(b == null ? '' : b);
+    return xa === xb;
+  }
+  var sa = (a === null || a === undefined) ? '' : String(a);
+  var sb = (b === null || b === undefined) ? '' : String(b);
+  return sa === sb;
+}
+function lbRuleSetPending(ab, k, v) {
+  var key = lbRulePendingKey(ab, k);
+  LB_RULE.pending = LB_RULE.pending || {};
+  if (lbRuleSameVal(lbRuleValOf(ab, k), v)) delete LB_RULE.pending[key];
+  else LB_RULE.pending[key] = v;
+  try { lbRuleMarkPendingUi(key, !!(LB_RULE.pending[key] !== undefined)); } catch (e1) {}
+  try { lbRuleDirtyCount(); } catch (e2) {}
+}
+/* 只改样式，不重绘 —— 重绘会让输入框失焦（输入中途丢焦点就废了） */
+function lbRuleMarkPendingUi(key, on) {
+  var els = document.querySelectorAll('[data-edit="' + String(key).replace(/"/g, '') + '"]');
+  for (var i = 0; i < els.length; i++) {
+    els[i].style.borderColor = on ? '#f59e0b' : '#2a2a3a';
+    els[i].style.background = on ? '#1c1726' : '#12121a';
+  }
+}
+function lbRuleEditHtml(ab, k, typ) {
+  var v = lbRuleValNow(ab, k);
+  var abq = String(ab).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  var kq = String(k).replace(/'/g, "\\'");
+  var dirty = lbRulePendingOf(ab, k) !== null;
+  /* v7055：与 lbPcfgCtrl(small=1) 逐项对齐 —— padding 4px 7px / font-size 11px / border #333 */
+  var st = 'width:100%;box-sizing:border-box;padding:4px 7px;border-radius:5px;border:1px solid '
+    + (dirty ? '#f59e0b' : '#333') + ';background:' + (dirty ? '#1c1726' : '#12121a')
+    + ';color:#ddd;font-size:11px';
+  var did = escapeHtml(lbRulePendingKey(ab, k));
+  if (typ === 'flags') {
+    var t = Array.isArray(v) ? v.join(' ') : String(v == null ? '' : v);
+    return '<input type="text" data-edit="' + did + '" value="' + escapeHtml(t) + '"'
+      + ' placeholder="-NoBattlEye -usestore …"'
+      + ' onchange="lbRuleSetPending(\'' + abq + '\',\'' + kq
+      + '\',this.value.split(/\s+/).filter(function(x){return !!x}))"'
+      + ' style="' + st + '">'
+      + '<div style="font-size:10px;color:#5a5e6e;margin-top:3px">空格分隔，每项以 - 开头</div>';
+  }
+  var ityp = (typ === 'num') ? 'number' : 'text';
+  return '<input type="' + ityp + '" data-edit="' + did + '"'
+    + ' value="' + escapeHtml(v === null || v === undefined ? '' : String(v)) + '"'
+    + ' oninput="lbRuleSetPending(\'' + abq + '\',\'' + kq + '\',this.value)"'
+    + ' style="' + st + '">';
+}
+/* v7057：主行值位改为**可编辑**（与插件浮窗 `lbPcfgCtrl(key, typ, val, present, '', false)` 完全一致）：
+   改一次 = 保存时套用到**所有未锁定**的服；锁定服保留自己的值（分服区可见）。
+   `seg`（启动方式）仍只读 —— 它决定起哪个 exe，与起服流程强耦合（P2 既定口径，未变）。 */
+function lbRuleReadonlyValHtml(k) {
+  var typ = lbRuleTypeOf(k);
+  var d = LB_RULE.data || {};
+  var v = (d.items || {})[k];
+  if (typ === 'seg') return lbRuleValText(v, 'seg');
+  return lbRuleEditHtml('__main__', k, typ);
+}
+function lbRuleSubRowsArgv(k) {
+  var typ = lbRuleTypeOf(k);
+  var lk = lbRuleLockKeyArgv(k);
+  var out = '';
+  ((LB_RULE.data || {}).okList || []).forEach(function (ab) {
+    var locked = lbRuleIsLocked(ab, lk);
+    /* v7052（P2-2）：启动方式（seg / useDll）本轮仍只读 —— 它决定起哪个 exe，
+       与「起服流程」强耦合，不放进 P2 的可写范围。其余字段一律给输入框。
+       v7055：**锁定 ⇒ 一律只读**（与插件浮窗一致：锁住的项不给改）。 */
+    var ctrl = ((typ === 'seg') || locked)
+      ? lbRuleValText(lbRuleValNow(ab, k), (typ === 'seg' ? 'seg' : typ))
+      : lbRuleEditHtml(ab, k, typ);
+    var badge = lbRuleSrvBusyOf(ab)
+      ? '<span class="lb-tipb" style="color:#fbbf24" title="该服运行中，改启动参数需重启才生效">'
+        + '<i class="mdi mdi-restart" style="font-size:11px"></i></span>'
+      : '';
+    out += lbRuleSubRowHtml(ab, ctrl, locked, lk, badge);
+  });
+  return out ? lbRuleSubBox(out) : '';
+}
+function lbRulePaneArgvHtml() {
+  var d = LB_RULE.data || {};
+  var items = d.items || {}, multi = d.multi || {};
+  var q = lbRuleQ();
+  var html = '', hits = 0, hitsAll = 0;
+  LB_RULE_GROUPS.forEach(function (g) {
+    var rows = '', n = 0;
+    g.k.forEach(function (k) {
+      if (!(k in items)) return;
+      if (q && !lbRuleMatchKey(k)) return;   /* v7045：搜索过滤 */
+      hitsAll++;   /* v7048：过搜索的全集（空态区分「没这键」与「有但全一致」） */
+      if (LB_RULE.multiOnly && !multi[k]) return;   /* v7047：只看各服不同 */
+      n++;
+      rows += lbRuleRowHtml(k, lbRuleLabelOf(k), k, !!multi[k],
+        lbRuleReadonlyValHtml(k), lbRuleSubRowsArgv(k), null);   /* v7052：P2 起可编辑，不再标只读 */
+    });
+    if (!n) return;
+    hits += n;
+    /* v7046：搜索态各组独立展开（sq 记录被手动收起的），非搜索态按互斥 gopen */
+    var on = q ? !(LB_RULE.sq && LB_RULE.sq[g.t]) : (LB_RULE.gopen === g.t);
+    html += '<div style="margin-bottom:10px">' + lbRuleGroupHead(g.t, n, 0, g.t, on) + (on ? rows : '') + '</div>';
+  });
+  /* v7044（用户口径 2026-11-28「只读信息 无需显示，都没有意义」）：
+     启动器 / MOD 参数 / 注册表模板 / 完整命令行（全服）整块移除，不再渲染。 */
+  LB_RULE.qhits = hits;
+  if (!hits) {
+    if (q && LB_RULE.multiOnly) return '<div style="font-size:12px;color:#888;padding:10px 0">'
+      + (hitsAll ? ('匹配 ' + hitsAll + ' 项，但全服取值一致') : '无匹配项') + '</div>';
+    if (q) return '<div style="font-size:12px;color:#888;padding:10px 0">无匹配项</div>';
+    if (LB_RULE.multiOnly) return '<div style="font-size:12px;color:#888;padding:10px 0">没有各服取值不同的项</div>';
+  }
+  return html;
+}
+
+/* ---------- 两个 ini（全服，并发受 LB_CFG_CONC 限制） ---------- */
+function lbRuleIniLoadAll(fk, force) {
+  fk = (fk === 'GAME') ? 'GAME' : 'GUS';
+  var ini = LB_RULE.ini;
+  /* v7062（用户报「每次切换TAB都要重新读取，太浪费性能」）：
+     同一 fk 60 秒内直接复用缓存，不再重读 11 台；点「重新读取」传 force=true 强制刷。 */
+  LB_RULE.iniCache = LB_RULE.iniCache || {};
+  var _c = LB_RULE.iniCache[fk];
+  if (!force && _c && _c.built && (Date.now() - _c.at) < 60000) {
+    ini.fk = fk;
+    ini.perSrv = _c.perSrv;
+    ini.built = _c.built;
+    ini.loading = false;
+    ini.err = '';
+    ini.done = _c.total || 0;
+    ini.total = _c.total || 0;
+    LB_RULE.allList = _c.allList || lbRuleAllList();
+    lbRuleCfgRender();
+    return;
+  }
+  ini.fk = fk;
+  ini.perSrv = {};
+  ini.built = null;
+  ini.loading = true;
+  ini.err = '';
+  ini.done = 0;
+  var list = lbRuleAllList();
+  LB_RULE.allList = list;
+  ini.total = list.length;
+  lbRuleLoadingPane('读取 ini（0/' + list.length + ' 台）…');
+  var tk = lbRuleTok();
+  if (!tk) {
+    ini.loading = false;
+    ini.err = '会话已过期，请重新登录后重试';
+    lbRuleCfgRender();
+    return;
+  }
+  var idx = 0;
+  var CONC = (typeof LB_CFG_CONC === 'number' && LB_CFG_CONC > 0) ? LB_CFG_CONC : 2;
+  function one() {
+    if (idx >= list.length) {
+      /* v7043：两条并发链各自跑到底 ⇒ 先到的那条可能在最后一条还没落库时就构建，
+         表现为瞬态「全服 10/11 台」。改为**等全部落库**再构建（只有最迟的那条会执行）。 */
+      if (ini.done < list.length) return;
+      ini.loading = false;
+      lbRuleIniBuildAll();
+      /* v7062：读完落缓存，60 秒内切回该 TAB 直接渲染 */
+      try {
+        LB_RULE.iniCache = LB_RULE.iniCache || {};
+        LB_RULE.iniCache[fk] = { perSrv: ini.perSrv, built: ini.built, at: Date.now(),
+                                 total: ini.total, allList: LB_RULE.allList || [] };
+      } catch (eC) {}
+      lbRuleCfgRender();
+      return;
+    }
+    var ab = list[idx++];
+    fetch(lbRuleApi() + '/api/cfg_rules?server=' + encodeURIComponent(ab) + '&file=' + fk + lbRuleBust(), {
+      headers: { 'Authorization': 'Bearer ' + tk }, cache: 'no-store'
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      if (LB_RULE.tab !== fk) return;
+      ini.perSrv[ab] = j;
+    }).catch(function (e) {
+      if (LB_RULE.tab !== fk) return;
+      ini.perSrv[ab] = { ok: false, error: String(e) };
+    }).then(function () {
+      if (LB_RULE.tab !== fk) return;
+      ini.done++;
+      lbRuleLoadingPane('读取 ini（' + ini.done + '/' + ini.total + ' 台）…');
+      one();
+    });
+  }
+  for (var c = 0; c < Math.min(CONC, list.length); c++) one();
+}
+function lbRuleSecRank(s0, uids, keyInfo) {
+  if (s0 === '__ovr__') return 200;   /* v7046：ConfigOverride 独立折叠项排最后 */
+  var best = 999;
+  (uids || []).forEach(function (uid) {
+    var ki = keyInfo[uid];
+    if (!ki) return;
+    var r = (typeof lbCfgInfoRank === 'function') ? lbCfgInfoRank(ki.key) : -1;
+    if (r >= 0 && r < best) best = r;
+  });
+  if (best < 999) return best;
+  if (/gameusersettings/i.test(s0)) return 50;
+  if (/serversettings/i.test(s0)) return 60;
+  return 100;
+}
+function lbRuleIniBuildAll() {
+  var ini = LB_RULE.ini;
+  var list = LB_RULE.allList || [];
+  var okList = list.filter(function (ab) { return ini.perSrv[ab] && ini.perSrv[ab].ok; });
+  var order = [], secKeys = {}, keyInfo = {}, secName = {};
+  var OVR = '__ovr__';
+  okList.forEach(function (ab) {
+    var items = (ini.perSrv[ab] || {}).items || [];
+    items.forEach(function (it) {
+      var s0 = String(it.section || '');
+      var k = String(it.key || '');
+      /* v7043：各服 ini 的**段名/键名大小写不一致**（实测 Game.ini 同时存在
+         `/Script/ShooterGame.ShooterGameMode` 与 `/script/shootergame.shootergamemode`）
+         ⇒ 归并键用**小写**，展示名取**首次出现**的原始写法，避免同一段被拆成两组。
+         v7046（用户口径 2026-11-28「ConfigOverride 专门独立成一个折叠项」）：
+         `ConfigOverride*` 是**同键多行、每行一条自定义配置**（ARK 正常语法）
+         ⇒ ① 全部归到虚拟段 `__ovr__`，段末单独一个折叠项；
+            ② uid 带上 occurrence ⇒ **每条独立成行**（原实现同键只保留最后一条，属展示错误）。 */
+      var isOvr = /^configoverride/i.test(k);
+      var sL = isOvr ? OVR : s0.toLowerCase();
+      var kL = k.toLowerCase();
+      var uid = sL + '|' + kL + (it.dup ? ('#' + (it.occurrence || 0)) : '');
+      if (order.indexOf(sL) < 0) {
+        order.push(sL);
+        secKeys[sL] = [];
+        /* v7064：段名统一存**英文原名**，中文由 lbRuleSecZhOf 在渲染时补（主中文 / 副英文） */
+        secName[sL] = isOvr ? 'ConfigOverride' : s0;
+      }
+      if (!keyInfo[uid]) {
+        /* v7054（P3-2）：`sec` 是展示名（虚拟段 __ovr__ 会是「ConfigOverride（自定义配置）」），
+           写接口必须拿真实 ini 段名 ⇒ 额外记录 sects[服] = 原始 section。 */
+        keyInfo[uid] = { sec: secName[sL], key: k, occ: (it.occurrence || 0),
+                         vals: {}, sects: {}, dup: false, masked: false, changed: false };
+        secKeys[sL].push(uid);
+      }
+      keyInfo[uid].vals[ab] = it.value;
+      keyInfo[uid].sects[ab] = s0;
+      if (it.dup) keyInfo[uid].dup = true;
+      if (it.masked) keyInfo[uid].masked = true;
+      if (it.changed === true) keyInfo[uid].changed = true;
+    });
+  });
+  order.sort(function (a, b) {
+    return lbRuleSecRank(a, secKeys[a], keyInfo) - lbRuleSecRank(b, secKeys[b], keyInfo);
+  });
+  ini.built = { order: order, secKeys: secKeys, keyInfo: keyInfo, secName: secName,
+                okList: okList, total: list.length };
+}
+/* ===== v7054（P3-2）：ini **写入**（仅停服可改）=====
+   硬约束：引擎退出时会把内存态写回 ini ⇒ 运行中写必然被覆盖，后端已直接 409。
+   前端只做三件事：① 按服状态决定单元格「可编辑 / 锁」；② 保存前再查一次状态；③ 去掉 P1 写死的「只读」徽标。 */
+function lbRuleSrvStatusOf(ab) {
+  var d = (typeof LB_SRVCTL !== 'undefined' && LB_SRVCTL && LB_SRVCTL.data) ? LB_SRVCTL.data : null;
+  if (!d || !d.length) return '';
+  var t = String(ab || '').toLowerCase();
+  for (var i = 0; i < d.length; i++) {
+    var o = d[i] || {};
+    var nm = String(o.server || o.abbr || o.id || '').toLowerCase();
+    if (nm && nm === t) return String(o.status || '');
+  }
+  return '';
+}
+function lbRuleSrvBusyOf(ab) {
+  var st = lbRuleSrvStatusOf(ab);
+  return st === 'Running' || st === 'Starting';
+}
+/* 拉一次全服状态（复用既有 /api/srvctl/status，不新增接口）；拉到后重绘 ini 面板 */
+function lbRuleSrvStatusFetch(cb, force) {
+  var tk = lbRuleTok();
+  var list = lbRuleAllList();
+  if (!list.length) { if (cb) cb(); return; }
+  /* v7062：20 秒内复用已有状态 —— 切换 TAB 不再每次打 /api/srvctl/status */
+  if (!force && typeof LB_SRVCTL !== 'undefined' && LB_SRVCTL
+      && Array.isArray(LB_SRVCTL.data) && LB_SRVCTL.data.length
+      && (Date.now() - (LB_SRVCTL.ts || 0)) < 20000) {
+    if (cb) cb();
+    return;
+  }
+  fetch(lbRuleApi() + '/api/srvctl/status?servers=' + encodeURIComponent(list.join(',')) + lbRuleBust(), {
+    headers: tk ? { 'Authorization': 'Bearer ' + tk } : {}, cache: 'no-store'
+  }).then(function (r) { return r.json(); }).then(function (j) {
+    var arr = (j && j.servers) || [];
+    if (typeof LB_SRVCTL !== 'undefined' && LB_SRVCTL) {
+      LB_SRVCTL.data = Array.isArray(arr) ? arr : [];
+      LB_SRVCTL.ts = Date.now();   /* v7062：TTL 起点 */
+    }
+    /* v7060：ARGV 页也依赖 LB_SRVCTL.data（运行中徽章）⇒ 两个 tab 都要重绘
+       v7061：ARGV 数据还没到位时不要重绘（否则闪一下「全服读取失败」，等 lbRuleCfgLoad 回来再绘） */
+    try { if (LB_RULE.tab !== 'ARGV' || (LB_RULE.data && LB_RULE.data.ok)) lbRuleCfgRender(); } catch (eR) {}
+    if (cb) cb();
+  }).catch(function () { if (cb) cb(); });
+}
+/* ---- ini 的 pending 模型（键 = `服@uid`；与 ARGV 的 `服|字段` 不冲突）---- */
+function lbRuleIniKey(ab, uid) { return String(ab) + '@' + String(uid); }
+function lbRuleIniMeta(uid) {
+  var b = (LB_RULE.ini || {}).built;
+  return (b && b.keyInfo) ? b.keyInfo[uid] : null;
+}
+function lbRuleIniValOf(ab, uid) {
+  var ki = lbRuleIniMeta(uid);
+  if (!ki || !ki.vals) return null;
+  /* v7057：`__main__` = 主行；取值口径与插件浮窗一致 —— 用第一台已读服的当前值作基准 */
+  if (ab === '__main__') {
+    var b0 = (LB_RULE.ini || {}).built || {};
+    var first = ((b0.okList || [])[0]) || '';
+    return (first && ki.vals.hasOwnProperty(first)) ? ki.vals[first] : null;
+  }
+  if (!ki.vals.hasOwnProperty(ab)) return null;
+  return ki.vals[ab];
+}
+function lbRuleIniPendingOf(ab, uid) {
+  var k = lbRuleIniKey(ab, uid);
+  return (LB_RULE.pending && LB_RULE.pending.hasOwnProperty(k)) ? LB_RULE.pending[k] : null;
+}
+function lbRuleIniSetPending(ab, uid, v) {
+  var k = lbRuleIniKey(ab, uid);
+  LB_RULE.pending = LB_RULE.pending || {};
+  if (lbRuleSameVal(lbRuleIniValOf(ab, uid), v)) delete LB_RULE.pending[k];
+  else LB_RULE.pending[k] = v;
+  try { lbRuleMarkPendingUi(k, !!(LB_RULE.pending[k] !== undefined)); } catch (e1) {}
+  try { lbRuleDirtyCount(); } catch (e2) {}
+}
+/* 单台单元格：运行中 ⇒ 值 + 运行图标（悬停说明原因）；停服 ⇒ 输入框
+   v7058：运行中图标由 mdi-lock 改为 mdi-play-circle-outline —— 锁语义只留给行尾「锁定」按钮 */
+function lbRuleIniCellHtml(ab, uid, ki, o) {
+  if (ki && ki.masked) return lbRuleValText('******', 'str');
+  /* v7067（用户口径 2026-11-28「未配置在停服状态下应该也要能填才对啊？」）：
+     缺配置项（该服 ini 没这一行）在**停服**时给输入框，保存时后端新增该行；
+     运行中仍只读（引擎退出会覆盖 ini）。 */
+  var _isNew = !!(o && o.miss);
+  if (_isNew && lbRuleSrvBusyOf(ab)) return lbRuleValText(null, 'str', true);
+  if (lbRuleSrvBusyOf(ab)) {
+    return '<div style="display:flex;align-items:center;gap:6px">' + lbRuleValText(o.v, 'str')
+      + '<span class="lb-tipb" style="font-size:10px;color:#fbbf24;cursor:help;flex:none"'
+      + ' title="该服运行中：引擎退出时会把内存里的配置覆盖回 ini，所以只能停服后再改">'
+      + '<i class="mdi mdi-play-circle-outline" style="font-size:13px"></i></span></div>';
+  }
+  var abq = String(ab).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  var uidq = String(uid).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  var dirty = lbRuleIniPendingOf(ab, uid) !== null;
+  /* v7055：与 lbPcfgCtrl(small=1) 逐项对齐 —— padding 4px 7px / font-size 11px / border #333 */
+  var st = 'width:100%;box-sizing:border-box;padding:4px 7px;border-radius:5px;border:1px solid '
+    + (dirty ? '#f59e0b' : '#333') + ';background:' + (dirty ? '#1c1726' : '#12121a')
+    + ';color:#ddd;font-size:11px';
+  return '<input type="text" data-edit="' + escapeHtml(lbRuleIniKey(ab, uid)) + '"'
+    + ' value="' + escapeHtml(o.v === null || o.v === undefined ? '' : String(o.v)) + '"'
+    + (_isNew ? ' placeholder="未配置 · 填写后新增此行"' : '')
+    + ' oninput="lbRuleIniSetPending(\'' + abq + '\',\'' + uidq + '\',this.value)"'
+    + ' style="' + st + '">';
+}
+/* ini 保存：按服分组、逐台串行（每台一个 ini 文件，互不干扰；串行便于逐台报错） */
+function lbRuleCfgSaveIni(btn, force) {
+  var ini = LB_RULE.ini || {};
+  var b = ini.built || {};
+  var pend = LB_RULE.pending || {};
+  var keys = Object.keys(pend);
+  if (!keys.length) { lbRuleMsg('没有发现改动', '#9aa0b5'); return; }
+  var fk = ini.fk || 'GUS';
+  var bySrv = {}, order = [], bad = 0, lockSkip2 = 0;
+  keys.forEach(function (k) {
+    var i = k.indexOf('@');
+    if (i <= 0) return;
+    var ab = k.slice(0, i), uid = k.slice(i + 1);
+    var ki = (b.keyInfo || {})[uid];
+    if (!ki) { bad++; return; }
+    var sect = (ki.sects && ki.sects.hasOwnProperty(ab)) ? ki.sects[ab] : ki.sec;
+    /* v7055：锁定项保存时跳过 */
+    if (lbRuleIsLocked(ab, lbRuleLockKeyIni(ini.fk, sect, ki.key))) { lockSkip2++; return; }
+    var oldV = lbRuleIniValOf(ab, uid);
+    if (!bySrv[ab]) { bySrv[ab] = []; order.push(ab); }
+    bySrv[ab].push({ section: sect, key: ki.key,
+                     old: (oldV === null ? '' : String(oldV)),
+                     new: String(pend[k]), occurrence: (ki.occ || 0),
+                     create: (oldV === null) });   /* v7067：本服没有这行 ⇒ 后端新增 */
+  });
+  if (!order.length) {
+    lbRuleMsg('有 ' + bad + ' 项无法定位、' + lockSkip2 + ' 项已锁定，未写入', '#f87171');
+    return;
+  }
+  if (lockSkip2) { try { lbRuleMsg(lockSkip2 + ' 项已锁定，本次跳过', '#fbbf24'); } catch (eLS2) {} }
+  /* v7057：ini 主行（`__main__@uid`）展开到所有「未锁定 + 当前可写（非运行中）」的服 */
+  try {
+    keys.forEach(function (key) {
+      if (key.indexOf('__main__@') !== 0) return;
+      var uu = key.slice(9), vv2 = pend[key], ki2 = (b.keyInfo || {})[uu];
+      if (!ki2) return;
+      (b.okList || []).forEach(function (ab2) {
+        if (lbRuleSrvBusyOf(ab2)) return;
+        var sc2 = (ki2.sects && ki2.sects.hasOwnProperty(ab2)) ? ki2.sects[ab2] : ki2.sec;
+        if (lbRuleIsLocked(ab2, lbRuleLockKeyIni(fk, sc2, ki2.key))) return;
+        var ov2 = lbRuleIniValOf(ab2, uu);
+        if (!bySrv[ab2]) { bySrv[ab2] = []; order.push(ab2); }
+        bySrv[ab2].push({ section: sc2, key: ki2.key,
+                          old: (ov2 === null ? '' : String(ov2)),
+                          new: String(vv2), occurrence: (ki2.occ || 0),
+                          create: (ov2 === null) });   /* v7067 */
+      });
+    });
+  } catch (eMN2) {}
+  var busy = order.filter(function (ab) { return lbRuleSrvBusyOf(ab); });
+  if (busy.length) {
+    lbRuleMsg('以下服务器正在运行，请先停服再改：' + busy.join('、'), '#f87171');
+    return;
+  }
+  if (!force) {
+    lbRuleMsg('确认写入 ' + keys.length + ' 处 ini 改动（涉及 ' + order.length + ' 台）？再点一次「确认写入」', '#fbbf24');
+    btn.textContent = '确认写入';
+    btn.style.background = '#b45309';
+    btn.onclick = function () { lbRuleCfgSaveIni(btn, true); };
+    return;
+  }
+  var tk = lbRuleTok();
+  if (!tk) { lbRuleMsg('会话已过期，请重新登录', '#f87171'); return; }
+  btn.disabled = true;
+  btn.style.opacity = '.6';
+  btn.textContent = '写入中…';
+  var doneSrv = 0, totalItems = 0, errs = [], reload = [], okSrv = [];
+  function restoreBtn() {
+    btn.disabled = false;
+    btn.style.opacity = '';
+    btn.textContent = '保存并生效';
+    btn.style.background = '#7c3aed';
+    btn.onclick = function () { lbRuleCfgSave(btn); };
+  }
+  function postOne(ab) {
+    var ent = (ini.perSrv || {})[ab] || {};
+    var body = { server: ab, file: fk, expectMtime: ent.ini_mtime, items: bySrv[ab] };
+    return fetch(lbRuleApi() + '/api/cfg_rules/save?t=' + Date.now(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tk },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); });
+  }
+  function step(i) {
+    if (i >= order.length) { finish(); return; }
+    var ab = order[i];
+    lbRuleMsg('写入 ' + ab + ' 的 ' + lbRuleTabName(fk) + '（' + (i + 1) + '/' + order.length + '）…', '#9aa0b5');
+    postOne(ab).then(function (x) {
+      var j = x.j || {};
+      if (j.ok) { doneSrv++; okSrv.push(ab); totalItems += (j.count || 0); step(i + 1); return; }
+      var cd = String(j.code || '');
+      if (cd === 'srv_running') errs.push(ab + '：运行中，请先停服');
+      else if (cd === 'mtime_conflict') { errs.push(ab + '：ini 已被改动，请重新读取'); reload.push(ab); }
+      else if (cd === 'value_changed') { errs.push(ab + '：值已被别处改动，请重新读取'); reload.push(ab); }
+      else if (cd === 'not_found') errs.push(ab + '：有键在 ini 里找不到');
+      else errs.push(ab + '：' + String(j.error || ('HTTP ' + x.s)));
+      step(i + 1);
+    }).catch(function (e) {
+      errs.push(ab + '：' + String(e));
+      step(i + 1);
+    });
+  }
+  function finish() {
+    restoreBtn();
+    try { lbRuleCfgResetPendingOf(okSrv); } catch (eP) {}
+    if (errs.length) {
+      lbRuleMsg('部分失败 ' + errs.length + ' 台 —— ' + errs.join('；'), '#f87171');
+    }
+    if (doneSrv) {
+      lbRuleMsg('已写入 ' + doneSrv + ' 台 / ' + totalItems + ' 项 · 需启动该服才生效', '#4ade80');
+      /* v7066（用户报「点了保存 然后值又变回来了」）：必须 force —— 否则命中 v7062 的 60s
+         数据缓存，直接渲染保存前的旧值；后端也已改为写后即时刷新该服快照条目。 */
+      try { lbRuleIniLoadAll(fk, true); } catch (eL) {}
+      try { lbRuleSrvStatusFetch(); } catch (eS) {}
+    } else if (reload.length) {
+      try { lbRuleIniLoadAll(fk, true); } catch (eL2) {}
+    }
+  }
+  step(0);
+}
+/* 只清本次写过的服的 pending（其它服的未保存改动保留） */
+function lbRuleCfgResetPendingOf(srvList) {
+  var hit = {};
+  (srvList || []).forEach(function (ab) { hit[String(ab)] = 1; });
+  var pend = LB_RULE.pending || {}, keep = {};
+  Object.keys(pend).forEach(function (k) {
+    var i = k.indexOf('@');
+    var ab = (i > 0) ? k.slice(0, i) : '';
+    if (ab === '__main__') return;   /* v7057：主 patch 已展开写入 ⇒ 一并丢弃 */
+    if (!(ab in hit)) keep[k] = pend[k];
+  });
+  LB_RULE.pending = keep;
+  try { lbRuleDirtyCount(); } catch (eD) {}
+}
+
+/* ===== v7055（P3-3）：与「插件配置」浮窗**逐像素同构** —— 分服行 / 分服容器 / 锁 =====
+   对照来源 `lbPcfgSubRows`（app_core.js 64547 起）：
+     · 服名列  flex:0 0 92px；锁定服金橙色，未锁灰
+     · 值区     data-svbox="1"；锁定服 opacity .72
+     · 锁按钮   .lb-pcfg-lock（mdi-lock / mdi-lock-open-outline），在行尾
+     · 容器     margin:2px 0 4px; padding:6px 8px; border-left:2px solid #7c3aed55;
+                background:#101018; border-radius:4px + 顶部说明文字
+     · 行内边距 padding:3px 0
+     · 控件     padding 4px 7px（分服）/ 7px 8px（主行），border-radius:5px，border 1px #333，
+                background #12121a，font-size 11px/12px
+   ⚠ 以后改这里，必须同步对照 lbPcfgSubRows —— 两处不一致就是 bug。 */
+/* v7056：锁定键**统一小写** —— ini 真实段名是 `ServerSettings`（大写 S），
+   若前端一处大写一处小写，同一项会生成两个不同键 ⇒ 锁永远显示 off、保存也不跳过。 */
+function lbRuleLockKeyArgv(k) { return 'argv:' + String(k || '').toLowerCase(); }
+function lbRuleLockKeyIni(fk, sect, k) {
+  return 'ini:' + String(fk || 'GUS').toLowerCase() + ':'
+    + String(sect || '').toLowerCase() + '|' + String(k || '').toLowerCase();
+}
+function lbRuleLockedArr(ab) {
+  var v = (LB_RULE.locks || {})[ab];
+  return Array.isArray(v) ? v : [];
+}
+function lbRuleIsLocked(ab, key) {
+  return lbRuleLockedArr(ab).indexOf(String(key)) >= 0;
+}
+function lbRuleLocksLoad(cb) {
+  var tk = lbRuleTok();
+  if (!tk) { if (cb) cb(); return; }
+  fetch(lbRuleApi() + '/api/rules/locks?t=' + Date.now(), {
+    headers: { 'Authorization': 'Bearer ' + tk }, cache: 'no-store'
+  }).then(function (r) { return r.json(); }).then(function (j) {
+    if (j && j.ok && j.locks) LB_RULE.locks = j.locks;
+    if (cb) cb();
+  }).catch(function () { if (cb) cb(); });
+}
+function lbRuleToggleLock(ab, key) {
+  var arr = lbRuleLockedArr(ab).slice();
+  var i = arr.indexOf(String(key));
+  if (i >= 0) arr.splice(i, 1); else arr.push(String(key));
+  var tk = lbRuleTok();
+  if (!tk) { lbRuleMsg('会话已过期，请重新登录', '#f87171'); return; }
+  fetch(lbRuleApi() + '/api/rules/locks?t=' + Date.now(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tk },
+    body: JSON.stringify({ server: ab, keys: arr })
+  }).then(function (r) { return r.json(); }).then(function (j) {
+    if (!j || !j.ok) { lbRuleMsg('锁定保存失败：' + ((j && (j.error || j.code)) || ''), '#f87171'); return; }
+    LB_RULE.locks = LB_RULE.locks || {};
+    if (j.locked && j.locked.length) LB_RULE.locks[ab] = j.locked;
+    else delete LB_RULE.locks[ab];
+    lbRuleCfgRender();
+  }).catch(function (e) { lbRuleMsg('锁定请求失败：' + String(e), '#f87171'); });
+}
+/* v7057：ini 主行控件（与插件浮窗主行同款：可编辑，改一次套用所有未锁定且已停服的服） */
+function lbRuleIniMainEditHtml(uid, ki) {
+  var dirty = lbRuleIniPendingOf('__main__', uid) !== null;
+  var v = lbRuleValNow0(uid);
+  var uidq = String(uid).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  var st = 'width:100%;box-sizing:border-box;padding:7px 8px;border-radius:5px;border:1px solid '
+    + (dirty ? '#f59e0b' : '#333') + ';background:' + (dirty ? '#1c1726' : '#12121a')
+    + ';color:#ddd;font-size:12px';
+  if (ki && ki.masked) return lbRuleValText('******', 'str');
+  return '<input type="text" data-edit="' + escapeHtml(lbRuleIniKey('__main__', uid)) + '"'
+    + ' value="' + escapeHtml(v === null || v === undefined ? '' : String(v)) + '"'
+    + ' oninput="lbRuleIniSetPending(\'__main__\',\'' + uidq + '\',this.value)"'
+    + ' style="' + st + '">';
+}
+function lbRuleValNow0(uid) {
+  var p = lbRuleIniPendingOf('__main__', uid);
+  return (p === null) ? lbRuleIniValOf('__main__', uid) : p;
+}
+/* 分服区容器（与 lbPcfgSubRows 的容器逐项一致） */
+function lbRuleSubBox(inner) {
+  return '<div style="margin:2px 0 4px;padding:6px 8px;border-left:2px solid #7c3aed55;background:#101018;border-radius:4px">'
+    + '<div style="font-size:10px;color:#5f6272;margin-bottom:4px">'
+    + '分服定制（不改动 = 跟随全服值；点右侧锁 = 保存时跳过本服此项）</div>'
+    + inner + '</div>';
+}
+/* 单个分服行（服名 92px + 值区 data-svbox + 锁按钮）
+   v7059（用户口径）：服名只留缩写，中文名冗余去掉 */
+function lbRuleSubRowHtml(ab, ctrlHtml, locked, lockKey, extraBadge) {
+  var abq = String(ab).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  var kq = String(lockKey).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return '<div style="display:flex;gap:8px;align-items:flex-start;padding:3px 0">'
+    + '<div style="flex:0 0 92px;font-size:11px;color:' + (locked ? '#f59e0b' : '#8b8ea0')
+    + ';line-height:1.6;padding-top:2px">' + escapeHtml(ab)
+    + (extraBadge || '') + '</div>'
+    + '<div data-svbox="1" style="flex:1;min-width:0' + (locked ? ';opacity:.72' : '') + '">'
+    + ctrlHtml + '</div>'
+    + '<div style="flex:none;padding-top:2px">'
+    + '<span class="lb-pcfg-lock' + (locked ? ' on' : '') + '"'
+    + ' onclick="lbRuleToggleLock(\'' + abq + '\',\'' + kq + '\')" title="'
+    + (locked ? '已锁定：保存时跳过此项（解锁后才能改）' : '锁定：保存时跳过此项，保留本服值')
+    + '"><i class="mdi ' + (locked ? 'mdi-lock' : 'mdi-lock-open-outline') + '"></i></span>'
+    + '</div></div>';
+}
+
+function lbRulePaneIniHtml() {
+  var ini = LB_RULE.ini;
+  if (ini.loading) return '<div style="font-size:12px;color:#888;padding:10px 0">读取 ini（' + ini.done + '/' + ini.total + ' 台）…</div>';
+  if (ini.err) return '<div style="font-size:12px;color:#f87171;padding:10px 0">' + escapeHtml(ini.err) + '</div>';
+  var b = ini.built;
+  if (!b) return '<div style="font-size:12px;color:#888;padding:10px 0">尚未读取</div>';
+  var hidN = 0, keyN = 0, allN = 0;
+  var q = lbRuleQ();
+  var html = '';
+  b.order.forEach(function (s0) {
+    var uidsAll = (b.secKeys[s0] || []).filter(function (uid) {
+      var ki = b.keyInfo[uid];
+      if (!ki) return false;
+      if (typeof lbCfgInfoHide === 'function' && lbCfgInfoHide(ki.key)) { hidN++; return false; }
+      if (q && !lbRuleMatchKey(ki.key)) return false;   /* v7045：搜索过滤 */
+      return true;
+    });
+    allN += uidsAll.length;
+    /* v7048：先取「过搜索的全集」再按「只看各服不同」筛 —— 空态才能区分两种情形 */
+    var uids = LB_RULE.multiOnly
+      ? uidsAll.filter(function (uid) { return lbRuleIniMulti(b, uid); })
+      : uidsAll;
+    if (!uids.length) return;
+    keyN += uids.length;
+    var rows = '';
+    /* v7046：段展示名统一走 secName（虚拟段 ConfigOverride 也能拿到正确标题） */
+    var sRaw = (b.secName && b.secName[s0]) || s0;
+    var sZh = lbRuleSecZhOf(sRaw);
+    var sDisp = sZh || sRaw;          /* 主标题：中文优先 */
+    var sSub = sZh ? sRaw : '';        /* 副标题：英文原名（低可视） */
+    /* v7046：搜索态各组独立展开；非搜索态按互斥 gopen */
+    var on = q ? !(LB_RULE.sq && LB_RULE.sq[s0]) : (LB_RULE.gopen === s0);
+    if (on) {
+      uids.forEach(function (uid) {
+        var ki = b.keyInfo[uid];
+        var pairs = b.okList.map(function (ab) {
+          var has = ki.vals.hasOwnProperty(ab);
+          return { ab: ab, v: (has ? ki.vals[ab] : null), miss: !has };
+        });
+        var s1 = JSON.stringify(pairs.length ? pairs[0].v : null);
+        var mf = !pairs.every(function (o) { return JSON.stringify(o.v) === s1; });
+        /* v7044（用户口径 2026-11-28「ConfigOverride 都是自定义配置 不算重复键」）：
+           这类键本来就是**同一个键写多行、每行一条自定义配置**（ARK 正常语法），
+           不能按"重复键"告警 ⇒ 键名以 configoverride 开头时一律不标。 */
+        var dupFlag = ki.dup && !/^configoverride/i.test(String(ki.key || ''));
+        var extra = (ki.changed ? '<span style="font-size:10px;color:#60a5fa;margin-left:6px">已改</span>' : '')
+          + (dupFlag
+              ? ('<span class="lb-tipb" style="font-size:10px;color:#fbbf24;margin-left:6px;cursor:help"'
+                + ' title="该键在本段出现多次（如 ConfigOverride 类），整块只读，需手工编辑">'
+                + '<i class="mdi mdi-content-duplicate" style="font-size:11px"></i> 重复键</span>')
+              : '');
+        var _lkIni = lbRuleLockKeyIni(ini.fk, (ki.sects && ki.sects[b.okList[0]]) || '', ki.key);
+        var sub = pairs.map(function (o) {
+          /* v7054（P3-2）：停服 ⇒ 输入框；运行中 ⇒ 值 + 锁（悬停说明「引擎退出会覆盖」）
+             v7055：锁定的服一律只读（与插件浮窗一致） */
+          var _lk2 = lbRuleLockKeyIni(ini.fk, (ki.sects && ki.sects[o.ab]) || '', ki.key);
+          var _lock2 = lbRuleIsLocked(o.ab, _lk2);
+          var _ctrl = (_lock2 || lbRuleSrvBusyOf(o.ab))
+            ? lbRuleValText(o.miss ? null : o.v, 'str', !!o.miss)
+            : lbRuleIniCellHtml(o.ab, uid, ki, o);
+          /* v7059（用户口径）：服名区的 ·未配置 与值区「未配置」重复，去掉前者 */
+          var _badge = (lbRuleSrvBusyOf(o.ab)
+               ? '<span class="lb-tipb" style="color:#fbbf24" title="该服运行中：引擎退出时会用内存态覆盖 ini，须停服后再改">'
+                 + '<i class="mdi mdi-play-circle-outline" style="font-size:12px"></i></span>'
+               : '');
+          return lbRuleSubRowHtml(o.ab, _ctrl, _lock2, _lk2, _badge);
+        }).join('');
+        var uidq = String(uid).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        var opened = !!LB_RULE.open[uid];
+        var ctrlHtml = mf
+          ? ('<span onclick="lbRuleToggleSub(\'' + uidq + '\')" title="各服取值不同，点此展开逐台查看"'
+             + ' style="cursor:pointer;display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#fbbf24">'
+             + '<i class="mdi mdi-vector-difference" style="font-size:15px"></i>各服不同</span>')
+          : lbRuleIniMainEditHtml(uid, ki);
+        rows += '<div data-rowkey="' + escapeHtml(uid) + '" style="padding:6px 0;border-top:1px solid #23232e'
+          + (dupFlag ? ';background:rgba(107,114,128,.08)' : '') + '">'
+          + '<div style="display:flex;gap:10px;align-items:flex-start">'
+          + '<div style="flex:0 0 40%;min-width:0"><div style="font-size:12px;color:#c9c9d6;line-height:1.4">'
+          + escapeHtml(lbRuleLabelOf(ki.key)) + extra
+          + '</div>'
+          + '<div style="font-size:10px;color:#5f6272;word-break:break-all;line-height:1.35">' + escapeHtml(ki.key)
+          + (ki.dup && ki.occ ? (' · 第 ' + (ki.occ + 1) + ' 条') : '') + '</div></div>'
+          + '<div data-vbox="1" style="flex:1;min-width:0">' + ctrlHtml + '</div>'
+          + '<div style="flex:none;padding-top:1px"><span class="lb-pcfg-subbtn' + (opened ? ' on' : '') + '"'
+          + ' onclick="lbRuleToggleSub(\'' + uidq + '\')" title="分服查看（逐台）">'
+          + '<i class="mdi mdi-' + (opened ? 'chevron-up' : 'tune-variant') + '"></i></span></div>'
+          + '</div>'
+          + (opened ? lbRuleSubBox(sub) : '')
+          + '</div>';
+      });
+    }
+    /* v7045：第 4 参数传**小写 key** s0，折叠比较才成立（修「点不开」BUG）
+       v7046：第 5 参数传实际展开态，箭头才与内容一致 */
+    html += '<div style="margin-bottom:10px">' + lbRuleGroupHead(sDisp, uids.length, 0, s0, on, sSub)
+      + (on ? rows : '') + '</div>';
+  });
+  LB_RULE.qhits = keyN;
+  var bar = '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:10px;color:#5a5e6e;padding:2px 0 6px">'
+    + '<span><i class="mdi mdi-file-cog-outline" style="font-size:11px"></i> ' + escapeHtml(lbRuleTabName(ini.fk)) + '</span>'
+    + '<span>全服 ' + b.okList.length + '/' + b.total + ' 台</span>'
+    + '<span>' + keyN + ' 键</span>'
+    + (function () {
+      var busyN = b.okList.filter(function (ab) { return lbRuleSrvBusyOf(ab); }).length;
+      return busyN
+        ? ('<span class="lb-tipb" style="color:#fbbf24;cursor:help"'
+           + ' title="引擎退出时会把内存里的配置覆盖回 ini，所以运行中的服不能改；先停服即可编辑">'
+           + '<i class="mdi mdi-play-circle-outline" style="font-size:12px"></i> ' + busyN + ' 台运行中·不可改</span>')
+        : ('<span style="color:#4ade80"><i class="mdi mdi-pencil-outline" style="font-size:11px"></i> 可编辑</span>');
+    })()
+    + (hidN ? ('<span class="lb-tipb" style="cursor:help" title="端口类键按既有口径在前端隐藏（后端数据原样保留）">隐藏 '
+        + hidN + ' 项</span>') : '')
+    + '</div>';
+  if (!keyN) {
+    if (q && LB_RULE.multiOnly) return bar + '<div style="font-size:12px;color:#888;padding:10px 0">'
+      + (allN ? ('匹配 ' + allN + ' 项，但全服取值一致') : '无匹配项') + '</div>';
+    if (q) return bar + '<div style="font-size:12px;color:#888;padding:10px 0">无匹配项</div>';
+    if (LB_RULE.multiOnly) return bar + '<div style="font-size:12px;color:#888;padding:10px 0">没有各服取值不同的项</div>';
+  }
+  return bar + html;
+}
+
+/* ---------- 底栏：脏计数 / 撤销 / 重读 / 保存（P1 只读，P2 只换函数体） ---------- */
+function lbRuleDirtyCount() {
+  var el = document.getElementById('lbRuleDirty');
+  var undo = document.getElementById('lbRuleUndo');
+  var n = 0;
+  try { n = Object.keys(LB_RULE.pending || {}).length; } catch (e) {}
+  if (el) el.textContent = n ? (n + ' 项未应用') : '';
+  if (undo) {
+    undo.disabled = !n;
+    undo.style.opacity = n ? '' : '.45';
+    undo.style.cursor = n ? 'pointer' : 'not-allowed';
+  }
+}
+function lbRuleCfgReset() {
+  LB_RULE.pending = {};
+  try { lbRuleCfgRender(); } catch (eR) {}
+  try { lbRuleMsg('已撤销未保存的改动', '#9aa0b5'); } catch (eM) {}
+}
+function lbRuleCfgReload() {
+  /* v7061：重新读取时状态也一并刷新（否则停/起服后徽章不更新）
+     v7062：手动点「重新读取」= 强制全量，忽略 TTL / 数据缓存 */
+  try { lbRuleSrvStatusFetch(null, true); } catch (eSR) {}
+  if (LB_RULE.tab === 'ARGV') { LB_RULE.iniCache = {}; lbRuleCfgLoad(); }
+  else lbRuleIniLoadAll(LB_RULE.tab, true);
+}
+/* v7052（P2-2）：保存 = **按服分组、逐台串行 POST**。
+   为什么串行：所有服共用同一份 `srv_registry.json`，并发写会互相覆盖（同「多实例共享资源」教训）。
+   ini TAB 目前仍只读（P3 未开放）—— 这里只处理 ARGV。 */
+function lbRuleCfgSave(btn, force) {
+  if (LB_RULE.tab !== 'ARGV') { lbRuleCfgSaveIni(btn, force); return; }
+  var pend = LB_RULE.pending || {};
+  var keys = Object.keys(pend);
+  var lostOnly = LB_RULE._lostOnly || null;
+  if (!keys.length) { lbRuleMsg('没有发现改动', '#9aa0b5'); return; }
+  var bySrv = {}, allOrder = [], lockSkip = 0;
+  keys.forEach(function (key) {
+    var i = key.indexOf('|');
+    if (i < 0) return;
+    var ab = key.slice(0, i), k = key.slice(i + 1);
+    /* v7055：锁定项保存时跳过（与插件浮窗「全服保存跳过锁定服」同语义） */
+    if (lbRuleIsLocked(ab, lbRuleLockKeyArgv(k))) { lockSkip++; return; }
+    if (!bySrv[ab]) { bySrv[ab] = {}; allOrder.push(ab); }
+    bySrv[ab][k] = pend[key];
+  });
+  if (lockSkip) { try { lbRuleMsg(lockSkip + ' 项已锁定，本次跳过', '#fbbf24'); } catch (eLS) {} }
+  /* v7057：主行（`__main__|字段`）展开到**所有未锁定服** —— 与插件浮窗「主值套用全服」同语义。
+     锁定服保留自己的值（跳过），这是锁存在的唯一意义。 */
+  try {
+    var _okList = ((LB_RULE.data || {}).okList) || [];
+    keys.forEach(function (key) {
+      if (key.indexOf('__main__|') !== 0) return;
+      var kk = key.slice(9), vv = pend[key];
+      _okList.forEach(function (ab) {
+        if (lbRuleIsLocked(ab, lbRuleLockKeyArgv(kk))) return;
+        if (!bySrv[ab]) { bySrv[ab] = {}; allOrder.push(ab); }
+        if (!bySrv[ab].hasOwnProperty(kk)) bySrv[ab][kk] = vv;
+      });
+    });
+  } catch (eMN) {}
+  var order = lostOnly ? lostOnly.slice() : allOrder;
+  var withConfirm = !!lostOnly;
+  if (!order.length) { lbRuleMsg('没有发现改动', '#9aa0b5'); return; }
+  if (!force && !withConfirm) {
+    lbRuleMsg('确认写入 ' + keys.length + ' 处改动（涉及 ' + allOrder.length + ' 台）？再点一次「确认写入」', '#fbbf24');
+    btn.textContent = '确认写入';
+    btn.style.background = '#b45309';
+    btn.onclick = function () { lbRuleCfgSave(btn, true); };
+    return;
+  }
+  var tk = lbRuleTok();
+  if (!tk) { lbRuleMsg('会话已过期，请重新登录', '#f87171'); return; }
+  btn.disabled = true;
+  btn.style.opacity = '.6';
+  btn.textContent = '写入中…';
+  var fails = [], lostMap = {};
+  function restoreBtn() {
+    btn.disabled = false;
+    btn.style.opacity = '';
+    btn.textContent = '保存并生效';
+    btn.style.background = '#7c3aed';
+    btn.onclick = function () { lbRuleCfgSave(btn); };
+  }
+  function postOne(ab, confirm) {
+    var body = { server: ab };
+    var ks = Object.keys(bySrv[ab] || {});
+    for (var i = 0; i < ks.length; i++) body[ks[i]] = bySrv[ab][ks[i]];
+    if (confirm) body.confirm = true;
+    return fetch(lbRuleApi() + '/api/srv/argv?t=' + Date.now(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + tk },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); });
+  }
+  function step(i) {
+    if (i >= order.length) { finish(); return; }
+    var ab = order[i];
+    lbRuleMsg('写入 ' + ab + '（' + (i + 1) + '/' + order.length + '）…', '#9aa0b5');
+    postOne(ab, withConfirm).then(function (x) {
+      var j = x.j || {};
+      if (j.ok) { step(i + 1); return; }
+      if (j.code === 'needs_confirm' && j.lost && j.lost.length) {
+        lostMap[ab] = j.lost;
+        step(i + 1);
+        return;
+      }
+      var msg = j.error || ((j.errors || []).join('；')) || ('HTTP ' + x.s);
+      fails.push(ab + '：' + msg);
+      step(i + 1);
+    }).catch(function (e) { fails.push(ab + '：' + String(e)); step(i + 1); });
+  }
+  function finish() {
+    var lostSrv = Object.keys(lostMap);
+    if (lostSrv.length && !withConfirm) {
+      var html = lostSrv.map(function (ab) {
+        return '<b>' + escapeHtml(ab) + '</b>：' + escapeHtml(lostMap[ab].join(' '));
+      }).join('<br>');
+      var go = function () { LB_RULE._lostOnly = lostSrv; lbRuleCfgSave(btn, true); };
+      /* v7052-fix：`lbAskMulti` **自带一个「取消」按钮**，这里只传确认项 ——
+         否则会像实测那样出现「取消 / 仍然保存 / 取消」三个按钮。 */
+      LB_RULE._lostOnly = null;
+      var asked = false;
+      if (typeof lbAskMulti === 'function') {
+        asked = lbAskMulti('以下参数将从命令行消失，仍要保存吗？<br><br>' + html,
+          [{ t: '仍然保存', primary: true, cb: go }]);
+      }
+      if (!asked) go();
+      else restoreBtn();
+      return;
+    }
+    LB_RULE._lostOnly = null;
+    restoreBtn();
+    if (fails.length) {
+      lbRuleMsg('部分失败：' + fails.join(' / '), '#f87171');
+      try { lbRuleCfgLoad(); } catch (e1) {}
+    } else {
+      LB_RULE.pending = {};
+      lbRuleMsg('已保存 ' + order.length + ' 台', '#22c55e');
+      try { lbRuleDirtyCount(); } catch (e2) {}
+      try { lbRuleCfgLoad(); } catch (e3) {}
+    }
+  }
+  step(0);
+}
+
 /* ===== v6720（用户口径 2026-11-15）：墓碑记录 / 租借记录（生存者 level>=1） =====
    拉取纪律（用户强令）：只有 3 个时机拉取 —— ①打开面板 ②切换地图 TAB ③点右上角刷新 mdi。
    严禁定时器轮询 / 后台预取；切 TAB 用 AbortController 取消上一次未完成的请求。
@@ -65944,57 +67542,4 @@ try {
   }, true);
 })();
 
-/* ===== v6925（用户口径 2026-11-27）：ASM API 失联主动提醒 =====
-   背景：ASM 的 HTTP API 是它**进程内**的 HttpListener（asa.whiterober.com -> :5050）。
-   kill/重启 ASM 之后 API 不会自启（AutoStartApi 已保存为 True 却失效，errors.log 无任何报错，
-   属 ASM 自身缺陷），且外部没有任何命令/动作可拉起（已扫 exe 参数、pdb 符号、文件副作用确认）
-   ==> 必须人工到 ASM 界面点一次「启动 API」。
-   数据源：后端 GET /api/health 的 asaApi{alive, code, downSince, hint}（v6923 起）
-   行为：每 120 秒静默探测；**同一次故障只弹一次**（用 downSince 去重）；恢复后自动解除。 */
-var LB_ASA_API_WARN = { key: '', lastAt: 0, timer: null };
-
-function lbAsaApiTick(){
-  try{
-    var base = (typeof LB_API === 'string') ? LB_API : '';
-    fetch(base + '/api/health?t=' + Date.now(), { cache: 'no-store' })
-      .then(function(r){ return r.json(); })
-      .then(function(j){
-        var a = (j && j.asaApi) || null;
-        if(!a || a.alive === null || typeof a.alive === 'undefined') return;
-        LB_ASA_API_WARN.lastAt = Date.now();
-        if(a.alive){ LB_ASA_API_WARN.key = ''; return; }
-        var key = String(a.downSince || a.checkedAt || 'down');
-        if(LB_ASA_API_WARN.key === key) return;
-        if(typeof lbAskCard !== 'function') return;
-        LB_ASA_API_WARN.key = key;
-        lbAskCard({
-          tone: 'danger',
-          badge: 'ASM API',
-          title: 'ASM API 未运行',
-          note: '后端探测结果：' + (a.code ? ('HTTP ' + a.code) : '连接失败') + '\n'
-              + '影响：服务器状态显示、启停、存档都会不可用。\n'
-              + '处理：到 ASM 界面点一次「启动 API」。\n'
-              + '（ASM 的自动启动 API 功能失效，属其自身缺陷，与后端无关）\n'
-              + (a.downSince ? ('开始时间：' + a.downSince) : ''),
-          chips: [
-            { label: '状态', val: '未运行', ic: 'mdi-close-circle', c: '#f87171' },
-            { sep: true },
-            { label: '探测码', val: (a.code ? String(a.code) : '无响应'), ic: 'mdi-access-point-off', c: '#fbbf24' }
-          ],
-          okText: '我已知晓',
-          cancelText: '关闭',
-          onOk: function(){}
-        });
-      })
-      .catch(function(){});
-  }catch(e){}
-}
-
-try{
-  var _asaApiBoot = function(){
-    setTimeout(lbAsaApiTick, 9000);
-    try{ LB_ASA_API_WARN.timer = setInterval(lbAsaApiTick, 120000); }catch(e0){}
-  };
-  if(document.readyState === 'loading'){ document.addEventListener('DOMContentLoaded', _asaApiBoot); }
-  else { _asaApiBoot(); }
-}catch(e){}
+/* v7013：ASM 下线 —— 原「ASM API 失联主动提醒」整段已删（health 不再返回 asaApi） */

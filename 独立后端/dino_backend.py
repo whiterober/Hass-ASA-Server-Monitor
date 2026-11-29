@@ -5267,7 +5267,7 @@ def _cfg_proc_start(server, force=False):
         try:
             ps = ("Get-CimInstance Win32_Process -Filter \"Name='ArkAscendedServer.exe'\" | "
                   "ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, "
-                  "[int]([datetime]$_.CreationDate - (Get-Date '1970-01-01')).TotalSeconds, $_.CommandLine }")
+                  "[int]([datetimeoffset]$_.CreationDate).ToUnixTimeSeconds(), $_.CommandLine }")
             r = subprocess.run(['powershell', '-NoProfile', '-Command', ps],
                                capture_output=True, timeout=25)
             out = (r.stdout or b'').decode('utf-8', 'replace')
@@ -5431,6 +5431,39 @@ def _cfg_snapshot_write(doc):
     return os.path.getsize(p)
 
 
+def _cfg_snapshot_refresh_one(server, file_key):
+    u"""v7066：写入成功后，把快照里**该服该文件**的条目就地换成最新现场值。
+
+    为什么需要：`_cfg_rules_read()` 优先返回快照，而 `_cfg_refresh_start()` 只是起后台线程
+    全量重建（11 台 ini，数秒）。前端保存后立即重读 ⇒ 拿到写之前的旧快照
+    ⇒ 用户看到「值变回去了」（2026-11-28 用户报障）。
+    """
+    snap = _cfg_snapshot()
+    if not isinstance(snap, dict):
+        return False
+    try:
+        _etag, _body = _cfg_rules_cached(server, file_key)
+        _doc = json.loads(_body.decode('utf-8'))
+    except Exception:
+        return False
+    if not isinstance(_doc, dict) or not _doc.get('path_exists'):
+        return False
+    try:
+        _servers = snap.setdefault('servers', {})
+        if not isinstance(_servers, dict):
+            return False
+        _ent = _servers.setdefault(server, {})
+        if not isinstance(_ent, dict):
+            return False
+        _ent[file_key] = _doc
+        snap['generated_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        snap['updated_by'] = 'rules_write'
+        _cfg_snapshot_write(snap)
+        return True
+    except Exception:
+        return False
+
+
 _CFG_JOB = {'running': False, 'done': 0, 'total': 0, 'current': '', 'errors': [], 'started': 0.0, 'finished': 0.0}
 _CFG_JOB_LOCK = threading.RLock()
 
@@ -5516,6 +5549,438 @@ def _cfg_all_slim():
     mm = _CFG_SNAP['mtime'] if _CFG_SNAP['mtime'] and _CFG_SNAP['mtime'] > 0 else 0
     etag = '"a%x-%x"' % (int(mm * 1000) & 0x7fffffff, len(body))
     return etag, body
+
+# ===== v7054（P3-1）：ini **写入**（仅停服可写）=====
+# 硬约束（方案 §5）：
+#   · Running/Starting ⇒ 409 srv_running，绝不在运行中写（引擎退出会覆盖 ini）
+#   · 逐行就地替换：保序、保注释、不碰未提及的行（不做 parse→dump 重排）
+#   · 按原编码写回（ARK 的 ini 常是 UTF-16LE + BOM，写错游戏直接读不了）
+#   · 键级乐观校验（old 值不符 ⇒ 409 value_changed）+ 文件级 expectMtime
+#   · 备份保留 10 个 + 写后读回校验（不符自动还原）
+# ===== v7055（P3-3）：规则浮窗「单服单键锁定」（与插件配置浮窗同源语义）=====
+#   语义（对齐 /api/plugins/config/locks）：锁只**挡批量**，单服/单项保存仍可改。
+#   键格式：`argv:<字段>` / `ini:<GUS|GAME>:<section>|<key>`
+#   存储：与后端同目录 rules_locks.json（{服: [键, ...]}），跨浏览器/设备生效。
+RULES_LOCKS_FILE = os.environ.get(
+    'RULES_LOCKS', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rules_locks.json'))
+_RULES_LOCKS_LOCK = threading.Lock()
+_RULES_LOCKS_MAX = 800          # 单服上限（防误传把文件撑爆）
+
+
+def _rules_locks_read():
+    try:
+        with open(RULES_LOCKS_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        _sexc('rules_locks_read')
+        return {}
+
+
+def _rules_locks_write(doc):
+    try:
+        tmp = RULES_LOCKS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(doc, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, RULES_LOCKS_FILE)
+        return True
+    except Exception:
+        _sexc('rules_locks_write')
+        return False
+
+
+def _rules_locks_key_ok(k):
+    """键白名单校验：只接受 'argv:' / 'ini:' 前缀，长度与字符受限（防脏数据/注入）"""
+    s = str(k or '').strip()
+    if (not s) or len(s) > 220:
+        return False
+    if not (s.startswith('argv:') or s.startswith('ini:')):
+        return False
+    for ch in ('\n', '\r', '\t', '\x00'):
+        if ch in s:
+            return False
+    return True
+
+
+def _rules_locks_of(srv):
+    """某服已锁定的键列表（过滤非法项，保序去重）"""
+    v = _rules_locks_read().get(srv)
+    if not isinstance(v, list):
+        return []
+    out = []
+    for k in v:
+        s = str(k or '').strip().lower()      # v7056：统一小写（大小写不敏感匹配）
+        if _rules_locks_key_ok(s) and s not in out:
+            out.append(s)
+    return out
+
+
+def _rules_lock_set(srv, keys):
+    """整体替换某服的锁定列表；空数组 = 全部解锁"""
+    if srv not in SERVERS:
+        return {'ok': False, 'error': 'unknown server', 'code': 'bad_server'}
+    if not isinstance(keys, list):
+        return {'ok': False, 'error': 'keys 需为数组', 'code': 'bad_keys'}
+    out = []
+    for k in keys:
+        s = str(k or '').strip().lower()      # v7056：统一小写
+        if _rules_locks_key_ok(s) and s not in out:
+            out.append(s)
+        if len(out) >= _RULES_LOCKS_MAX:
+            break
+    with _RULES_LOCKS_LOCK:
+        d = _rules_locks_read()
+        if out:
+            d[srv] = out
+        else:
+            d.pop(srv, None)
+        if not _rules_locks_write(d):
+            return {'ok': False, 'error': 'locks_write_failed', 'code': 'write_fail'}
+    try:
+        _srvctl_log('(system)', srv, 'rules_lock', True, 0,
+                    u'锁定 %d 项' % len(out))
+    except Exception:
+        pass
+    return {'ok': True, 'server': srv, 'locked': out}
+
+
+_CFG_WRITE_KEEP = 10
+_CFG_WRITE_MAX_ITEMS = 200
+_CFG_VAL_MAXLEN = 4096
+
+
+def _cfg_ini_read_raw(path):
+    u"""v7054：读出 (enc, bom, txt) —— 认 UTF-16LE/BE + BOM、UTF-8 BOM、纯 UTF-8。"""
+    _raw = open(path, 'rb').read()
+    if _raw[:2] == b'\xff\xfe':
+        return 'utf-16-le', b'\xff\xfe', _raw[2:].decode('utf-16-le', errors='replace')
+    if _raw[:2] == b'\xfe\xff':
+        return 'utf-16-be', b'\xfe\xff', _raw[2:].decode('utf-16-be', errors='replace')
+    if _raw[:3] == b'\xef\xbb\xbf':
+        return 'utf-8', b'\xef\xbb\xbf', _raw[3:].decode('utf-8', errors='replace')
+    return 'utf-8', b'', _raw.decode('utf-8', errors='replace')
+
+
+def _cfg_ini_write_raw(path, txt, enc, bom):
+    u"""v7054：按原编码原子写回（换行符原样写，不做平台转换）。"""
+    if enc == 'utf-16-le':
+        _data = bom + txt.encode('utf-16-le')
+    elif enc == 'utf-16-be':
+        _data = bom + txt.encode('utf-16-be')
+    else:
+        _data = bom + txt.encode('utf-8')
+    _tmp = path + '.new'
+    with open(_tmp, 'wb') as _f:
+        _f.write(_data)
+        _f.flush()
+        os.fsync(_f.fileno())
+    os.replace(_tmp, path)
+    return len(_data)
+
+
+def _cfg_apply_text_edits(txt, edits):
+    u"""v7054：逐行就地替换。返回 (new_txt, applied[], missed[], mismatch[])。
+
+    edits 每项：{section, key, old, new, occurrence}
+      · 定位 = 段名（大小写不敏感）+ 键名 + 该键在段内第 occurrence 次出现
+      · 只替换 = 之后的值段（保留原有前导/尾随空白与行尾 \\r）
+      · 未提及的行原样保留 —— 注释、空行、别的键、顺序全不动
+    """
+    _lines = str(txt or '').split('\n')
+    _sec = ''
+    _seen = {}
+    _want = {}
+    for _e in (edits or []):
+        _k = (str(_e.get('section') or '').strip().lower(),
+              str(_e.get('key') or '').strip().lower(),
+              int(_e.get('occurrence') or 0))
+        _want[_k] = _e
+    _applied, _missed, _mismatch = [], [], []
+    for _i in range(len(_lines)):
+        _ln = _lines[_i]
+        _body, _eol = _ln, ''
+        if _body.endswith('\r'):
+            _body, _eol = _body[:-1], '\r'
+        _s = _body.strip()
+        if not _s:
+            continue
+        if _s[0] in ';#':
+            continue
+        if _s.startswith('[') and _s.endswith(']'):
+            _sec = _s[1:-1].strip()
+            continue
+        _p = _body.find('=')
+        if _p <= 0:
+            continue
+        _key = _body[:_p].strip()
+        if not _key:
+            continue
+        _ck = (_sec.lower(), _key.lower())
+        _occ = _seen.get(_ck, 0)
+        _seen[_ck] = _occ + 1
+        _e = _want.get((_ck[0], _ck[1], _occ))
+        if _e is None:
+            continue
+        _cur_raw = _body[_p + 1:]
+        _cur = _cur_raw.strip()
+        _old = str(_e.get('old') if _e.get('old') is not None else '')
+        _new = str(_e.get('new') if _e.get('new') is not None else '')
+        if _old != '' and _cur != _old and (not _cfg_same(_cur, _old)):
+            _mismatch.append({'section': _sec, 'key': _key, 'occurrence': _occ,
+                              'expect': _old, 'actual': _cur})
+            continue
+        _lead, _trail = '', ''
+        if _cur:
+            _lead = _cur_raw[:_cur_raw.find(_cur)]
+            _trail = _cur_raw[_cur_raw.rfind(_cur) + len(_cur):]
+        else:
+            _lead = _cur_raw
+        _lines[_i] = _body[:_p + 1] + _lead + _new + _trail + _eol
+        _applied.append({'section': _sec, 'key': _key, 'occurrence': _occ,
+                         'old': _cur, 'new': _new})
+    for _k, _e in _want.items():
+        _hit = any((a['section'].lower() == _k[0]) and (a['key'].lower() == _k[1])
+                   and (int(a.get('occurrence') or 0) == _k[2]) for a in _applied)
+        if _hit:
+            continue
+        _badm = any((m['section'].lower() == _k[0]) and (m['key'].lower() == _k[1])
+                    and (int(m.get('occurrence') or 0) == _k[2]) for m in _mismatch)
+        if not _badm:
+            _missed.append({'section': _e.get('section'), 'key': _e.get('key'),
+                            'occurrence': int(_e.get('occurrence') or 0)})
+    return '\n'.join(_lines), _applied, _missed, _mismatch
+
+
+def _cfg_insert_new_keys(txt, items):
+    u"""v7067：把「该服 ini 里没有的键」插入所属段末尾（段不存在则新建段落）。
+
+    items 每项：{section, key, new}
+      · 段匹配**大小写不敏感**；插在该段最后一个非空行之后（下一个 [段头] 或文件末尾之前）
+      · 同段多条按传入顺序追加；段不存在 ⇒ 文件末尾（必要时先补空行）追加 [section] + 各键行
+      · 行尾沿用文件既有风格（原文件为 CRLF 则插入行也带 \\r）
+    返回 (new_txt, inserted[])，inserted 与 applied 同构（occurrence=0、old=''）。
+    """
+    lines = str(txt or '').split('\n')
+    if not lines:
+        lines = ['']
+    eol = '\r' if any(x.endswith('\r') for x in lines[:-1]) else ''
+    groups, order = {}, []
+    for it in (items or []):
+        sec = str(it.get('section') or '').strip()
+        key = str(it.get('key') or '').strip()
+        if not key:
+            continue
+        k = sec.lower()
+        if k not in groups:
+            groups[k] = {'section': sec, 'rows': []}
+            order.append(k)
+        groups[k]['rows'].append('%s=%s' % (key, it.get('new') if it.get('new') is not None else ''))
+    if not order:
+        return str(txt or ''), []
+    heads = []
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith('[') and s.endswith(']'):
+            heads.append((i, s[1:-1].strip().lower()))
+    inserted = []
+    plan = []
+    for k in order:
+        hit = None
+        for hi in range(len(heads)):
+            if heads[hi][1] == k:
+                hit = hi
+                break
+        if hit is None:
+            continue
+        start = heads[hit][0]
+        end = len(lines) - 1
+        if hit + 1 < len(heads):
+            end = heads[hit + 1][0] - 1
+        last = start
+        for i in range(start + 1, end + 1):
+            if lines[i].strip():
+                last = i
+        plan.append((last + 1, groups[k]['rows'], groups[k]['section']))
+    for pos, rows, sec in sorted(plan, key=lambda x: -x[0]):
+        lines[pos:pos] = [r + eol for r in rows]
+        for r in rows:
+            _k, _v = r.split('=', 1)
+            inserted.append({'section': sec, 'key': _k, 'occurrence': 0, 'old': '', 'new': _v})
+    for k in order:
+        if any(name == k for _i, name in heads):
+            continue
+        g = groups[k]
+        if lines and lines[-1].strip():
+            lines.append(eol)
+        lines.append('[' + (g['section'] or '') + ']' + eol)
+        for r in g['rows']:
+            lines.append(r + eol)
+            _k, _v = r.split('=', 1)
+            inserted.append({'section': g['section'], 'key': _k, 'occurrence': 0, 'old': '', 'new': _v})
+    return '\n'.join(lines), inserted
+
+
+def _cfg_rules_apply(server, file_key, payload, actor=''):
+    u"""v7054（P3-1）：写某一台的 GUS/GAME ini。返回 (http_status, body)。"""
+    _p = payload if isinstance(payload, dict) else {}
+    if server not in SERVERS:
+        return 400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器'}
+    if file_key not in CFG_FILE_MAP:
+        return 400, {'ok': False, 'code': 'bad_file', 'error': u'file 仅支持 GUS / GAME'}
+    try:
+        _pm, _pm_ok = _srv_procs_by_port_map_ex(10)
+    except Exception:
+        _pm, _pm_ok = {}, False
+    _port = str(SERVERS.get(server) or '')
+    _pid = (_pm or {}).get(_port)
+    if _pid and _pm_ok:
+        return 409, {'ok': False, 'code': 'srv_running',
+                     'error': u'服务器运行中，请先停服再改 ini',
+                     'server': server, 'pid': int(_pid)}
+    _status_unknown = not _pm_ok
+    _path = _cfg_ini_path(server, file_key)
+    if not os.path.isfile(_path):
+        return 404, {'ok': False, 'code': 'ini_missing', 'error': u'ini 不存在：%s' % _path}
+    try:
+        _st = os.stat(_path)
+    except Exception as _e:
+        return 500, {'ok': False, 'code': 'stat_fail', 'error': repr(_e)}
+    _expect = _p.get('expectMtime')
+    if _expect not in (None, '', 0):
+        try:
+            if abs(float(_expect) - float(_st.st_mtime)) > 0.001:
+                return 409, {'ok': False, 'code': 'mtime_conflict',
+                             'error': u'ini 已被改动（mtime 不符），请重新读取后再改',
+                             'expectMtime': float(_expect), 'actualMtime': float(_st.st_mtime)}
+        except Exception:
+            pass
+    _items = _p.get('items')
+    if not isinstance(_items, list) or not _items:
+        return 400, {'ok': False, 'code': 'no_items', 'error': u'没有要写入的项'}
+    if len(_items) > _CFG_WRITE_MAX_ITEMS:
+        return 400, {'ok': False, 'code': 'too_many',
+                     'error': u'单次最多 %d 项' % _CFG_WRITE_MAX_ITEMS}
+    _edits, _bad = [], []
+    for _it in _items:
+        if not isinstance(_it, dict):
+            _bad.append(u'非法项')
+            continue
+        _sec = str(_it.get('section') or '').strip()
+        _key = str(_it.get('key') or '').strip()
+        _new = str(_it.get('new') if _it.get('new') is not None else '')
+        if (not _sec) or (not _key) or ('=' in _key) or ('\n' in _key) or ('\r' in _key):
+            _bad.append(u'段名/键名非法：%s|%s' % (_sec, _key))
+            continue
+        if ('\n' in _new) or ('\r' in _new):
+            _bad.append(u'值不能含换行：%s' % _key)
+            continue
+        if len(_new) > _CFG_VAL_MAXLEN:
+            _bad.append(u'值过长（>%d）：%s' % (_CFG_VAL_MAXLEN, _key))
+            continue
+        _edits.append({'section': _sec, 'key': _key,
+                       'old': (_it.get('old') if _it.get('old') is not None else ''),
+                       'new': _new,
+                       'create': bool(_it.get('create')),   # v7067：缺配置项 → 新增该行
+                       'occurrence': int(_it.get('occurrence') or 0)})
+    if _bad:
+        return 400, {'ok': False, 'code': 'invalid', 'errors': _bad}
+    try:
+        _bak = _srv_argv_backup_keep(_path, _CFG_WRITE_KEEP, 'cfgrules')
+    except Exception as _e:
+        return 500, {'ok': False, 'code': 'backup_fail', 'error': repr(_e)}
+    try:
+        _enc, _bom, _txt = _cfg_ini_read_raw(_path)
+    except Exception as _e:
+        return 500, {'ok': False, 'code': 'read_fail', 'error': repr(_e)}
+    # v7067：`create` 项 = 该服 ini 里没有这一行 ⇒ 不走「就地替换」，改走「插入」
+    _creates = [x for x in _edits if x.get('create')]
+    _edits = [x for x in _edits if not x.get('create')]
+    _new_txt, _applied, _missed, _mismatch = _cfg_apply_text_edits(_txt, _edits)
+    if _creates:
+        _new_txt, _ins = _cfg_insert_new_keys(_new_txt, _creates)
+        _applied = _applied + _ins
+    if _mismatch:
+        return 409, {'ok': False, 'code': 'value_changed',
+                     'error': u'有 %d 项的值已被改动，请重新读取后再改' % len(_mismatch),
+                     'mismatch': _mismatch, 'backup': os.path.basename(_bak)}
+    if _missed:
+        return 409, {'ok': False, 'code': 'not_found',
+                     'error': u'有 %d 项在 ini 里找不到' % len(_missed),
+                     'missed': _missed, 'backup': os.path.basename(_bak)}
+    if not _applied:
+        return 400, {'ok': False, 'code': 'no_change', 'error': u'没有任何实际改动'}
+    try:
+        _nb = _cfg_ini_write_raw(_path, _new_txt, _enc, _bom)
+    except Exception as _e:
+        return 500, {'ok': False, 'code': 'write_fail', 'error': repr(_e),
+                     'backup': os.path.basename(_bak)}
+    _ok_verify, _verify_err = True, ''
+    try:
+        _enc2, _bom2, _txt2 = _cfg_ini_read_raw(_path)
+        if _bom2 != _bom or _enc2 != _enc:
+            _ok_verify, _verify_err = False, u'编码/BOM 被改变'
+        else:
+            _sec2, _seen2, _good = '', {}, {}
+            for _ln2 in _txt2.split('\n'):
+                _s2 = _ln2.strip()
+                if not _s2 or _s2[0] in ';#':
+                    continue
+                if _s2.startswith('[') and _s2.endswith(']'):
+                    _sec2 = _s2[1:-1].strip()
+                    continue
+                _p2 = _ln2.find('=')
+                if _p2 <= 0:
+                    continue
+                _k2 = _ln2[:_p2].strip().lower()
+                _ck2 = (_sec2.lower(), _k2)
+                _o2 = _seen2.get(_ck2, 0)
+                _seen2[_ck2] = _o2 + 1
+                _good[(_ck2[0], _k2, _o2)] = _ln2[_p2 + 1:].strip()
+            for _a in _applied:
+                _gk = (_a['section'].lower(), _a['key'].lower(), int(_a['occurrence']))
+                if _good.get(_gk) != _a['new']:
+                    _ok_verify = False
+                    _verify_err = u'%s|%s 读回值不符' % (_a['section'], _a['key'])
+                    break
+    except Exception as _e:
+        _ok_verify, _verify_err = False, repr(_e)
+    if not _ok_verify:
+        try:
+            shutil.copy2(_bak, _path)
+        except Exception:
+            pass
+        return 500, {'ok': False, 'code': 'verify_fail',
+                     'error': u'写入后校验失败，已自动还原：%s' % _verify_err,
+                     'backup': os.path.basename(_bak)}
+    # v7066：先让快照里的**本服本文件**立即反映新值（否则前端保存后重读拿到旧快照），
+    #        再起后台全量重建（其余服自会跟上）。
+    try:
+        _cfg_snapshot_refresh_one(server, file_key)
+    except Exception:
+        pass
+    try:
+        _cfg_refresh_start(actor or 'rules_write')
+    except Exception:
+        pass
+    try:
+        _mtime2 = float(os.stat(_path).st_mtime)
+    except Exception:
+        _mtime2 = 0.0
+    try:
+        _srvctl_log(actor or '(system)', server, 'rules_ini', True, 0,
+                    u'%s 写入 %d 项' % (CFG_FILE_MAP[file_key], len(_applied)))
+    except Exception:
+        pass
+    return 200, {'ok': True, 'server': server, 'file': file_key,
+                 'file_name': CFG_FILE_MAP[file_key],
+                 'applied': _applied, 'count': len(_applied),
+                 'bytes': _nb, 'enc': _enc, 'bom': bool(_bom),
+                 'iniMtime': _mtime2, 'backup': os.path.basename(_bak),
+                 'statusUnknown': bool(_status_unknown),
+                 'note': u'已写入，需重启该服才生效'}
+
 
 
 def _cfg_rules_read(server, file_key):
@@ -5937,17 +6402,7 @@ def _health_payload():
                         'lastIp': _IPWATCH.get('lastIp') or '',
                         'lastCheckAt': _IPWATCH.get('lastCheckAt') or '',
                         'mode': _IPWATCH.get('mode') or 'notify'},
-            'restart': rq,
-            'asaApi': {'alive': ASA_API_WATCH.get('alive'),
-                       'code': ASA_API_WATCH.get('code') or 0,
-                       'fails': ASA_API_WATCH.get('fails') or 0,
-                       'downSince': ASA_API_WATCH.get('downSince') or '',
-                       'lastOkAt': ASA_API_WATCH.get('lastOkAt') or '',
-                       'checkedAt': (time.strftime('%Y-%m-%d %H:%M:%S',
-                                                   time.localtime(ASA_API_WATCH['at']))
-                                     if ASA_API_WATCH.get('at') else ''),
-                       'hint': (u'' if ASA_API_WATCH.get('alive') is not False else
-                                u'ASM 的 API 未运行（其 AutoStartApi 失效），请到 ASM 界面点「启动 API」')}}
+            'restart': rq}   # v7012：asaApi 字段已删（ASM 下线，不再探测其 API）
 
 
 # ===== v6023（用户口径）：srvctl 会话 Token（HMAC 无状态签名）=====
@@ -6066,12 +6521,11 @@ def _srvctl_guard(handler, qs=None, need_token=False):
 SRVCTL_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'srvctl.log')
 # v6177（2026-11-06）：savekill 纳入白名单 —— 后端原子「存档 → DinoData 稳定 → 终止」，
 #   由 _srvctl_one 内部递归 saveworld+c kill 完成，不依赖浏览器轮询。
-SRVCTL_ACTIONS = ('start', 'stop', 'kill', 'update', 'saveworld', 'savekill',
-                  'fullbackup', 'destroy', 'rcon')
+SRVCTL_ACTIONS = ('start', 'stop', 'kill', 'saveworld', 'savekill',
+                  'destroy', 'rcon')   # v7014/15：fullbackup、update 均废弃（后者走 /api/update/apply）
 SRVCTL_T_TIMEOUT = 60            # 普通动作超时（秒）
 SRVCTL_T_DESTROY = 600           # destroy 超时（对齐 HA）
-SRVCTL_T_FULLBACKUP = 600        # fullbackup 超时（保守同档）
-SRVCTL_ASYNC_ACTIONS = ('destroy', 'fullbackup')   # 走异步 job
+SRVCTL_ASYNC_ACTIONS = ('destroy',)   # 走异步 job（v7014：fullbackup 已废弃）
 _SRVCTL_POOL = __import__('concurrent.futures', fromlist=['ThreadPoolExecutor']).ThreadPoolExecutor(max_workers=4)
 _SRVCTL_JOB_POOL = __import__('concurrent.futures', fromlist=['ThreadPoolExecutor']).ThreadPoolExecutor(max_workers=1)
 # ===== v6222（用户口径 2026-11-07）：**终止动作全局串行闸** =====
@@ -6159,6 +6613,117 @@ def _rcon_exec(server, command, timeout=15):
                 pass
 
 
+# ===== v7000（2026-11-28 用户口径）：终止动作统一走 RCON `DoExit`（除强制终止外）=====
+#   依据：2026-11-28 实测（Bob）DoExit 10~15s 完成（旧强杀 41~61s），
+#        且自建起的服不在 ASM 崩溃检测监控名单 ⇒ 停服后不会被拉起。
+#   约束：必须复用 `_rcon_exec`（内部 `_recv_stream` 读满 AUTH）——
+#        实测「只读一次 AUTH 就发命令」的简化客户端会让命令被丢弃（无回执、75s 不停服）。
+SRVCTL_STOP_MODES = ('doexit', 'kill')
+SRVCTL_STOP_BUDGET = 75          # DoExit 后等 RCON 端口关闭的预算（实测 10~15s 关完）
+
+
+def _srv_stop_mode():
+    u"""终止方式开关：`server_config.json` 的 `srvctl_stop_mode`。
+    doexit（默认）= 优雅停机；kill = 回旧强杀路径（回滚用，改配置即时生效）。"""
+    try:
+        _m = str((_srv_cfg_read() or {}).get('srvctl_stop_mode') or 'doexit').strip().lower()
+        return _m if _m in SRVCTL_STOP_MODES else 'doexit'
+    except Exception:
+        return 'doexit'
+
+
+def _srv_stop_doexit(server, budget=None, timeout=15):
+    u"""优雅停机：RCON `DoExit` → 轮询 RCON 端口关闭。
+    返回 {ok, via, waited, rtext}；via ∈ doexit / doexit_failed / doexit_timeout。
+    成功判据双保险：①回执（正常为 `Exiting...`）②端口关闭（最终判据）。"""
+    _budget = float(SRVCTL_STOP_BUDGET if budget is None else budget)
+    _t0 = time.time()
+    _ok, _txt = _rcon_exec(server, 'DoExit', timeout=timeout)
+    if not _ok:
+        return {'ok': False, 'via': 'doexit_failed', 'waited': 0.0, 'rtext': str(_txt)[:200]}
+    while time.time() - _t0 < _budget:
+        try:
+            if not _arkbk_rcon_alive(server, timeout=2).get('rconReachable'):
+                _srv_proc_cache_bust()   # v7042：端口已关 ⇒ 旧进程表不能再用
+                return {'ok': True, 'via': 'doexit',
+                        'waited': round(time.time() - _t0, 1), 'rtext': str(_txt)[:200]}
+        except Exception:
+            pass
+        time.sleep(2)
+    return {'ok': False, 'via': 'doexit_timeout',
+            'waited': round(time.time() - _t0, 1), 'rtext': str(_txt)[:200]}
+
+
+def _srv_stop_verify_after_exit(server, base_size=0):
+    u"""v7000（1.3 二次校验）：`DoExit` 退出时引擎**会再保存一次**，必须校验这次落盘。
+    只做零成本判定：`.ark` 存在 + 非空 + 瘦档（<90% 基线）；DinoData 无写入中标记。
+    返回 {ok, reason, ark}。"""
+    _why = []
+    _ak = {}
+    try:
+        _ak = _srvctl_check_ark_after_dd(server, base_size or 0) or {}
+        if not _ak.get('ok'):
+            _why.append(str(_ak.get('reason') or 'ark_bad'))
+    except Exception as _e:
+        _why.append('ark_check_exc:%s' % type(_e).__name__)
+    try:
+        _busy = (_dinodata_wait_stable(server, since_ts=time.time() - 3, budget=10,
+                                       quiet=2.0, require_update=False) or {}).get('busy') or []
+        if _busy:
+            _why.append('dinodata_busy:' + ','.join([str(x) for x in _busy[:3]]))
+    except Exception:
+        pass
+    return {'ok': not _why, 'reason': ';'.join(_why), 'ark': _ak}
+
+
+def _srvkill_terminate(server, cfg, progress=None, ak_base=0):
+    u"""v7000：savekill 的终止步骤 —— `DoExit` 优先，超时/失败回落自建强杀。
+    `srvctl_stop_mode=kill` 时直接走旧强杀路径（回滚开关）。"""
+    if cfg.get('dry'):
+        return {'server': server, 'ok': True, 'message': 'DRY-RUN 未实际终止',
+                'ms': 0, 'retried': False, 'dry': True}
+    _t0 = time.time()
+    if _srv_stop_mode() == 'doexit':
+        if progress:
+            try: progress(90, u'正在优雅停机（DoExit）…')
+            except Exception: pass
+        _r = _srv_stop_doexit(server)
+        if _r.get('ok'):
+            _ms = int((time.time() - _t0) * 1000)
+            _v = _srv_stop_verify_after_exit(server, ak_base)
+            _msg = u'DoExit 生效（%.0fs）' % float(_r.get('waited') or 0)
+            if _v.get('ok'):
+                _msg += u' · 退出后 .ark ok'
+            else:
+                _msg += u' · 退出后 .ark 异常：%s' % (_v.get('reason') or 'unknown')
+                try:
+                    _srvctl_log('(system)', server, 'savekill', False, _ms,
+                                u'[warn] DoExit 后二次校验未过：%s' % (_v.get('reason') or ''))
+                except Exception:
+                    pass
+            try:
+                _srvctl_log('(system)', server, 'savekill', True, _ms, u'DoExit OK: ' + _msg[:150])
+            except Exception:
+                pass
+            return {'server': server, 'ok': True, 'message': _msg[:300], 'ms': _ms,
+                    'retried': False, 'via': 'doexit', 'verify': _v}
+        # 回落强杀（DoExit 失败/超时）
+        if progress:
+            try: progress(93, u'DoExit 未退出，回落强制终止…')
+            except Exception: pass
+        try:
+            _srvctl_log('(system)', server, 'savekill', False, 0,
+                        u'[warn] DoExit 未生效（%s waited=%ss），回落强杀'
+                        % (_r.get('via'), _r.get('waited')))
+        except Exception:
+            pass
+        _r2 = _srvctl_one(server, 'kill', None, dict(cfg, _gate_passed=True))
+        _r2['via'] = 'kill_fallback:%s' % (_r.get('via') or '')
+        _r2['doexit'] = _r
+        return _r2
+    return _srvctl_one(server, 'kill', None, dict(cfg, _gate_passed=True))
+
+
 def _srvctl_cfg():
     """现读 ASA 配置（改 token 即时生效，无需重启）。"""
     d = _srv_cfg_read() or {}
@@ -6170,11 +6735,9 @@ def _srvctl_cfg():
             return dv
 
     return {
-        'base': str(d.get('asa_base') or 'https://asa.whiterober.com').rstrip('/'),
-        'token': str(d.get('asa_token') or ''),
+        # v7015：base / token / verify 已删（ASM 兜底通道随批次 F 下线）
         'timeout': _i('asa_timeout', SRVCTL_T_TIMEOUT),
         'timeout_destroy': _i('asa_timeout_destroy', SRVCTL_T_DESTROY),
-        'verify': bool(d.get('asa_verify_tls') or False),
         'dry': bool(d.get('asa_dry_run') or False),
     }
 
@@ -6185,34 +6748,6 @@ def _asa_mask(tok):
     if not tok:
         return ''
     return ('****' + tok[-6:]) if len(tok) > 6 else '****'
-
-
-def _asa_http(method, url, token, payload=None, timeout=60, verify=False):
-    """最小 HTTPS 客户端（标准库）。返回 (http_code, text)；网络异常抛错。"""
-    import ssl as _ssl
-    import urllib.request as _ur
-    data = None
-    headers = {'User-Agent': 'dino-backend/srvctl', 'Accept': 'application/json'}
-    if token:
-        headers['Authorization'] = 'Bearer ' + token
-    if payload is not None:
-        data = json.dumps(payload).encode('utf-8')
-        headers['Content-Type'] = 'application/json'
-    ctx = None
-    if not verify:
-        try:
-            ctx = _ssl._create_unverified_context()
-        except Exception:
-            ctx = None
-    req = _ur.Request(url, data=data, headers=headers, method=method)
-    try:
-        with _ur.urlopen(req, timeout=timeout, context=ctx) as r:
-            return (getattr(r, 'status', 200), r.read().decode('utf-8', 'replace'))
-    except _ur.HTTPError as e:
-        try:
-            return (e.code, e.read().decode('utf-8', 'replace'))
-        except Exception:
-            return (e.code, '')
 
 
 def _srvctl_reply_zh(msg):
@@ -6341,7 +6876,7 @@ def _srvctl_one(server, action, message, cfg, progress=None):
     last_msg = ''
     # v54b：to 必须在下面的 rcon 直连分支之前定义（v54 把它留在 for 循环前，
     # 导致 _rcon_exec(timeout=min(to, 20)) 抛 UnboundLocalError）
-    to = cfg['timeout_destroy'] if action in ('destroy', 'fullbackup') else cfg['timeout']
+    to = cfg['timeout_destroy'] if action == 'destroy' else cfg['timeout']
     # v6179（用户口径）：终止类动作统一走三重静默护栏；force=True 时仅记录不拦截。
     #   _gate_passed 防止 savekill 内部递归调用 kill 时重复探测。
     # v6189（用户口径）：savekill 的护栏移到「保存通过后、终止前」复检 ——
@@ -6383,7 +6918,51 @@ def _srvctl_one(server, action, message, cfg, progress=None):
     #   saveworld → SaveWorld          （前端按钮「保存世界」）
     #   destroy   → DestroyWildDinos   （前端按钮「清理恐龙」，清野生恐龙）
     # 走 ASAM 要多跳公网 HTTPS 且依赖 token；直连更快更稳。
-    # kill（强制终止）/ start / savekill / fullbackup / update 属进程级操作，RCON 做不到，仍走 ASAM。
+    # kill（强制终止）/ start / savekill / update 属进程级操作，RCON 做不到，仍走 ASAM。
+    # v7014：fullbackup 已废弃（改由 `/api/arkbackup/create` 自建备份，带审计与任务进度）。
+    # v7010（下线 ASM · 阶段 A）：**stop / kill 一并本地化** —— 原来两者都走 ASM `/stop` `/kill`，
+    #   ASM 一旦关闭就全部失效。语义对齐：
+    #     · stop = 优雅停机 ⇒ `_srvkill_terminate`（DoExit 优先 → 二次校验 → 失败回落强杀）
+    #     · kill = 强制终止 ⇒ `_srv_direct_stop`（直接 taskkill /T /F）
+    if action in ('stop', 'kill') and not message:
+        if cfg.get('dry'):
+            return {'server': server, 'profileName': prof, 'ok': True,
+                    'message': 'DRY-RUN 未实际下发（asa_dry_run=true）',
+                    'ms': 0, 'retried': False, 'dry': True, 'via': 'local'}
+        if action == 'stop':
+            _r_st = _srvkill_terminate(server, cfg, progress, 0)
+            _r_st['profileName'] = prof
+            _r_st['via'] = 'local-doexit' if str(_r_st.get('via') or '') == 'doexit' else str(_r_st.get('via') or 'local')
+            return _r_st
+        _ok_k, _info_k = _srv_direct_stop(server)
+        _info_k = _info_k or {}
+        return {'server': server, 'profileName': prof, 'ok': bool(_ok_k),
+                'message': ((u'已在本地强制终止（%s）' % (_info_k.get('how') or '')
+                             + (u' killed=%s' % (_info_k.get('killed'), ) if _info_k.get('killed') else ''))
+                            if _ok_k else str(_info_k.get('error') or u'终止失败'))[:300],
+                'ms': int((time.time() - t0) * 1000), 'retried': False,
+                'via': 'local-kill', 'killed': _info_k.get('killed'),
+                'code': 'ok' if _ok_k else 'kill_failed'}
+    # v7004（用户口径 2026-11-28 · 统一通道）：**start 改由本地 Popen 拉起**，不再调 ASM `/start`。
+    #   理由：① 两套起服通道 = 两套逻辑与两个 bug 面；② ASM 的 `CRASH DETECTION` 只盯
+    #   「它自己起的 PID」⇒ 我们从自建通道停服会被它重新拉起（2026-11-28 实测 4分22秒）。
+    #   改到这条主通道后，startq 的**队列 / 进度 / advertising 判定 / 自动重试 / 并发上限
+    #   全部原样复用**（任务条也随之自动出现），不新增任何调度机制。
+    if action == 'start' and not message:
+        if cfg.get('dry'):
+            return {'server': server, 'profileName': prof, 'ok': True,
+                    'message': 'DRY-RUN 未实际下发（asa_dry_run=true）',
+                    'ms': 0, 'retried': False, 'dry': True, 'via': 'direct'}
+        _ok_d, _info_d = _srv_direct_start(server)
+        _info_d = _info_d or {}
+        _pid_d = _info_d.get('pid')
+        _msg_d = ((u'已由本地通道拉起（pid=%s）' % _pid_d) if _ok_d
+                  else str(_info_d.get('error') or _info_d.get('note') or u'启动失败'))
+        return {'server': server, 'profileName': prof, 'ok': bool(_ok_d),
+                'message': _msg_d[:300], 'ms': int((time.time() - t0) * 1000),
+                'retried': False, 'via': 'direct', 'pid': _pid_d,
+                'code': 'ok' if _ok_d else 'start_failed',
+                'already': bool(_info_d.get('already')), 'plan': _info_d}
     if action in ('saveworld', 'destroy') and not message:
         if cfg.get('dry'):
             return {'server': server, 'profileName': prof, 'ok': True,
@@ -6495,6 +7074,37 @@ def _srvctl_one(server, action, message, cfg, progress=None):
                 _out['code'] = 'save_incomplete'
                 _out['stage'] = 'verify'
         return _out
+    # v7003（2026-11-28 实测）：savekill **前置就绪检查** —— 服务未启动完时 SaveWorld
+    #   无人应答，原逻辑会干等 40 秒 RCON 超时才报「auth: no response on port 32322」。
+    #   这里只在 **RCON 不可达** 时快速失败（3 秒，零误判）；RCON 可达但尚未 advertising 时
+    #   仍按原流程尝试（保留对慢启动 / 不打广告服的兼容）。
+    if action == 'savekill':
+        try:
+            _rq_pre = bool(_arkbk_rcon_alive(server, timeout=3).get('rconReachable'))
+        except Exception:
+            _rq_pre = False
+        if not _rq_pre:
+            try:
+                _st_pre = _srv_state(server, None) or {}
+            except Exception:
+                _st_pre = {}
+            _lab_pre = str(_st_pre.get('stageLabel') or '') or u'未启动'
+            _msg_pre = (u'服务器尚未完成启动（当前阶段：%s），RCON 未就绪，'
+                        u'已跳过存档与终止。请等待「对外开放加入」后再操作') % _lab_pre
+            if progress:
+                try:
+                    progress(u'前置检查: ' + _msg_pre)
+                except Exception:
+                    pass
+            _r_pre = {'server': server, 'profileName': str(SERVER_THEMES.get(server, {}).get('name') or server),
+                      'ok': False, 'message': _msg_pre, 'ms': 0, 'retried': False,
+                      'stage': 'precheck', 'code': 'not_ready',
+                      'stopVia': None, 'verify': None, 'via': 'backend'}
+            try:
+                _srvctl_log('(system)', server, 'savekill', False, 0, u'前置检查未通过: ' + _lab_pre)
+            except Exception:
+                pass
+            return _r_pre
     # v6177（2026-11-06 用户实测「存档后终止只存档没终止」）：savekill 改为**后端原子编排** ——
     #   先 SaveWorld（含 DinoData 落盘稳定确认），通过后再 kill，全程由后端负责。
     #   原实现拆在浏览器里（saveworld + 前端轮询 phase 变 ok + 再发 kill），
@@ -6526,10 +7136,14 @@ def _srvctl_one(server, action, message, cfg, progress=None):
                                 (u'护栏强制放行：' + u'；'.join(_gate.get('reasons') or []))[:200])
                 except Exception:
                     pass
-        if progress:
-            try: progress(90, u'正在终止…')
-            except Exception: pass
-        _r2 = _srvctl_one(server, 'kill', None, dict(cfg, _gate_passed=True))
+        # v7000（2026-11-28 用户口径）：终止统一走 DoExit（非强制终止），失败回落强杀；
+        #   瘦档基线取自 saveworld 阶段的 .ark 结果，供「退出后二次校验」比对。
+        _ak_base = 0
+        try:
+            _ak_base = int(((_r1.get('ark') or {}).get('baseSize')) or 0)
+        except Exception:
+            _ak_base = 0
+        _r2 = _srvkill_terminate(server, cfg, progress, _ak_base)
         # v6185：把 .ark 校验结果一并回传（成功路径也要让人看到校验过了什么）
         _ak1 = _r1.get('ark') or {}
         _ak_txt = ''
@@ -6545,40 +7159,16 @@ def _srvctl_one(server, action, message, cfg, progress=None):
                 'message': (u'存档校验通过' + _ak_txt + u'→ 终止：' + str(_r2.get('message') or ''))[:300],
                 'ms': int(_r1.get('ms') or 0) + int(_r2.get('ms') or 0),
                 'retried': bool(_r2.get('retried')),
-                'stage': 'kill', 'save': _r1.get('data'), 'ark': _ak1, 'via': 'backend'}
-    if not cfg.get('token'):
-        return {'server': server, 'profileName': prof, 'ok': False,
-                'message': 'asa_token 未配置', 'ms': 0, 'retried': False, 'code': 'asa_no_token'}
-    if cfg.get('dry'):
-        return {'server': server, 'profileName': prof, 'ok': True,
-                'message': 'DRY-RUN 未实际下发（asa_dry_run=true）',
-                'ms': 0, 'retried': False, 'dry': True}
-    for attempt in (0, 1):
-        if attempt == 1:
-            retried = True
-            time.sleep(1)
-        try:
-            # P3c（实测 2026-11-03）：ASA Server Manager **只接受英文 ID**（Bob），
-            # 传中文名（俱乐部）直接 404 Profile not found ⇒ 转发用 server ID
-            payload = {'profileName': server}
-            if message is not None:
-                payload['message'] = message
-            code, text = _asa_http('POST', cfg['base'] + '/' + action, cfg['token'],
-                                   payload, timeout=to, verify=cfg['verify'])
-            ms = int((time.time() - t0) * 1000)
-            snippet = (text or '').strip()[:300]
-            if 200 <= code < 300:
-                return {'server': server, 'profileName': prof, 'ok': True,
-                        'message': snippet or 'OK', 'ms': ms, 'retried': retried}
-            last_msg = 'HTTP %s %s' % (code, snippet)
-            if code in (401, 403):
-                return {'server': server, 'profileName': prof, 'ok': False,
-                        'message': 'ASA Token 无效或已过期', 'ms': ms,
-                        'retried': retried, 'code': 'asa_unauthorized'}
-        except Exception as e:
-            last_msg = '%s: %s' % (type(e).__name__, e)
-    return {'server': server, 'profileName': prof, 'ok': False, 'message': last_msg,
-            'ms': int((time.time() - t0) * 1000), 'retried': True, 'code': 'asa_error'}
+                'stage': 'kill', 'save': _r1.get('data'), 'ark': _ak1,
+                'stopVia': _r2.get('via') or 'asm', 'verify': _r2.get('verify'),
+                'via': 'backend'}
+    # v7015（下线 ASM 完成）：原「ASM 兜底通道」已整段删除 —— 所有动作均已本地化：
+    #   start/stop/kill → 本地进程；saveworld/destroy/rcon → 直连 RCON；savekill → 原子编排；
+    #   fullbackup → /api/arkbackup/*；update → /api/update/apply。
+    #   能走到这里说明动作未实现，明确报错（不再静默转发 ASM）。
+    return {'server': server, 'profileName': prof, 'ok': False,
+            'message': u'未知动作：%s（ASM 通道已下线）' % action,
+            'ms': int((time.time() - t0) * 1000), 'retried': False, 'code': 'bad_action'}
 
 
 def _srvctl_acquire(server, action):
@@ -6673,7 +7263,7 @@ def _srvctl_run(user, servers, action, message, force=False, src='', silent=Fals
 
 
 def _srvctl_job_new(user, action, servers, src=''):
-    """长任务（destroy / fullbackup）异步 job。
+    """长任务（destroy）异步 job。
     v6203：src 随 job 带入 _srvctl_run（否则 destroy 的审计永远拿不到来源）。"""
     jid = 'j%d_%d' % (int(time.time() * 1000), len(_SRVCTL_JOBS))
     with _SRVCTL_JOBS_LOCK:
@@ -6732,6 +7322,42 @@ SRVCTL_BOOT_MARKS = [
 ]
 
 
+# v7037：日志尾读参数 —— 大日志（数十 MB）全量 `f.read()` 是单服状态 ~2.6s 的主因
+_SRV_LOG_TAIL_READ = 6 << 20      # 单次从尾部读 6MB
+_SRV_LOG_SCAN_MAX = 24 << 20      # 反向最多扫 24MB；仍找不到 `Log file open,` 就回落全量读（保守）
+_SRV_LOG_MARK = b'Log file open,'
+
+
+def _srv_log_tail_txt(p, size):
+    """v7037：只返回「最后一个 `Log file open,` 到文件尾」这一段（与原全量读后切 `_seg` 同一语义）。
+
+    · 反向按 6MB 窗口扫描，窗口之间保留 `len(MARK)-1` 重叠 ⇒ 标记跨窗口也不会漏
+    · 扫到 24MB 仍未命中（单轮日志异常大）⇒ 返回 None，调用方**回落全量读**（慢但正确）
+    · 从 `Log file open,`（纯 ASCII）位置开始 decode ⇒ 不会切在多字节字符中间
+    """
+    _mark = _SRV_LOG_MARK
+    _ov = len(_mark) - 1
+    end = int(size)
+    scanned = 0
+    try:
+        with open(p, 'rb') as fb:
+            while end > 0 and scanned < _SRV_LOG_SCAN_MAX:
+                start = max(0, end - _SRV_LOG_TAIL_READ)
+                fb.seek(start)
+                buf = fb.read(end - start)
+                idx = buf.rfind(_mark)
+                if idx >= 0 and (len(buf) - idx) >= len(_mark):
+                    fb.seek(start + idx)
+                    return fb.read().decode('utf-8', 'replace')
+                if start <= 0:
+                    return None
+                scanned += (end - start)
+                end = start + _ov        # 左移一个窗口，保留重叠
+        return None
+    except Exception:
+        return None
+
+
 def _srv_observe_log(server):
     """读该服 ShooterGame.log -> {path,size,firstLineAt,arkVersion,map,fullStartupSec,marks,mtime,err}"""
     p = os.path.join(CFG_SERVERS_DIR, server, SRVCTL_LOG_REL)
@@ -6741,8 +7367,13 @@ def _srv_observe_log(server):
         st = os.stat(p)
         out['size'] = st.st_size
         out['mtime'] = int(st.st_mtime)
-        with open(p, 'r', encoding='utf-8', errors='replace') as f:
-            txt = f.read()
+        # v7037：大日志只读最后一段（全量读是单服状态慢的主因）；拿不到就回落全量读
+        txt = None
+        if st.st_size > _SRV_LOG_TAIL_READ:
+            txt = _srv_log_tail_txt(p, st.st_size)
+        if txt is None:
+            with open(p, 'r', encoding='utf-8', errors='replace') as f:
+                txt = f.read()
     except Exception as e:
         out['err'] = '%s: %s' % (type(e).__name__, e)
         return out
@@ -6770,6 +7401,21 @@ def _srv_observe_log(server):
             out['fullStartupSec'] = float(m.group(1))
         for k, _label, pat in SRVCTL_BOOT_MARKS:
             out['marks'][k] = bool(re.search(pat, _seg))
+        # v7001-fix（2026-11-28 实测 Cen）：只看 `advertising` 会把**已退出**误判成运行中 ——
+        #   DoExit/正常关闭后日志尾部会留 `Closing by request`，而上一轮的 `Log file open → … →
+        #   advertising` 整段仍在同一个 `_seg` 里。判「退出标记出现在 advertising 之后」才算真退出。
+        _adv_m = None
+        for _mv in re.finditer(r'advertising for join', _seg):
+            _adv_m = _mv
+        _ext_m = None
+        for _mv in re.finditer(r'(Closing by request|Log file closed|Requested exit)', _seg):
+            _ext_m = _mv
+        out['exited'] = bool(_ext_m and (_adv_m is None or _ext_m.start() > _adv_m.start()))
+        out['exitAt'] = _ext_m.group(1) if _ext_m else ''
+        # v7001：已退出则所有「运行期」标记一律视为过时（否则 Stopped 服仍带 stage 信息）
+        if out['exited']:
+            for _k in ('advertising', 'full_startup', 'steam_eos', 'started'):
+                out['marks'][_k] = False
     except Exception as e:
         out['err'] = '%s: %s' % (type(e).__name__, e)
     return out
@@ -7030,33 +7676,37 @@ _SRVCTL_PSNAP = {'ts': 0.0, 'map': {}, 'err': ''}
 
 
 def _srvctl_proc_snapshot(max_age=10):
-    """{server: 'Running'|'Starting'|'Stopped'}；失败/未配置返回 {}。
+    """{server: 'Running'|'Starting'|'Stopped'}；失败返回 {}。
 
     日志只能说明「有没有进展」，分不清「慢」与「死」；进程状态才是硬判据。
-    与 GET /api/srvctl/status 同源（转发 ASA /server-status），10s 缓存避免打爆 ASA。
+    v7000（5.3）：**自建状态源优先**（Win32_Process + RCON 端口），ASM `/server-status` 仅作回落。
+    10s 缓存；无进程的服务器不探测 RCON，避免停服机拖慢判活。
     """
     now = time.time()
     if _SRVCTL_PSNAP['map'] and (now - float(_SRVCTL_PSNAP['ts'] or 0)) < max_age:
         return _SRVCTL_PSNAP['map']
     mp = {}
+    # v7000（5.3）：**自建状态源优先**（进程 + RCON 端口），ASM 仅作回落。
+    #   轻量判据（不读日志，避免 11 台大日志拖慢启动队列判活）：
+    #     RCON 可达 = Running / 有进程但 RCON 未开 = Starting / 都没有 = Stopped
     try:
-        cfg = _srvctl_cfg()
-        if not cfg.get('token'):
-            _SRVCTL_PSNAP.update({'ts': now, 'map': {}, 'err': 'no_token'})
-            return {}
-        code, text = _asa_http('GET', cfg['base'] + '/server-status', cfg['token'],
-                               None, timeout=cfg['timeout'], verify=cfg['verify'])
-        if not (200 <= code < 300):
-            _SRVCTL_PSNAP.update({'ts': now, 'map': {}, 'err': 'HTTP %s' % code})
-            return {}
-        for it in (json.loads(text) or {}).get('servers') or []:
-            pn = str(it.get('ProfileName') or '')
-            if pn in SERVERS:
-                mp[pn] = str(it.get('Status') or '')
-    except Exception as e:
-        _SRVCTL_PSNAP.update({'ts': now, 'map': {},
-                              'err': '%s: %s' % (type(e).__name__, e)})
-        return {}
+        _pm = _srv_procs_by_port_map() or {}
+    except Exception:
+        _pm = {}
+    if _pm:
+        for _s in SERVERS:
+            _pid = _pm.get(str(SERVERS.get(_s) or ''))
+            if not _pid:
+                mp[_s] = 'Stopped'      # 无进程 ⇒ 直接判停，不必探 RCON
+                continue
+            try:
+                _rc = bool(_arkbk_rcon_alive(_s, timeout=2).get('rconReachable'))
+            except Exception:
+                _rc = False
+            mp[_s] = 'Running' if _rc else 'Starting'
+    # v7011（下线 ASM · 批次 C）：**已移除 ASM `/server-status` 回落** —— 状态源 100% 自建。
+    #   进程表两种查询都失败时不再「问 ASM」，直接返回空 map（调用方按「未知」处理）；
+    #   宁可短暂显示未知，也不让状态来源出现两套互相打架的真相。
     _SRVCTL_PSNAP.update({'ts': now, 'map': mp, 'err': ''})
     return mp
 
@@ -7596,6 +8246,31 @@ def _srvctl_startq_new(user, servers, src=''):
                         (u'start 跳过：' + u'；'.join('%s(%s)' % (k, v) for k, v in _skip_proc.items()))[:250])
         except Exception:
             pass
+        # v7009（用户口径 2026-11-28「sco 没出条」）：跳过时**必须建任务行** ——
+        #   原来只写内部日志，用户在界面上看到的是「点了启动毫无反应、连任务条都没有」。
+        for _s_sk, _why_sk in _skip_proc.items():
+            try:
+                _utask_put('%s|start' % _s_sk, _s_sk, 'start', user,
+                           msg=(u'启动已跳过：%s。进程可能正在退出，20 秒后自动重试' % _why_sk)[:180],
+                           pct=100, phase='fail')
+            except Exception:
+                pass
+        # v7009：**单次自动重试** —— 「进程存在」绝大多数是「刚停服、进程还在退出」
+        #   （实测 Sco 15:54:06 被跳过，15:56:24 进程退净后重发才成功，中间用户毫无反馈）。
+        #   src='retry' 时不再挂重试 ⇒ 最多 2 次，不会无限循环。
+        if str(src or '').lower() != 'retry':
+            _retry_sks = list(_skip_proc.keys())
+            def _startq_retry_skipped():
+                try:
+                    time.sleep(20)
+                    _srvctl_startq_new(user, _retry_sks, src='retry')
+                except Exception:
+                    _sexc('startq_retry_skip')
+            try:
+                threading.Thread(target=_startq_retry_skipped, daemon=True,
+                                 name='startq-retry-skip').start()
+            except Exception:
+                pass
     servers = _keep
     # v6219（一致性 A）：**起服前守门下沉到这里** —— 原来只有 /api/srvctl/action 路由入口检查
     #   `_ARKBK_HOLD` + `_srv_lock`，而编排（_restart_exec_* -> startq）与回档（L422）**直接调用**
@@ -13377,8 +14052,24 @@ def _upd_fmt_ts(v):
     return ''
 
 
-def _upd_dir_gb(d):
-    """目录占用（GB，仅一层文件累加，避免全盘遍历太慢）"""
+# v7030（用户口径 2026-11-28「服务器更新浮窗『正在获取缓存状态…』非常慢」）：
+#   根因：`_upd_dir_gb(UPDATE_CACHE_PATH)` 每次请求都 `os.walk` 递归遍历 11.47GB / 数万文件，
+#         实测 /api/update/status 单次 **11.5 秒**；而 acf 里 `SizeOnDisk` 已经给出同一数值
+#         （实测 acf 11.47GB vs 遍历 11.41GB，差 0.06GB）。
+#   修法：①结果按目录缓存 300 秒（同进程复用）；②启动后台预热一次（首屏也不用等 11s）。
+_UPD_DIR_GB = {'at': 0.0, 'dir': u'', 'gb': 0.0}
+UPD_DIR_GB_TTL = 300.0
+
+
+def _upd_dir_gb(d, ttl=None):
+    """目录占用（GB）；v7030：带 TTL 缓存，避免每次请求全量遍历"""
+    now = time.time()
+    _ttl = UPD_DIR_GB_TTL if ttl is None else float(ttl)
+    try:
+        if _UPD_DIR_GB.get('dir') == d and (now - float(_UPD_DIR_GB.get('at') or 0)) < _ttl:
+            return _UPD_DIR_GB.get('gb') or 0.0
+    except Exception:
+        pass
     tot = 0
     try:
         for root, dirs, files in os.walk(d):
@@ -13391,7 +14082,20 @@ def _upd_dir_gb(d):
                 break
     except Exception:
         pass
-    return round(tot / 1073741824.0, 2)
+    gb = round(tot / 1073741824.0, 2)
+    try:
+        _UPD_DIR_GB.update({'at': now, 'dir': d, 'gb': gb})
+    except Exception:
+        pass
+    return gb
+
+
+def _upd_dir_gb_prewarm():
+    """v7030：启动后台预热（不阻塞启动）；失败静默"""
+    try:
+        _upd_dir_gb(UPDATE_CACHE_PATH, ttl=0)
+    except Exception:
+        _sexc('upd_dir_gb_prewarm')
 
 
 # ===== v6402（用户口径 2026-11-09）：版本更新缓存 → **可拉取指定版本** =====
@@ -13410,6 +14114,118 @@ STEAMCMD_EXE = r'D:\ASADedicatedManager\SteamCMDInstall\steamcmd.exe'
 STEAMCMD_CONTENT = os.path.join(r'D:\ASADedicatedManager\SteamCMDInstall', 'steamapps',
                                 'content', 'app_' + UPDATE_APP_ID,
                                 'depot_' + UPDATE_DEPOT_ID)
+# ===== v7019（用户口径 2026-11-28）：SteamCMD 路径**可配置 + 傻瓜化识别** =====
+#   一个输入框，填「目录」/ 填「steamcmd.exe 完整路径」/ 留空自动探测 都支持（用户口径：要傻瓜化兼容）。
+#   配置键：server_config.json -> steamcmd_path；保存后**即时生效**（每个入口前现解析刷新）。
+#   ⚠ 解析失败时**不覆盖**现有可用路径（避免手滑把能用的默认路径也弄坏）。
+_STEAMCMD_PROBE_DIRS = (
+    r'D:\ASADedicatedManager\SteamCMDInstall', r'C:\ASADedicatedManager\SteamCMDInstall',
+    r'E:\ASADedicatedManager\SteamCMDInstall', r'F:\ASADedicatedManager\SteamCMDInstall',
+    r'D:\SteamCMD', r'C:\SteamCMD', r'E:\SteamCMD', r'F:\SteamCMD',
+    r'D:\steamcmd', r'C:\steamcmd', r'E:\steamcmd',
+)
+_STEAMCMD_STATE = {'raw': '', 'exe': '', 'dir': '', 'content': '', 'ok': False, 'src': '', 'err': '', 'at': 0.0}
+
+
+def _steamcmd_find_exe(dirpath, depth=2):
+    """在指定目录下浅层找 steamcmd.exe（最多 depth 层、800 个条目）"""
+    try:
+        if not os.path.isdir(dirpath):
+            return ''
+        base = dirpath.rstrip('\\/')
+        n = 0
+        for root, dirs, files in os.walk(dirpath):
+            n += 1
+            if n > 800:
+                break
+            rel = os.path.relpath(root, base)
+            lvl = 0 if rel == '.' else rel.count(os.sep) + 1
+            if lvl >= depth:
+                dirs[:] = []
+            for f in files:
+                if f.lower() == 'steamcmd.exe':
+                    return os.path.join(root, f)
+    except Exception:
+        pass
+    return ''
+
+
+def _steamcmd_resolve(raw=None):
+    """傻瓜化解析 SteamCMD 路径。返回 dict(exe, dir, content, ok, src, raw, err)"""
+    if raw is None:
+        try:
+            _c = _srv_cfg_read() or {}
+            raw = str(_c.get('steamcmd_path') or '')
+        except Exception:
+            raw = ''
+    raw0 = str(raw or '').strip()
+    try:
+        raw0 = os.path.expandvars(raw0).strip().strip('"').strip("'")
+    except Exception:
+        pass
+    is_cfg = bool(raw0)
+
+    def _mk(exe, src):
+        dirp = os.path.dirname(exe)
+        content = os.path.join(dirp, 'steamapps', 'content',
+                               'app_' + UPDATE_APP_ID, 'depot_' + UPDATE_DEPOT_ID)
+        return {'raw': raw0, 'exe': exe, 'dir': dirp, 'content': content,
+                'ok': True, 'src': src, 'err': '', 'at': time.time()}
+
+    # ① 用户配置优先（exe 或 目录 都认）
+    if is_cfg:
+        cand = []
+        if raw0.lower().endswith('.exe'):
+            cand += [raw0, os.path.join(raw0, 'steamcmd.exe')]
+        else:
+            cand += [os.path.join(raw0, 'steamcmd.exe'),
+                     os.path.join(raw0, 'SteamCMDInstall', 'steamcmd.exe')]
+        for c in cand:
+            if os.path.isfile(c):
+                return _mk(c, 'config')
+        # 目录里浅层找
+        for c in ([raw0] if not raw0.lower().endswith('.exe') else [os.path.dirname(raw0)]):
+            f = _steamcmd_find_exe(c)
+            if f:
+                return _mk(f, 'config')
+
+    # ② 自动探测（默认路径 + 常见盘符）
+    for pd in _STEAMCMD_PROBE_DIRS:
+        c = os.path.join(pd, 'steamcmd.exe')
+        if os.path.isfile(c):
+            return _mk(c, 'auto')
+
+    # ③ 都不行
+    if is_cfg:
+        exe = raw0 if raw0.lower().endswith('.exe') else os.path.join(raw0, 'steamcmd.exe')
+        return {'raw': raw0, 'exe': exe, 'dir': os.path.dirname(exe), 'content': '',
+                'ok': False, 'src': 'config', 'err': u'steamcmd.exe 不存在', 'at': time.time()}
+    return {'raw': '', 'exe': STEAMCMD_EXE, 'dir': os.path.dirname(STEAMCMD_EXE),
+            'content': STEAMCMD_CONTENT, 'ok': False, 'src': '',
+            'err': u'未配置且自动探测失败', 'at': time.time()}
+
+
+def _steamcmd_apply_config(force=False):
+    """按配置刷新全局 STEAMCMD_EXE / STEAMCMD_CONTENT / STEAMCMD_LOG_FILE（解析失败则不动）"""
+    global STEAMCMD_EXE, STEAMCMD_CONTENT, STEAMCMD_LOG_FILE
+    try:
+        r = _steamcmd_resolve()
+    except Exception as _e:
+        try:
+            _sexc('steamcmd_resolve')
+        except Exception:
+            pass
+        return {'ok': False, 'err': repr(_e)[:120], 'src': '',
+                'exe': STEAMCMD_EXE, 'dir': os.path.dirname(STEAMCMD_EXE),
+                'content': STEAMCMD_CONTENT, 'raw': ''}
+    _STEAMCMD_STATE.update(r)
+    if r.get('ok') and r.get('exe') and (force or r['exe'] != STEAMCMD_EXE):
+        STEAMCMD_EXE = r['exe']
+        STEAMCMD_CONTENT = r.get('content') or STEAMCMD_CONTENT
+        STEAMCMD_LOG_FILE = os.path.join(os.path.dirname(STEAMCMD_EXE), 'logs', 'content_log.txt')
+    return r
+
+
 DEPOT_SAME_GEN_GAP = 120000   # 无版本号时的兜底：buildId 与最新相差小于此值 ⇒ 同大版本
 
 
@@ -13901,23 +14717,15 @@ def _depot_versions(force=False):
     # ③ 版本号来源（仅显示）
     _srvver = {}
     try:
-        _cfg_sv = _srvctl_cfg()
-        if _cfg_sv.get('token'):
-            _c_sv, _t_sv = _asa_http('GET', _cfg_sv['base'] + '/server-status',
-                                     _cfg_sv['token'], None,
-                                     timeout=min(8, int(_cfg_sv.get('timeout') or 8)),
-                                     verify=_cfg_sv.get('verify'))
-            if 200 <= _c_sv < 300:
-                _doc_sv = json.loads(_t_sv) or {}
-                _rev_sv = {}
-                for _k_sv, _v_sv in SERVER_THEMES.items():
-                    _rev_sv[(_v_sv or {}).get('name') or ''] = _k_sv
-                for _it_sv in (_doc_sv.get('servers') or []):
-                    _pn_sv = str(_it_sv.get('ProfileName') or '')
-                    _sid_sv = _pn_sv if _pn_sv in SERVERS else _rev_sv.get(_pn_sv, '')
-                    _sv_sv = _extract_ver(str(_it_sv.get('ServerVersion') or ''))
-                    if _sid_sv and _sv_sv:
-                        _srvver[_sid_sv] = _sv_sv
+        # v7000（G6）：版本来源改为**自建状态源**（日志 `ARK Version`），不再依赖 ASM /server-status
+        _pm_sv = _srv_procs_by_port_map()
+        for _s_sv in SERVERS:
+            try:
+                _sv_sv = _extract_ver(str((_srv_state(_s_sv, _pm_sv) or {}).get('arkVersion') or ''))
+            except Exception:
+                _sv_sv = ''
+            if _sv_sv:
+                _srvver[_s_sv] = _sv_sv
     except Exception:
         _sexc('depot_srvver')
     _offver = ''
@@ -14369,6 +15177,7 @@ def _sc_login_failed(buf):
 
 def _cache_pull_run(srvuser, manifest, buildid, cred_user):
     """后台：steamcmd download_depot → 落 D:\\Cache → 写 acf"""
+    _steamcmd_apply_config()   # v7019：按配置现解析路径（改配置即时生效）
     key = 'cachepull|%s' % manifest
 
     def _t(msg, pct, phase='run', err=''):
@@ -14958,12 +15767,180 @@ def _steam_latest_build(force=False):
     return dict(_STEAM_INFO)
 
 
+
+# ===== v7025（阶段 4 用户口径）：更新缓存**自动触发** =====
+#   背景：原来只能人工在「更新」浮窗点「拉取缓存」。阶段 4 = 定期比对 Steam 官方最新 build
+#         与本地缓存 buildId，落后就**自动起一个拉取任务**（走既有的 `_cache_pull_start`）。
+#   红线：①**默认关闭**；②只拉缓存，**绝不自动分发**（`/api/update/apply` 保持人工）；
+#         ③多重门限（同版本任务在跑 / SteamCMD 正在下载 / 磁盘余量 / 无可用账号）一律跳过并记录原因。
+UPDCACHE_AUTO = {'enabled': False, 'interval': 1800, 'lastAt': 0.0, 'lastResult': u'',
+                 'lastBuild': u'', 'fails': 0, 'nextAt': 0.0}
+
+
+def _updcache_auto_cfg():
+    """读配置：update_cache_auto（开/关）、update_cache_auto_interval（秒）、update_cache_auto_disk_min_gb"""
+    try:
+        d = _srv_cfg_read() or {}
+    except Exception:
+        d = {}
+    en = str(d.get('update_cache_auto') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    try:
+        iv = int(d.get('update_cache_auto_interval') or 1800)
+    except Exception:
+        iv = 1800
+    iv = max(300, min(86400, iv))
+    try:
+        dg = float(d.get('update_cache_auto_disk_min_gb') or 20)
+    except Exception:
+        dg = 20.0
+    return {'enabled': en, 'interval': iv, 'diskMinGB': dg}
+
+
+def _updcache_auto_cred():
+    """自动挑一个已存密码的 Steam 账号（列表第一个可解密成功的）"""
+    try:
+        arr = _steam_cred_list() or []
+    except Exception:
+        return u''
+    for it in arr:
+        u = str((it or {}).get('user') or '').strip()
+        if not u:
+            continue
+        try:
+            if _steam_cred_get(u):
+                return u
+        except Exception:
+            pass
+    return u''
+
+
+def _updcache_auto_task_exists(manifest):
+    """单飞：同 manifest 的拉取任务仍在 run/queue ⇒ True"""
+    key = 'cachepull|%s' % manifest
+    try:
+        for it in (_UTASK.get('items') or []):
+            if str(it.get('key') or '') == key and str(it.get('phase') or '') in ('run', 'queue'):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _updcache_auto_once(src='loop'):
+    """单轮检测。返回 {ok, act(none|skip|start), reason, latestBuild, cacheBuild, freeGB, key?}"""
+    r = {'ok': True, 'act': 'none', 'reason': u'', 'src': src,
+         'at': time.strftime('%Y-%m-%d %H:%M:%S')}
+
+    def _set(act, reason, ok=True):
+        r.update({'act': act, 'reason': reason, 'ok': ok})
+        UPDCACHE_AUTO['lastResult'] = reason
+        return r
+
+    st = _steam_latest_build()
+    lb = str(st.get('buildid') or '')
+    lm = str(st.get('manifest') or '')
+    r['latestBuild'] = lb
+    r['latestManifest'] = lm
+    if st.get('err') or not (lb or lm):
+        return _set('skip', u'Steam 查询失败：' + str(st.get('err') or u'无 buildid/manifest'), False)
+
+    cache = _upd_cache_status()
+    cb = str(cache.get('buildId') or '')
+    r['cacheBuild'] = cb
+    if cache.get('hasContent') and cb and lb and cb == lb:
+        return _set('none', u'缓存已是最新（%s）' % lb)
+
+    if _updcache_auto_task_exists(lm or lb):
+        return _set('skip', u'已有同版本拉取任务在跑（%s）' % (lm or lb))
+
+    sp = _upd_steam_progress()
+    try:
+        _idle = int(sp.get('idleSec'))
+    except Exception:
+        _idle = -1
+    if sp.get('phase') == 'run' and 0 <= _idle < UPDATE_STEAM_IDLE_SEC:
+        return _set('skip', u'SteamCMD 正在下载中（%d 秒前有进度）' % _idle)
+
+    cfg = _updcache_auto_cfg()
+    try:
+        _dp = UPDATE_CACHE_PATH if os.path.isdir(UPDATE_CACHE_PATH) else os.path.dirname(UPDATE_CACHE_PATH)
+        free_gb = round(shutil.disk_usage(_dp).free / 1073741824.0, 2)
+    except Exception:
+        free_gb = -1.0
+    r['freeGB'] = free_gb
+    if free_gb >= 0 and free_gb < float(cfg['diskMinGB']):
+        return _set('skip', u'磁盘余量不足（%.2fGB < %.0fGB）' % (free_gb, float(cfg['diskMinGB'])))
+
+    cred = _updcache_auto_cred()
+    if not cred:
+        return _set('skip', u'没有可用的 Steam 账号（先在 Steam 账号里保存一次密码）')
+
+    try:
+        out = _cache_pull_start('auto', lm or lb, lb, cred)
+    except Exception as e:
+        return _set('skip', u'起任务失败：%r' % (e,), False)
+    UPDCACHE_AUTO['lastBuild'] = lb
+    return _set('start', u'已起拉取任务：%s → %s（账号 %s）' % (cb or u'无缓存', lb, cred))
+
+
+def _updcache_auto_status():
+    cfg = _updcache_auto_cfg()
+    return {'ok': True, 'enabled': bool(cfg['enabled']), 'interval': cfg['interval'],
+            'diskMinGB': cfg['diskMinGB'],
+            'lastAt': (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(UPDCACHE_AUTO['lastAt']))
+                       if UPDCACHE_AUTO.get('lastAt') else u''),
+            'lastResult': UPDCACHE_AUTO.get('lastResult') or u'',
+            'lastBuild': UPDCACHE_AUTO.get('lastBuild') or u'',
+            'nextAt': (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(UPDCACHE_AUTO['nextAt']))
+                       if UPDCACHE_AUTO.get('nextAt') else u''),
+            'fails': int(UPDCACHE_AUTO.get('fails') or 0),
+            'ts': time.strftime('%Y-%m-%d %H:%M:%S')}
+
+
+def _updcache_auto_loop():
+    """阶段 4 主循环：关闭态只睡不动作（每 5 分钟醒一次看开关是否被打开）"""
+    _sinfo('updcache-auto loop started')
+    while True:
+        try:
+            cfg = _updcache_auto_cfg()
+            UPDCACHE_AUTO['enabled'] = bool(cfg['enabled'])
+            UPDCACHE_AUTO['interval'] = cfg['interval']
+            if not cfg['enabled']:
+                UPDCACHE_AUTO['nextAt'] = time.time() + cfg['interval']
+                time.sleep(min(cfg['interval'], 300))
+                continue
+            UPDCACHE_AUTO['nextAt'] = time.time() + cfg['interval']
+            UPDCACHE_AUTO['lastAt'] = time.time()
+            r = _updcache_auto_once('loop')
+            if r.get('ok'):
+                UPDCACHE_AUTO['fails'] = 0
+            else:
+                UPDCACHE_AUTO['fails'] = int(UPDCACHE_AUTO.get('fails') or 0) + 1
+                if UPDCACHE_AUTO['fails'] in (1, 5, 20):
+                    try:
+                        _ipwatch_notify(u'[更新缓存自动拉取] 连续失败 %d 次：%s'
+                                        % (UPDCACHE_AUTO['fails'], r.get('reason') or u''))
+                    except Exception:
+                        _sexc('updcache_auto_notify')
+            try:
+                _admin_log('[updcache-auto] act=%s %s' % (r.get('act'), r.get('reason') or u''))
+            except Exception:
+                pass
+            time.sleep(cfg['interval'])
+        except Exception:
+            _sexc('updcache_auto_loop')
+            time.sleep(300)
+
 def _upd_status(include_players=False):
     """完整状态：缓存 + 11 台对比 + 落后清单
     include_players=True 时逐台查在线人数（慢，仅前端点「刷新」时用）"""
+    _tm = {}                                  # v7031：分段计时（诊断慢点）
+    _t0 = time.time()
     cache = _upd_cache_status()
+    _tm['cache'] = int((time.time() - _t0) * 1000)
     cbuild = cache.get('buildId') or ''
     # v6397：缓存卡的「缓存待升级」判据 —— 本地缓存 buildId vs Steam 官方最新 buildId
+    _t0 = time.time()
     try:
         _st = _steam_latest_build()
         _lb = str(_st.get('buildid') or '')
@@ -14977,6 +15954,8 @@ def _upd_status(include_players=False):
         cache['latestBuildId'] = ''
         cache['latestErr'] = '%s:%s' % (type(e).__name__, str(e)[:120])
         cache['needUpgrade'] = False
+    _tm['steam'] = int((time.time() - _t0) * 1000)
+    _t0 = time.time()
     out = []
     for srv in sorted(SERVERS.keys()):
         s = _upd_server_status(srv)
@@ -14990,7 +15969,9 @@ def _upd_status(include_players=False):
     behind = [x['srv'] for x in out if not x['same']]
     # 能不能分发：缓存必须有真实内容 + 必须能读到缓存的 buildid
     can = bool(cache.get('hasContent') and cbuild)
+    _tm['servers'] = int((time.time() - _t0) * 1000)
     return {'cache': cache, 'servers': out, 'behind': behind,
+            '_timing': _tm,                    # v7031：诊断用（cache/steam/servers 毫秒）
             'canApply': can,
             'applyBlockReason': (u'' if can else
                                  (u'缓存没有实际文件（可能已被 ASAM 的 Clear Cache 清空），'
@@ -15169,7 +16150,17 @@ def _srv_win64(srv):
     return os.path.join(CFG_SERVERS_DIR, srv, 'ShooterGame', 'Binaries', 'Win64')
 
 
-def _dir_size(p):
+_DIR_SIZE_CACHE = {}
+
+
+def _dir_size(p, ttl=600.0):
+    """v7034（用户口径 2026-11-28「正在获取缓存状态…非常慢」）：
+       MOD 目录动辄数百 MB~GB，`mods_status` 里 11 台 × 每个 MOD 目录全量 `os.walk`
+       是首屏 28 秒的主要嫌疑之一。目录体积不会秒级变化 ⇒ 加 TTL 缓存（默认 600 秒）。"""
+    _now = time.time()
+    _cc = _DIR_SIZE_CACHE.get(p)
+    if _cc and (_now - float(_cc[0] or 0)) < ttl:
+        return _cc[1]
     t = 0
     try:
         for root, ds, fs in os.walk(p):
@@ -15178,6 +16169,10 @@ def _dir_size(p):
                     t += os.path.getsize(os.path.join(root, x))
                 except Exception:
                     pass
+    except Exception:
+        pass
+    try:
+        _DIR_SIZE_CACHE[p] = (_now, t)
     except Exception:
         pass
     return t
@@ -15221,12 +16216,19 @@ def mods_status():
     now = time.time()
     if _MODS_CACHE['data'] is not None and (now - _MODS_CACHE['at']) < MODS_TTL:
         return _MODS_CACHE['data']
+    # v7034（用户口径 2026-11-28「正在获取缓存状态…非常慢」）：**分段计时**，实测定位慢点
+    _tm = {}
+    _ta = time.time()
     # v6915：对齐必须在扫描之前（读到的 modInfos 才是对齐后的）
+    # v7035：**改为后台单飞 + 节流**（实测同步对齐独占 24.8 秒，是首屏慢的真凶）
     try:
-        _mods_enable_align_all()
+        _align_kicked = _mods_align_kick()
     except Exception:
         _sexc('mods_status_align_all')
+        _align_kicked = False
+    _tm['align'] = int((time.time() - _ta) * 1000)
     t0 = time.time()
+    _t_scan = t0
     servers, groups = {}, {}
     policy = _mods_policy()
     total = 0
@@ -15299,6 +16301,7 @@ def mods_status():
                         'missing': missing, 'extra': extra,
                         'disabled': [p for p in actual.keys() if str(p) not in _sel_pids],
                         'conform': (not missing) and (not extra)}
+    _tm['scan'] = int((time.time() - _t_scan) * 1000)
     reclaim = (ls_size * (ls_cnt - 1)) if (ls_cnt > 1 and ls_size) else 0
     # 基准版本（每个 pid 取「最新 fid」，判据=目录 mtime 最新者）——分发时用
     base_fid = {}
@@ -15334,7 +16337,16 @@ def mods_status():
         for _px in (_svx.get('expect') or []):
             if _px:
                 _pids_meta.add(str(_px))
+    # v7034：CurseForge 冷态**每个 pid 一次外站请求且串行**（实测首屏 28 秒的真凶）。
+    #   加**时间预算**：总耗时超 6 秒就停手并标记 cfPartial，本次先返回已拿到的部分；
+    #   未拿到 cfLatest 的 pid 前端按「未知最新」处理（与未配 cf_key 同分支），不影响磁盘判定。
+    _t_cf = time.time()
+    _cf_budget = 6.0
+    _cf_partial = False
     for _pid in sorted(_pids_meta):
+        if (time.time() - _t_cf) > _cf_budget:
+            _cf_partial = True
+            break
         try:
             _fl = _mods_cf_files(_pid)
             if _fl:
@@ -15351,6 +16363,7 @@ def mods_status():
                                        'name': str(_cfc.get('fileName') or '')}
         except Exception:
             _sexc('mods_cf_latest')
+    _tm['cf'] = int((time.time() - _t_cf) * 1000)
     # v6895：策略 pid → 展示名（已装的取 .uplugin FriendlyName，未装的取 CurseForge 名称）
     policy_names = {}
     for _pid in sorted(_pids_meta):
@@ -15375,6 +16388,15 @@ def mods_status():
             'conformCount': conform_n, 'serverCount': len(SERVERS),
             'totalBytes': total, 'reclaimableBytes': reclaim,
             'loadingScreen': {'count': ls_cnt, 'size': ls_size},
+            # v7034：分段耗时（align / scan / cf，毫秒）+ CF 是否被预算截断
+            '_timing': _tm, 'cfPartial': bool(_cf_partial),
+            # v7035：对齐改为后台执行 ⇒ 把状态透出（前端可提示「对齐进行中」）
+            'alignPending': bool(_MODS_ALIGN_STATE.get('running') or _align_kicked),
+            'alignAt': (time.strftime('%Y-%m-%d %H:%M:%S',
+                                      time.localtime(float(_MODS_ALIGN_STATE.get('at') or 0)))
+                        if _MODS_ALIGN_STATE.get('at') else ''),
+            'alignMs': int(_MODS_ALIGN_STATE.get('ms') or 0),
+            'alignErr': str(_MODS_ALIGN_STATE.get('err') or ''),
             'ms': int((time.time() - t0) * 1000)}
     _MODS_CACHE['at'] = now
     _MODS_CACHE['data'] = data
@@ -16684,6 +17706,31 @@ def _mods_lib_sync(srv, pid, src_srv, fid=u''):
                     item = it
                     break
     if not item:
+        # v7037（用户口径 2026-11-28「遗留项处理掉」）：**稳态短路** —— 记录已存在且四项全对
+        #   ⇒ 不重建、不发 CurseForge 请求、不重写 library.json。
+        #   为什么需要：`_mods_enable_align()` 对「策略内每个 MOD × 每台服」都调本函数，且 src_srv
+        #   传的是空串 ⇒ 必定走下面的 `_mods_lib_entry_build()` ⇒ **每次都发一次 CF 网络请求**
+        #   且**无条件重写整份 library.json** ⇒ 实测 11 台对齐独占 25 秒，而结论永远是「内容没变」。
+        #   为什么必须四项全中（不能只看 pid 存在）：library.json 是 CFCore 的活文件，起服时它会
+        #   改写 `status`（Upgrade）/`enabled`/`installedFile`；只看 pid 就跳过会**丢掉原来每次
+        #   重建带来的纠偏能力** ⇒ CFCore 认为要升级 ⇒ 重新下载 714MB（2026-11-27 Cen/877752 实坑）。
+        if fid and os.path.isfile(tp):
+            try:
+                _ej0 = json.loads(_read_text(tp) or '{}') or {}
+                _want_pod0 = u'%s/%s_%s' % (gid, pid, fid)
+                for _it0 in (_ej0.get('installedMods') or []):
+                    if str(((_it0 or {}).get('details') or {}).get('iD') or '') != str(pid):
+                        continue
+                    _pod0 = str((_it0 or {}).get('pathOnDisk') or '')
+                    _stat0 = str((_it0 or {}).get('status') or '')
+                    _en0 = (_it0 or {}).get('enabled')
+                    _ifid0 = str(((_it0 or {}).get('installedFile') or {}).get('iD') or '')
+                    if (_pod0 == _want_pod0 and _stat0 == 'Normal'
+                            and _en0 is True and _ifid0 == str(fid)):
+                        return True, u'pid %s 记录已就绪（跳过重建）' % pid
+                    break
+            except Exception:
+                pass
         # v6356（方案 A·最后一步）：源服没有该记录（或压根没源服）⇒ 用 CurseForge 元数据**自建**
         try:
             item = _mods_lib_entry_build(pid, fid)
@@ -17127,49 +18174,74 @@ def _mods_enable_align(srv):
                 off.update(out_pids)
             else:
                 bad.append(u'%s 除名：%s' % (_nm, msg))
-    # v6918：同步启动参数 -mods=（只写「策略内 + 磁盘已装」，避免引擎去下载不存在的）
-    try:
-        _cm_ok, _cm_msg = _mods_sync_cmdline(srv, [p for p in exp if p in on_disk])
-    except Exception as _e_cm:
-        _cm_ok, _cm_msg = False, repr(_e_cm)[:120]
-    if not _cm_ok:
-        bad.append(u'cmdline：%s' % _cm_msg)
+    # v7041（用户口径 2026-11-28「彻底脱离」）：原 v6918 会往 ASM 的
+    #   `Profile/serverProfil.json` 写 `CustomCommand` —— 只是 ASM 时代让 ASM 启动时带上
+    #   `-mods=` 的补丁。v7004 起服已改自建通道（注册表模板里 `{MODS}` 直接展开），
+    #   并**不再读** serverProfil.json ⇒ 这段写入彻底无用，已删除（连同 `_mods_sync_cmdline`）。
     if bad:
         return False, u'；'.join(bad[:3])
     return True, u'启用对齐（策略内 %d 个已启用 %s）' % (
         len(up), (u'，策略外 %d 个已除名' % len(off)) if off else u'')
 
 
-def _mods_sync_cmdline(srv, pids):
-    """v6918（用户口径「要加到分发流程里」）：把 `-mods=<ProjectId>[,<pid>]`
-       同步进该服 `Profile/serverProfil.json` 的 `CustomCommand`。
-       为什么：ASA 引擎只认启动参数 `-mods=` —— 缺它就是
-       `UShooterEngine::LoadGameMods with 0 mods`，服务器列表显示「无 MOD」。
-       （2026-11-27 实测：磁盘文件 + library/modInfos/user_info 四件套全齐，但引擎加载 0 个）
-       格式依据：Bob 历史日志 `-mods=1005639` → `LoadGameMods with 1 mods`"""
-    import re as _re8
-    p = os.path.join(CFG_SERVERS_DIR, srv, 'Profile', 'serverProfil.json')
-    if not os.path.isfile(p):
-        return False, u'serverProfil.json 不存在'
+_MODS_ALIGN_STATE = {'running': False, 'at': 0.0, 'ms': 0, 'sig': '', 'err': ''}
+_MODS_ALIGN_LOCK = threading.Lock()
+MODS_ALIGN_TTL = 600.0      # 同一策略下 10 分钟内不重复对齐
+
+
+def _mods_align_sig():
+    """策略指纹（只有策略变化才需要立即重新对齐）"""
     try:
-        j = json.loads(_read_text(p) or '{}')
-    except Exception as e:
-        return False, u'解析失败 %r' % (e,)
-    if not isinstance(j, dict):
-        return False, u'格式异常'
-    want = u','.join([str(x).strip() for x in (pids or []) if str(x).strip()])
-    cur = str(j.get('CustomCommand') or '')
-    body = _re8.sub(r'\s*-mods=[^\s]*', '', cur).strip()
-    if want:
-        body = (body + u' -mods=' + want) if body else (u'-mods=' + want)
-    newv = (u' ' + body) if body else u''
-    if cur == newv:
-        return True, u'已是最新'
-    j['CustomCommand'] = newv
-    ok, em = _json_write_atomic(p, j, bom=False)
-    if not ok:
-        return False, em
-    return True, u'CustomCommand → %s' % newv
+        po = _mods_policy()
+        return u'bob=%s|common=%s' % (po.get('bob') or '', u','.join(po.get('common') or []))
+    except Exception:
+        return u'?'
+
+
+def _mods_align_worker():
+    """后台对齐工作线程（单飞；异常写状态供 status 展示）"""
+    global s
+    t0 = time.time()
+    try:
+        _mods_enable_align_all()
+        st = {'running': False, 'at': time.time(), 'now': time.time(),
+              'ms': int((time.time() - t0) * 1000), 'sig': _mods_align_sig(), 'err': ''}
+    except Exception as _e:
+        _sexc('mods_align_worker')
+        st = {'running': False, 'at': time.time(),
+              'ms': int((time.time() - t0) * 1000), 'sig': _mods_align_sig(),
+              'err': '%s: %s' % (type(_e).__name__, _e)}
+    with _MODS_ALIGN_LOCK:
+        _MODS_ALIGN_STATE.update(st)
+
+
+def _mods_align_kick(force=False):
+    """v7035（用户口径 2026-11-28「正在获取缓存状态…非常慢」）：
+       **对齐移出请求路径** —— 实测 `_mods_enable_align_all()` 独占 24.8 秒
+       （11 台 × 每个 pid × library/modInfos/user_info/serverProfil 四文件读写），
+       是浮窗首屏 28 秒的真凶（scan 仅 11ms、CurseForge 0ms）。
+
+       现在：策略未变且 10 分钟内已对齐过 ⇒ 直接跳过；
+             否则**丢给后台线程单飞**，请求立刻返回（本次数据用上一次对齐结果）。
+       正确性：对齐是幂等的「按策略补删改」，晚几秒生效不影响磁盘判定，
+       前端可据 `alignPending` 提示。"""
+    _now = time.time()
+    _sig = _mods_align_sig()
+    _st = _MODS_ALIGN_STATE
+    if (not force) and _st.get('at') and _st.get('sig') == _sig \
+            and (_now - float(_st.get('at') or 0)) < MODS_ALIGN_TTL:
+        return False
+    with _MODS_ALIGN_LOCK:
+        if _st.get('running'):
+            return False
+        _st['running'] = True
+    try:
+        threading.Thread(target=_mods_align_worker, daemon=True, name='mods-align').start()
+    except Exception:
+        with _MODS_ALIGN_LOCK:
+            _st['running'] = False
+        return False
+    return True
 
 
 def _mods_enable_align_all():
@@ -17200,9 +18272,10 @@ def _mods_enable_align_all():
 
 
 def _mods_deploy_run(user, batch_id, plans, reset_asm=False):
-    """逐台执行：停服 → 备份旧目录 → 从批次缓存复制 → 校验 → 按原状态起服
-       v6926：reset_asm=True 时**不起服**，改为全部完成后统一「重启 ASM → 等 API → 恢复开服」
-              （换 MOD 必须让 ASM 重扫清单，否则起服带的还是旧 -mods）"""
+    """逐台执行：停服 → 备份旧目录 → 从批次缓存复制 → 校验 → **立即按原状态起服**
+       v7017（用户口径 2026-11-28）：`reset_asm` 已失效 —— 起服参数由 `_srv_direct_plan`
+       按 MOD 策略现拼（剥旧 `-mods=` 再追加新的），不需要 ASM 重扫清单；
+       也**不再等全部服处理完**，每台校验通过就立刻起服（各服 MOD 目录独立，无共享冲突）。"""
     cfg = _srvctl_cfg()
     _resume = []
     ts = time.strftime('%Y%m%d_%H%M%S')
@@ -17347,9 +18420,8 @@ def _mods_deploy_run(user, batch_id, plans, reset_asm=False):
             _t(u'⚠ CFCore 安装记录未同步：%s' % _lib_msg, 82)
         # 起服
         _startErr = u''
-        if was_run and reset_asm:
-            _t(u'校验通过（%s），已就绪 —— 等待统一重启 ASM 后再起服' % detail, 92)
-        elif was_run:
+        if was_run:
+            # v7017：每台校验通过就**立即起服**，不等其他服（各服 MOD 目录相互独立）
             _t(u'校验通过（%s），起服中…' % detail, 90)
             # v6339：起服失败自动重试（最多 3 次）
             _ok2, _startErr = _deploy_start_retry(srv, user, 'moddeploy', lambda t: _t(t, 90))
@@ -17363,14 +18435,9 @@ def _mods_deploy_run(user, batch_id, plans, reset_asm=False):
         mods_status_cache_clear()
     except Exception:
         pass
-    # v6926：换 MOD 模式 —— 全部写完磁盘后统一重启 ASM 并恢复开服
-    if reset_asm:
-        try:
-            _r_rr = _asm_restart_resume_async(user, _resume, batch=batch_id)
-            if not _r_rr.get('ok'):
-                _admin_log('[asm-rr] deploy abort: %s' % (_r_rr.get('error') or ''))
-        except Exception:
-            _sexc('deploy_reset_asm')
+    # v7017（用户口径 2026-11-28）：原「先全部停服、再统一重启中控、等人工点按钮、最后统一开服」
+    #   的串行闸门**已删除** —— 现在每台校验通过就当场起服（见上方 was_run 分支）。
+    #   `reset_asm` / `_resume` 仅为兼容旧调用签名保留，不再参与任何决策。
 
 
 # ===== v6307（用户口径）：AsaApi 官方包（GitHub ArkServerApi/AsaApi）=====
@@ -18196,18 +19263,662 @@ def _pid_alive(pid):
         return False
 
 
-def _srv_direct_plan(srv):
-    """拼出与 ASM 等价（多一个 -mods）的启动计划。返回 dict(ok, exe, cwd, cmdline, ...)"""
+def _pid_alive_ark(pid):
+    u"""v7005：**ARK 进程**存活判定（防 Windows PID 复用）。
+
+    实测（2026-11-28）：Cen 经 `DoExit` 退出后，pid 64964 被系统复用给别的进程，
+    裸 `_pid_alive(64964)` 仍返回 True ⇒ 三处连锁故障：
+      ① `_srv_state` 误报 `Starting`（服已停，但 pid「活着」）
+      ② `_srv_direct_start` 走 `already` 短路 ⇒ **服没起来**却回 ok=True
+      ③ `_srv_direct_stop` 用该 pid 去 `taskkill /T /F` ⇒ **杀掉无辜进程**（最危险）
+    判据：pid 必须出现在「带 `-RCONPort` 的 ARK 进程表」（一次 wmic + 10s 缓存，无额外开销）。
+    进程表为空 ⇒ 判死（宁可判死：`_srv_direct_start` 另有 `START_BLOCKED` 按端口防双开兜底）。
+    """
+    try:
+        _pid = int(pid)
+    except Exception:
+        return False
+    if not _pid_alive(_pid):
+        return False
+    try:
+        _pm = _srv_procs_by_port_map()
+    except Exception:
+        _pm = {}
+    try:
+        return _pid in [int(x) for x in (_pm or {}).values()]
+    except Exception:
+        return False
+
+
+_SRV_PROC_CACHE = {'at': 0.0, 'map': {}, 'ok': False, 'ctime': {}}
+# v7001：上次 /api/srvctl/status 的状态（进程表查询彻底失败时用于兜底，并标记 stale）
+_SRVCTL_STATUS_LAST = {}
+
+
+def _srv_proc_cache_bust():
+    u"""v7042（用户口径 2026-11-28「Bob 强制终止后状态没更新」）：**启停动作后立即失效进程表缓存**。
+
+    实测事故链：点「强制终止」⇒ 后端 `_srv_direct_stop` 杀掉进程 ⇒ 前端 `done()` 立刻拉
+    `/api/srvctl/status` ⇒ 命中 `_srv_procs_by_port_map` 的 10s 旧缓存 ⇒ 仍回 `Running`；
+    而那一刻前端 2s 签名轮询（只在有任务 run/queue 时开）已随任务结束停掉
+    ⇒ 界面**永久**停在「运行中」，只剩手点「刷新状态」能纠。
+    根治：任何启停成功后把缓存时间戳清零，下一次 `/status` 强制真扫一次进程表。
+    """
+    try:
+        _SRV_PROC_CACHE['at'] = 0.0
+    except Exception:
+        pass
+
+
+def _srv_procs_by_port_map(max_age=10):
+    u"""v7000（1.8）：**一次** CIM 查询拿到全部 ARK 进程 → {rconPort: pid}，10s 缓存。
+    避免 `/api/srvctl/state/all` 对 11 台各跑一次 PowerShell（那样要 11s+）。"""
+    _now = time.time()
+    if _now - float(_SRV_PROC_CACHE.get('at') or 0) < float(max_age):
+        return dict(_SRV_PROC_CACHE.get('map') or {})
+    _map = {}
+    # v7001：**ok** = 查询本身可信（wmic 或 CIM 至少有一个跑通）。
+    #   区分「查到了但没有该服进程」与「查询失败查不到」—— 这是能否据此判停的前提。
+    _ok = False
+    _ct = {}
+    # v7000-fix2：优先 wmic（毫秒级）；PowerShell CIM 在后端服务上下文里可能几十秒 ⇒ 回落方案。
+    _rows = []
+    try:
+        _r = subprocess.run(['wmic', 'process', 'where',
+                             "name='AsaApiLoader.exe' or name='ArkAscendedServer.exe'",
+                             'get', 'ProcessId,CommandLine,CreationDate', '/format:csv'],
+                            capture_output=True, timeout=20)
+        if _r.returncode == 0:
+            _ok = True          # wmic 跑通（即使结果为空，也说明「确实没有进程」）
+        for _ln in (_r.stdout or b'').decode('utf-8', 'replace').splitlines():
+            _ln = _ln.strip()
+            if not _ln or '-RCONPort=' not in _ln:
+                continue
+            _parts = _ln.split(',')
+            _cl = _ln
+            _pid = None
+            for _p in reversed(_parts):
+                if _p.strip().isdigit():
+                    _pid = int(_p.strip())
+                    break
+            _m = re.search(r'-RCONPort=(\d+)', _cl)
+            if _m and _pid:
+                _map[_m.group(1)] = _pid
+                # v7001：CreationDate 形如 20261128145630.123456+480 → epoch（进程启动时刻）
+                _cm = re.search(r'(\d{14})\.\d{6}[+-]\d{3}', _cl)
+                if _cm:
+                    try:
+                        _ct[_m.group(1)] = time.mktime(time.strptime(_cm.group(1), '%Y%m%d%H%M%S'))
+                    except Exception:
+                        pass
+    except Exception:
+        _rows = None
+    if not _map:
+        try:
+            _ps = (u"Get-CimInstance Win32_Process -Filter \"Name='AsaApiLoader.exe' or "
+                   u"Name='ArkAscendedServer.exe'\" | "
+                   u"Select-Object ProcessId,CommandLine,CreationDate | ConvertTo-Json -Compress")
+            _r2 = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', _ps],
+                                 capture_output=True, timeout=20)
+            _raw = (_r2.stdout or b'').decode('utf-8', 'replace').strip()
+            if _raw and _raw not in ('null', '[]'):
+                _j = json.loads(_raw)
+                if isinstance(_j, dict):
+                    _j = [_j]
+                _ok = True
+                for _it in (_j or []):
+                    _cl = str((_it or {}).get('CommandLine') or '')
+                    _pid = (_it or {}).get('ProcessId')
+                    _m2 = re.search(r'-RCONPort=(\d+)', _cl)
+                    if _m2 and _pid:
+                        _map[_m2.group(1)] = int(_pid)
+                    _cd2 = str((_it or {}).get('CreationDate') or '')
+                    if _m2 and _cd2:
+                        try:
+                            _ct[_m2.group(1)] = time.mktime(time.strptime(_cd2[:14], '%Y%m%d%H%M%S'))
+                        except Exception:
+                            pass
+            elif _r2.returncode == 0:
+                _ok = True
+        except Exception:
+            pass
+    _SRV_PROC_CACHE.update({'at': _now, 'map': _map, 'ok': _ok, 'ctime': _ct})
+    return dict(_map)
+
+
+def _srv_procs_by_port_map_ex(max_age=10):
+    u'''v7001：(map, ok)。ok=False 表示进程表**两种查询都失败** ⇒ map 不可作为判停依据。'''
+    _m = _srv_procs_by_port_map(max_age)
+    return _m, bool(_SRV_PROC_CACHE.get('ok'))
+
+
+def _srv_proc_ctimes():
+    u'''v7001：{rconPort: 进程启动 epoch}，与 _srv_procs_by_port_map 同批（10s 缓存）。'''
+    _srv_procs_by_port_map(10)
+    return dict(_SRV_PROC_CACHE.get('ctime') or {})
+
+
+SRV_REGISTRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'srv_registry.json')
+_SRV_REG_CACHE = {'at': 0.0, 'data': {}}
+
+
+def _srv_registry(max_age=30):
+    u"""v7000（阶段3）：参数注册表（`srv_registry.json`，30s 缓存）。
+    每服含：map / sessionName / port / queryPort / rconPort / clusterId / culture /
+    maxPlayers / platform / flags / template（含 {PORT} {QUERYPORT} {RCONPORT} {MODS} 占位符）。"""
+    _now = time.time()
+    if _now - float(_SRV_REG_CACHE.get('at') or 0) < float(max_age):
+        return dict(_SRV_REG_CACHE.get('data') or {})
+    _d = {}
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f:
+            _j = json.load(_f)
+        if isinstance(_j, dict):
+            _d = _j
+    except Exception:
+        _d = {}
+    _SRV_REG_CACHE.update({'at': _now, 'data': _d})
+    return dict(_d)
+
+
+def _srv_argv_render(server):
+    u"""v7000（阶段3）：**注册表驱动**渲染完整命令行 —— 用于「无日志可回放」或日志被截断的场景。
+    返回与 `_srv_direct_plan` 同一结构：dict(ok, exe, cwd, cmdline, mods, useDll, src='registry')。
+
+    为什么需要它：`_srv_direct_plan` 从 `ShooterGame.log` 的 `Commandline:` 行回放，而 UE 日志
+    单行有长度上限 ⇒ 长参数服（如 Isl）尾部会被截断（实测丢 `-usestore` 之后的参数）。"""
+    _r = (_srv_registry() or {}).get(server)
+    if not _r:
+        return {'ok': False, 'error': u'注册表无该服：%s' % server}
+    _tpl = str(_r.get('template') or '')
+    if not _tpl:
+        return {'ok': False, 'error': u'注册表缺 template：%s' % server}
+    _sdir = os.path.join(DIRECT_SRV_ROOT, server)
+    _win = os.path.join(_sdir, 'ShooterGame', 'Binaries', 'Win64')
+    # v7041（用户口径 2026-11-28「后端从里面只读一个开关 这都不应该」）：
+    #   启动器开关改由**自建注册表** `srv_registry.json` 的 `useDll` 决定
+    #   ⇒ 本函数彻底不读 ASM 遗留的 Profile/serverProfil.json（零文件依赖）。
+    _use_dll = bool(_r.get('useDll'))
+    _exe = os.path.join(_win, 'ArkAscendedServer.exe' if _use_dll else 'AsaApiLoader.exe')
+    if not os.path.isfile(_exe):
+        return {'ok': False, 'error': u'exe 不存在: %s' % _exe}
+    try:
+        _pids = _mods_expect_of(server, _mods_policy())
+    except Exception:
+        _pids = []
+    _mods = ','.join([str(x) for x in (_pids or [])])
+    _cmd = _tpl
+    for _k, _v in (('{PORT}', _r.get('port')), ('{QUERYPORT}', _r.get('queryPort')),
+                   ('{RCONPORT}', _r.get('rconPort')), ('{CLUSTERDIR}', _r.get('clusterDir'))):
+        _cmd = _cmd.replace(_k, str(_v if _v is not None else ''))
+    _cmd = _cmd.replace('{MODS}', _mods)
+    return {'ok': True, 'exe': _exe, 'cwd': _win, 'mods': _mods, 'useDll': _use_dll,
+            'src': 'registry', 'cmdline': u'"%s" %s' % (_exe, _cmd)}
+
+
+def _srv_argv_diff(server):
+    u"""v7000（阶段3，对账器）：注册表渲染 vs 日志回放，逐 token 比对。
+    返回 {ok, missing[], extra[], sameOrder, render, replay, note}；
+    missing = 回放里缺的（= 日志被截断丢掉的参数，直接决定起服是否会漏参数）。"""
+    _ren = _srv_argv_render(server)
+    # v7007：**必须用纯日志回放**作基准 —— 若调 `_srv_direct_plan`（注册表优先），
+    #   会把「注册表 vs 注册表」拿来比，永远一致，对账彻底失效（v7004 引入的副作用）。
+    _rep = _srv_argv_replay_log(server)
+    _out = {'server': server, 'renderOk': bool(_ren.get('ok')), 'replayOk': bool(_rep.get('ok')),
+            'missing': [], 'extra': [], 'sameOrder': True, 'note': ''}
+    if not _ren.get('ok') or not _rep.get('ok'):
+        _out['note'] = u'render=%s replay=%s' % (_ren.get('error'), _rep.get('error'))
+        _out['ok'] = False
+        return _out
+
+    def _toks(c):
+        # v7000-fix：**引号感知**切词 —— 简单 split() 会把 -ClusterDirOverride="D:\ARK Server"
+        #   切成 2 段（值里带空格），导致假差异。
+        _c = str(c or '')
+        if _c.startswith('"'):
+            _i = _c.find('"', 1)
+            if _i > 0:
+                _c = _c[_i + 1:]              # 去 exe 前缀（第一个引号对）
+        _out, _buf, _q = [], '', False
+        for _ch in _c:
+            if _ch == '"':
+                _q = not _q
+                _buf += _ch
+                continue
+            if _ch == ' ' and not _q:
+                if _buf:
+                    _out.append(_buf); _buf = ''
+                continue
+            _buf += _ch
+        if _buf:
+            _out.append(_buf)
+        return _out
+
+    _a = _toks(_ren.get('cmdline'))      # 基准：注册表
+    _b = _toks(_rep.get('cmdline'))      # 待核：日志回放
+    # v7000-fix2：比较前**去引号归一化** —— 引号包裹范围不同（如 Bob 的
+    #   `"Map"?SessionName="X"` vs `"Map?SessionName=X"`）不影响启动语义，不算参数差异。
+    _na = [t.replace('"', '') for t in _a]
+    _nb = [t.replace('"', '') for t in _b]
+    _sa, _sb = set(_na), set(_nb)
+    _out['missing'] = [t for t in _na if t not in _sb]
+    _out['extra'] = [t for t in _nb if t not in _sa]
+    # 顺序差单独报告、不参与 ok：`_srv_direct_plan` 会剥掉 -mods= 再追加到末尾（既定行为）
+    _out['sameOrder'] = (_na == _nb)
+    _out['render'] = _ren.get('cmdline')
+    _out['replay'] = _rep.get('cmdline')
+    _out['ok'] = (not _out['missing']) and (not _out['extra'])
+    return _out
+
+
+def _srv_argv_fields(server):
+    u"""v7040（P1-1）：「规则」浮窗 · 启动参数的可编辑字段（**不含 template**）。
+    数据源：`_srv_registry()`（`srv_registry.json`，30s 缓存）—— 零重写、零磁盘扫描。"""
+    _r = (_srv_registry() or {}).get(server) or {}
+    _keys = ('map', 'sessionName', 'port', 'queryPort', 'rconPort',
+             'clusterId', 'clusterDir', 'culture', 'maxPlayers', 'platform')
+    out = {'ok': bool(_r)}
+    for _k in _keys:
+        out[_k] = ('' if _r.get(_k) is None else str(_r.get(_k)))
+    out['flags'] = [str(x) for x in (_r.get('flags') or [])]
+    out['hasTemplate'] = bool(_r.get('template'))
+    # v7041：启动器开关属于注册表字段（彻底不读 serverProfil.json）
+    out['useDll'] = bool(_r.get('useDll'))
+    _win_f = os.path.join(DIRECT_SRV_ROOT, server, 'ShooterGame', 'Binaries', 'Win64')
+    out['exe'] = os.path.join(_win_f, 'ArkAscendedServer.exe' if out['useDll'] else 'AsaApiLoader.exe')
+    return out
+
+
+# ===== v7052（P2-1）：启动参数**写入** =====
+# 写入目标**只有** `srv_registry.json`（起服走 _srv_direct_start → _srv_argv_render）。
+# 绝不碰 ASM 遗留的 Profile/serverProfil.json（用户 2026-11-28 明确要求彻底脱离）。
+_SRV_ARGV_EDIT_KEYS = ('map', 'sessionName', 'port', 'queryPort', 'rconPort',
+                       'clusterId', 'clusterDir', 'culture', 'maxPlayers', 'platform')
+_SRV_ARGV_PLACEHOLDERS = ('{PORT}', '{QUERYPORT}', '{RCONPORT}', '{CLUSTERDIR}', '{MODS}')
+_SRV_ARGV_BASE_FLAGS = ('-NoBattlEye', '-RCONEnabled', '-NoTransferFromFiltering')
+_SRV_ARGV_BACKUP_KEEP = 10
+_SRV_ARGV_PLATFORMS = ('PC', 'PS5', 'XSX')
+
+
+def _srv_argv_backup_keep(path, keep=_SRV_ARGV_BACKUP_KEEP, tag='argv'):
+    u"""v7052：整份备份 + 只保留最近 keep 个（按 mtime）。返回备份绝对路径。"""
+    _ts = time.strftime('%Y%m%d_%H%M%S')
+    _bak = '%s.bak_%s_%s' % (path, tag, _ts)
+    shutil.copy2(path, _bak)
+    try:
+        _dir = os.path.dirname(path) or '.'
+        _pref = os.path.basename(path) + '.bak_%s_' % tag
+        _lst = [os.path.join(_dir, x) for x in os.listdir(_dir) if x.startswith(_pref)]
+        _lst.sort(key=lambda p: os.path.getmtime(p))
+        for _old in _lst[:-int(keep)]:
+            try:
+                os.remove(_old)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return _bak
+
+
+def _srv_argv_toks(cmdline):
+    u"""v7052：引号感知切词 + 去引号归一化（与 _srv_argv_diff 同口径，供写接口复用）。"""
+    _c = str(cmdline or '')
+    if _c.startswith('"'):
+        _i = _c.find('"', 1)
+        if _i > 0:
+            _c = _c[_i + 1:]
+    _out, _buf, _q = [], '', False
+    for _ch in _c:
+        if _ch == '"':
+            _q = not _q
+            _buf += _ch
+            continue
+        if _ch == ' ' and not _q:
+            if _buf:
+                _out.append(_buf)
+                _buf = ''
+            continue
+        _buf += _ch
+    if _buf:
+        _out.append(_buf)
+    return [t.replace('"', '') for t in _out]
+
+
+def _srv_argv_tokname(t):
+    u"""v7052-fix（2026-11-28 实测误报）：取**参数名** —— `-Key=value` → `-Key`，纯 flag 原样。
+
+    `needs_confirm` 的语义是「参数**被删掉**」（防止静默丢失手写参数），不是「值改了」。
+    旧实现按整 token 比对：把 maxPlayers 70 改成 71 时，`-WinLiveMaxPlayers=70` 在新命令行里
+    不存在了 ⇒ 当成"消失参数"弹确认框——纯误报（用户就是在改这个值）。
+    """
+    _s = str(t or '')
+    if _s.startswith('-') and '=' in _s:
+        return _s.split('=', 1)[0]
+    return _s
+
+
+def _srv_argv_render_tpl(tpl, f):
+    u"""v7052：**纯字符串**渲染（不读注册表、不碰磁盘）—— 只用于保存前后的 token diff。"""
+    _cmd = str(tpl or '')
+    for _k, _v in (('{PORT}', f.get('port')), ('{QUERYPORT}', f.get('queryPort')),
+                   ('{RCONPORT}', f.get('rconPort')), ('{CLUSTERDIR}', f.get('clusterDir'))):
+        _cmd = _cmd.replace(_k, str(_v if _v is not None else ''))
+    _cmd = _cmd.replace('{MODS}', str(f.get('_mods') or ''))
+    return _cmd
+
+
+def _srv_argv_split_tail(tpl):
+    u"""v7052：把 template 尾部（-culture=<x> 之后）的 flag 段拆开 → (head, [flags])。"""
+    _t = str(tpl or '')
+    _i = _t.find('-culture=')
+    if _i < 0:
+        return _t, []
+    _j = _t.find(' ', _i)
+    if _j < 0:
+        return _t, []
+    return _t[:_j], [x for x in _t[_j + 1:].split(' ') if x]
+
+
+def _srv_argv_build_template(f, old_tpl):
+    u"""v7052（P2-1）：按方案 §4.2 基座重建 template（纯字符串，无 IO）。
+
+    ⚠️ 与方案原稿的**唯一偏离（已过闸门验证 2026-11-28，11/11 逐字节一致）**：
+       剩余 flags 的顺序**不是**「按 flags 数组顺序」，而是
+       **旧 template 里的顺序保序 + 新出现的追加末尾**。
+       原因：实测 11 台的 `flags` 数组顺序**全部**与 template 实际顺序不同
+       （`-BackupTransferPlayerDatas` 在数组首位、template 末位），
+       按数组顺序重建会把 11 台的参数顺序全改一遍 ⇒ 闸门「token 序列一致」不通过。
+       保序策略下：字段与 flags 都不变 ⇒ 重建结果与旧 template **逐字节一致**。
+    """
+    _want = []
+    for _x in (f.get('flags') or []):
+        _s = str(_x).strip()
+        if not _s or _s in _want or _s in _SRV_ARGV_BASE_FLAGS:
+            continue
+        _want.append(_s)
+    _head, _old_flags = _srv_argv_split_tail(old_tpl)
+    _ordered = [t for t in _old_flags if t in _want]
+    _ordered += [t for t in _want if t not in _ordered]
+    _tpl = ('"%s"?SessionName="%s" -queryport={QUERYPORT} -mods={MODS} -port={PORT}'
+            ' -RCONEnabled -RCONPort={RCONPORT}'
+            ' -ServerPlatform=%s -WinLiveMaxPlayers=%s'
+            ' -NoBattlEye'
+            ' -clusterid=%s -ClusterDirOverride="{CLUSTERDIR}"'
+            ' -NoTransferFromFiltering -culture=%s') % (
+        str(f.get('map') or ''), str(f.get('sessionName') or ''),
+        str(f.get('platform') or ''), str(f.get('maxPlayers') or ''),
+        str(f.get('clusterId') or ''), str(f.get('culture') or ''))
+    if _ordered:
+        _tpl += ' ' + ' '.join(_ordered)
+    return _tpl
+
+
+def _srv_argv_validate(server, f, flags, reg_all):
+    u"""v7052（P2-1）：写前校验 → (ok, errors[], warnings[])。"""
+    _err, _warn = [], []
+    _map = str(f.get('map') or '')
+    if not _map:
+        _err.append(u'map 不能为空')
+    elif ' ' in _map or '"' in _map:
+        _err.append(u'map 不能含空格或引号')
+    _sn = str(f.get('sessionName') or '')
+    if not _sn:
+        _err.append(u'会话名称不能为空')
+    elif '"' in _sn:
+        _err.append(u'会话名称不能含英文引号（会破坏 SessionName="…" 语法）')
+    _cd = str(f.get('clusterDir') or '')
+    if not _cd:
+        _err.append(u'集群目录不能为空')
+    elif '"' in _cd:
+        _err.append(u'集群目录不能含英文引号（会破坏 -ClusterDirOverride="…" 语法）')
+    _cul = str(f.get('culture') or '')
+    if not _cul:
+        _err.append(u'语言不能为空')
+    elif ' ' in _cul:
+        _err.append(u'语言不能含空格')
+    _cid = str(f.get('clusterId') or '')
+    if not _cid:
+        _err.append(u'集群 ID 不能为空')
+    elif not _cid.isdigit():
+        _err.append(u'集群 ID 必须是数字')
+    _mp = str(f.get('maxPlayers') or '')
+    if not _mp.isdigit():
+        _err.append(u'最大人数必须是数字')
+    elif not (1 <= int(_mp) <= 1000):
+        _err.append(u'最大人数需在 1~1000 之间')
+    if str(f.get('platform') or '') not in _SRV_ARGV_PLATFORMS:
+        _err.append(u'平台只能是 PC / PS5 / XSX')
+    _ports = {}
+    for _k, _label in (('port', u'游戏端口'), ('queryPort', u'查询端口'),
+                       ('rconPort', u'RCON 端口')):
+        _v = str(f.get(_k) or '')
+        if not _v.isdigit():
+            _err.append(u'%s 必须是数字' % _label)
+            continue
+        _n = int(_v)
+        if not (1 <= _n <= 65535):
+            _err.append(u'%s 需在 1~65535 之间' % _label)
+            continue
+        _ports[_k] = _n
+    if len(_ports) == 3 and len(set(_ports.values())) != 3:
+        _err.append(u'同一台的 游戏 / 查询 / RCON 三个端口不能重复')
+    _rp = _ports.get('rconPort')
+    if _rp:
+        for _s2, _r2 in (reg_all or {}).items():
+            if _s2 == server or not isinstance(_r2, dict):
+                continue
+            try:
+                if int(str(_r2.get('rconPort') or 0)) == _rp:
+                    _err.append(u'RCON 端口 %d 已被「%s」占用' % (_rp, _s2))
+                    break
+            except Exception:
+                pass
+    _seen = set()
+    for _x in (flags or []):
+        _s = str(_x).strip()
+        if not _s:
+            continue
+        if not _s.startswith('-'):
+            _err.append(u'附加参数必须以 - 开头：%s' % _s)
+        elif (' ' in _s) or ('"' in _s) or ('?' in _s):
+            _err.append(u'附加参数不能含空格 / 引号 / 问号：%s' % _s)
+        if _s in _SRV_ARGV_BASE_FLAGS:
+            _warn.append(u'%s 已由基座固定，忽略重复项' % _s)
+        if _s in _seen:
+            _warn.append(u'附加参数重复，已去重：%s' % _s)
+        _seen.add(_s)
+    return (not _err), _err, _warn
+
+
+def _srv_argv_apply(server, payload, actor=''):
+    u"""v7052（P2-1）：写 `srv_registry.json`（**唯一写入目标**）。
+
+    流程（对齐方案 §4.4）：校验 → 重建 template → 占位符齐全 → 新旧 token diff（有丢失需 confirm）
+    → 备份（保留 10 个）→ 原子替换 → 读回 + 渲染自检（失败自动还原）→ 清注册表缓存。
+    """
+    _payload = payload if isinstance(payload, dict) else {}
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f0:
+            _all = json.load(_f0)
+    except Exception as _e:
+        return {'ok': False, 'code': 'registry_read_fail', 'error': repr(_e)}
+    if not isinstance(_all, dict):
+        return {'ok': False, 'code': 'registry_bad', 'error': u'registry 不是对象'}
+    _cur = _all.get(server)
+    if not isinstance(_cur, dict):
+        return {'ok': False, 'code': 'bad_server', 'error': u'注册表无该服：%s' % server}
+    _f = {}
+    for _k in _SRV_ARGV_EDIT_KEYS:
+        _v = _payload.get(_k)
+        _f[_k] = str((_cur.get(_k) if _v is None else _v) or '').strip()
+    _raw_flags = _payload.get('flags')
+    if not isinstance(_raw_flags, list):
+        _raw_flags = _cur.get('flags') or []
+    _flags, _seen = [], set()
+    for _x in _raw_flags:
+        _s = str(_x).strip()
+        if not _s or _s in _seen:
+            continue
+        _seen.add(_s)
+        _flags.append(_s)
+    _ok_v, _errs, _warns = _srv_argv_validate(server, _f, _flags, _all)
+    if not _ok_v:
+        return {'ok': False, 'code': 'invalid', 'errors': _errs, 'warnings': _warns}
+    _old_tpl = str(_cur.get('template') or '')
+    _new_tpl = _srv_argv_build_template(dict(_f, flags=_flags), _old_tpl)
+    _miss = [p for p in _SRV_ARGV_PLACEHOLDERS if p not in _new_tpl]
+    if _miss:
+        return {'ok': False, 'code': 'placeholder_missing', 'missing': _miss,
+                'error': u'template 缺占位符，拒写'}
+    try:
+        _mods = ','.join([str(x) for x in (_mods_expect_of(server, _mods_policy()) or [])])
+    except Exception:
+        _mods = ''
+    _f_old = dict(_cur)
+    _f_old['_mods'] = _mods
+    _f_new = dict(_f)
+    _f_new['_mods'] = _mods
+    _told = _srv_argv_toks(_srv_argv_render_tpl(_old_tpl, _f_old))
+    _tnew = _srv_argv_toks(_srv_argv_render_tpl(_new_tpl, _f_new))
+    # v7052-fix：按**参数名**比对（改值不算丢参数，见 _srv_argv_tokname）
+    _set_new = set(_srv_argv_tokname(t) for t in _tnew)
+    _lost = [t for t in _told if _srv_argv_tokname(t) not in _set_new]
+    if _lost and not bool(_payload.get('confirm')):
+        return {'ok': False, 'code': 'needs_confirm', 'needsConfirm': True,
+                'lost': _lost, 'warnings': _warns,
+                'error': u'以下参数将从命令行消失，需二次确认后再保存'}
+    try:
+        _bak = _srv_argv_backup_keep(SRV_REGISTRY_FILE, _SRV_ARGV_BACKUP_KEEP, 'argv')
+    except Exception as _e:
+        return {'ok': False, 'code': 'backup_fail', 'error': repr(_e)}
+    _rec = dict(_cur)
+    _rec.update(_f)
+    _rec['flags'] = _flags
+    _rec['template'] = _new_tpl
+    _all[server] = _rec
+    try:
+        _tmp = SRV_REGISTRY_FILE + '.new'
+        # v7052-fix（2026-11-28 实测）：`srv_registry.json` 现为 **indent=1 空格 / LF / 无 BOM / 末尾无换行**。
+        #   Windows 下 open(..., 'w') 默认把 \n 写成 CRLF ⇒ 必须显式 newline='\n'，
+        #   否则一次保存会把**整个文件的行尾**换掉（diff 爆炸，且可能影响别的读取方）。
+        with open(_tmp, 'w', encoding='utf-8', newline='\n') as _fw:
+            json.dump(_all, _fw, ensure_ascii=False, indent=1)
+            _fw.flush()
+            os.fsync(_fw.fileno())
+        os.replace(_tmp, SRV_REGISTRY_FILE)
+    except Exception as _e:
+        return {'ok': False, 'code': 'write_fail', 'error': repr(_e),
+                'backup': os.path.basename(_bak)}
+    _SRV_REG_CACHE.update({'at': 0.0, 'data': {}})
+    time.sleep(0.2)
+    _got = ''
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f2:
+            _chk = json.load(_f2)
+        _got = str(((_chk.get(server) or {}).get('template')) or '')
+    except Exception:
+        _got = ''
+    _ren = {}
+    if _got == _new_tpl:
+        try:
+            _ren = _srv_argv_render(server)
+        except Exception as _e:
+            _ren = {'ok': False, 'error': repr(_e)}
+    if _got != _new_tpl or not _ren.get('ok'):
+        try:
+            shutil.copy2(_bak, SRV_REGISTRY_FILE)
+            _SRV_REG_CACHE.update({'at': 0.0, 'data': {}})
+        except Exception:
+            pass
+        return {'ok': False, 'code': 'verify_fail',
+                'error': u'写入后自检未通过，已自动还原',
+                'detail': _ren.get('error') or u'template 读回不一致'}
+    return {'ok': True, 'server': server, 'template': _new_tpl,
+            'cmdline': _ren.get('cmdline') or '', 'fields': _f, 'flags': _flags,
+            'lost': _lost, 'warnings': _warns, 'backup': os.path.basename(_bak),
+            'actor': actor,
+            'note': u'已写入注册表；该服进程在跑的话需重启才生效'}
+
+
+
+def _srv_proc_pids_by_port(srv):
+    u"""v7000（1.6）：按 `-RCONPort=` 匹配本服进程（不依赖自建记录）。
+    用于①起服前双开检测 ②`_srv_direct_stop` 兜底强杀 ③状态源 foreign 判定。"""
+    try:
+        _port = str(SERVERS.get(srv) or '')
+        if not _port:
+            return []
+        _pid = (_srv_procs_by_port_map() or {}).get(_port)
+        return [int(_pid)] if _pid else []
+    except Exception:
+        return []
+
+
+def _srv_direct_verify_async(srv, expect_mods, delay=90):
+    u"""v7000（1.7）：起服后校验 `LoadGameMods with N mods` 与 MOD 策略一致（后台，不阻塞）。"""
+    def _job():
+        try:
+            time.sleep(float(delay))
+            # v7006：**真实 pid 回填** —— `AsaApiLoader.exe` 是启动器，spawn 出真正的
+            #   `ArkAscendedServer.exe` 后自己退出；`Popen` 返回的是 loader 的 pid（很快即死）。
+            #   不回填的后果（2026-11-28 实测 Cen loader=60988 / 真实=9124）：
+            #     `direct_procs.json` 指向死 pid ⇒ `_srv_state` 永远 `source=foreign`，
+            #     且 `_srv_direct_stop` 只能靠「按端口兜底」才杀得掉进程。
+            #   取 `max(pid)`：Windows pid 递增分配，子进程 pid 必大于父进程。
+            try:
+                _real_pids = _srv_proc_pids_by_port(srv) or []
+                if _real_pids:
+                    _rec_pb = (_direct_state_read().get(srv) or {})
+                    _old_pb = _rec_pb.get('pid')
+                    _new_pb = int(max(int(x) for x in _real_pids))
+                    if _new_pb and _new_pb != int(_old_pb or 0):
+                        _st_pb = _direct_state_read()
+                        _rec_pb['pid'] = _new_pb
+                        _rec_pb['loaderPid'] = _old_pb
+                        _st_pb[srv] = _rec_pb
+                        _direct_state_write(_st_pb)
+                        _direct_log('PID_BACKFILL %s loader=%s real=%s' % (srv, _old_pb, _new_pb))
+            except Exception:
+                _sexc('direct_pid_backfill')
+            _lg = os.path.join(DIRECT_SRV_ROOT, srv, 'ShooterGame', 'Saved', 'Logs', 'ShooterGame.log')
+            _txt = ''
+            try:
+                with open(_lg, 'r', encoding='utf-8', errors='replace') as _f:
+                    _txt = _f.read()
+            except Exception:
+                pass
+            _m = re.search(r'LoadGameMods with (\d+) mods', _txt or '')
+            _got = int(_m.group(1)) if _m else -1
+            _exp = len([x for x in str(expect_mods or '').split(',') if x.strip()])
+            _ok = (_got == _exp)
+            _direct_log('MODS_VERIFY %s %s got=%s expect=%s'
+                        % (srv, 'OK' if _ok else 'MISMATCH', _got, _exp))
+            if not _ok:
+                try:
+                    _srvctl_log('(system)', srv, 'start', False, 0,
+                                u'[warn] 起服后 MOD 数不符：日志=%s 期望=%s' % (_got, _exp))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    try:
+        threading.Thread(target=_job, daemon=True).start()
+    except Exception:
+        pass
+
+
+def _srv_argv_replay_log(srv):
+    u"""v7007：**纯日志回放** —— 从 `ShooterGame.log` 的 `Commandline:` 行还原启动参数。
+
+    这是 **ASM 启动参数的真实快照**（ASM 起服时由游戏自己写进日志），因此用作
+    「注册表渲染」的对账基准最有说服力。
+    注意：**不能用于起服本身** —— `_srv_direct_start` 起服前会 `LOG_RESET` 删掉该日志，
+    第二次起服就拿不到了（v7004 改注册表优先正是为此）。
+    """
     _sdir = os.path.join(DIRECT_SRV_ROOT, srv)
     _win = os.path.join(_sdir, 'ShooterGame', 'Binaries', 'Win64')
-    _prof = os.path.join(_sdir, 'Profile', 'serverProfil.json')
-    _p = {}
-    try:
-        with open(_prof, 'r', encoding='utf-8-sig') as f:
-            _p = json.load(f) or {}
-    except Exception as _e:
-        return {'ok': False, 'error': u'profile 读取失败: %r' % (_e,)}
-    _use_dll = bool(_p.get('UseDllInsteadApiloader'))
+    # v7041：同 `_srv_argv_render` —— 启动器开关走注册表，不读 serverProfil.json
+    _use_dll = bool(((_srv_registry() or {}).get(srv) or {}).get('useDll'))
     _exe = os.path.join(_win, 'ArkAscendedServer.exe' if _use_dll else 'AsaApiLoader.exe')
     if not os.path.isfile(_exe):
         return {'ok': False, 'error': u'exe 不存在: %s' % _exe}
@@ -18238,16 +19949,55 @@ def _srv_direct_plan(srv):
             'cmdline': u'"%s" %s' % (_exe, _arg2)}
 
 
+def _srv_direct_plan(srv):
+    u"""拼出启动计划（ok, exe, cwd, cmdline, mods, useDll, src）。
+
+    v7004（用户口径 · 统一通道）：**注册表优先** —— `_srv_argv_render()`
+    （`srv_registry.json` 驱动）。原实现只能读 `ShooterGame.log`，而起服前会 `LOG_RESET`
+    删日志 ⇒ 第二次起服必然失败（实测）。
+    注册表拿不到时才回落到 `_srv_argv_replay_log()`。
+    """
+    try:
+        _ren = _srv_argv_render(srv)
+        if _ren and _ren.get('ok'):
+            return _ren
+    except Exception:
+        _sexc('srv_direct_plan_registry')
+    return _srv_argv_replay_log(srv)
+
+
 def _srv_direct_start(srv):
     _plan = _srv_direct_plan(srv)
     if not _plan.get('ok'):
         return False, _plan
     _st = _direct_state_read()
     _cur = _st.get(srv) or {}
-    if _cur.get('pid') and _pid_alive(_cur.get('pid')):
+    if _cur.get('pid') and _pid_alive_ark(_cur.get('pid')):
         _plan['already'] = True
         _plan['note'] = u'已由本通道运行中（pid=%s）' % _cur.get('pid')
         return True, _plan
+    # v7000（1.6）：防双开 —— 除自建记录外，再按 `-RCONPort` 扫系统进程
+    try:
+        _orphan = _srv_proc_pids_by_port(srv)
+        if _orphan:
+            _plan['blocked'] = True
+            _plan['orphanPids'] = _orphan
+            _plan['error'] = (u'已有同名进程在运行（pid=%s），拒绝重复启动'
+                              % ','.join([str(x) for x in _orphan]))
+            _direct_log('START_BLOCKED %s orphan=%s'
+                        % (srv, ','.join([str(x) for x in _orphan])))
+            return False, _plan
+    except Exception:
+        pass
+    # v7000（1.5）：起服前删除旧日志 —— 阶段判定/日志解析从零开始。
+    #   必须在 `_srv_direct_plan`（已读过 Commandline）之后执行。
+    try:
+        _lgp = os.path.join(DIRECT_SRV_ROOT, srv, 'ShooterGame', 'Saved', 'Logs', 'ShooterGame.log')
+        if os.path.isfile(_lgp):
+            os.remove(_lgp)
+            _direct_log('LOG_RESET %s' % srv)
+    except Exception as _e_lg:
+        _direct_log('LOG_RESET_FAIL %s %r' % (srv, _e_lg))
     # v6921：BREAKAWAY 在某些 Job 上下文会被拒（WinError 5 拒绝访问），
     #   且 CREATE_NO_WINDOW 与 DETACHED_PROCESS 互斥 ⇒ 必须多档回退，不能一次定生死。
     _DETACHED, _NEWGROUP, _BREAKAWAY, _NOWIN = 0x8, 0x200, 0x01000000, 0x08000000
@@ -18275,6 +20025,12 @@ def _srv_direct_start(srv):
                 'cmdline': _plan['cmdline']}
     _direct_state_write(_st)
     _direct_log('START %s pid=%s mods=%s' % (srv, _pr.pid, _plan.get('mods')))
+    _srv_proc_cache_bust()   # v7042：新进程已存在，旧进程表不能再用
+    # v7000（1.7）：起服后 90s 后台校验 LoadGameMods 数量
+    try:
+        _srv_direct_verify_async(srv, _plan.get('mods') or '', 90)
+    except Exception:
+        pass
     return True, _plan
 
 
@@ -18283,7 +20039,7 @@ def _srv_direct_stop(srv):
     _cur = _st.get(srv) or {}
     _pid = _cur.get('pid')
     _info = {'pid': _pid, 'killed': []}
-    if _pid and _pid_alive(_pid):
+    if _pid and _pid_alive_ark(_pid):
         try:
             subprocess.run(['taskkill', '/PID', str(int(_pid)), '/T', '/F'],
                            capture_output=True, timeout=40)
@@ -18293,14 +20049,7 @@ def _srv_direct_stop(srv):
             _info['error'] = repr(_e)
     else:
         try:
-            _port = str(SERVERS.get(srv) or '')
-            _ps = (u"Get-CimInstance Win32_Process -Filter \"Name='AsaApiLoader.exe' or "
-                   u"Name='ArkAscendedServer.exe'\" | "
-                   u"Where-Object { $_.CommandLine -like '*-RCONPort=%s*' } | "
-                   u"ForEach-Object { $_.ProcessId }" % _port)
-            _r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', _ps],
-                                capture_output=True, timeout=60)
-            _pids = [x for x in (_r.stdout or b'').decode('utf-8', 'replace').split() if x.strip().isdigit()]
+            _pids = [str(x) for x in _srv_proc_pids_by_port(srv)]
             for _q in _pids:
                 subprocess.run(['taskkill', '/PID', _q, '/T', '/F'], capture_output=True, timeout=40)
                 _info['killed'].append(int(_q))
@@ -18310,7 +20059,194 @@ def _srv_direct_stop(srv):
     _st.pop(srv, None)
     _direct_state_write(_st)
     _direct_log('STOP %s %r' % (srv, _info))
+    _srv_proc_cache_bust()   # v7042：进程已杀，旧进程表不能再用
     return True, _info
+
+
+def _srv_local_version(server):
+    u"""v7000（2.1）：读该服 `local_version.txt`（内容形如 `ark_2430930`），无则空串。"""
+    try:
+        _p = os.path.join(DIRECT_SRV_ROOT, server, 'local_version.txt')
+        with open(_p, 'r', encoding='utf-8', errors='replace') as _f:
+            return (_f.read() or '').strip()
+    except Exception:
+        return ''
+
+
+def _srv_state_detail(server, max_age=45):
+    u"""v7000（2.1）：在线人数 + 游戏内时间 —— **复用既有产物，不重造缓存**。
+    ① 人数：先读 `{server}_online.json`（`list_players()` 的既有产物，前端也在用），
+       文件在 `max_age` 秒内则**零 RCON**；过期才回落 `list_players()` 现采一次。
+    ② 游戏内时间：直接调 `ingame_time()` —— 它自带 `INGAME_TTL_MS`(=3s) TTL 与同键并发合并，
+       此处**不再叠一层缓存**（否则把 3s 精度拖成 20s，反而更旧）。
+    """
+    _d = {'playerCount': None, 'players': [], 'ingameDay': None, 'ingameClock': '',
+          'ok': False, 'src': '', 'err': ''}
+    try:
+        _p = os.path.join(ASA_DATA, '%s_online.json' % server)
+        _age = time.time() - os.path.getmtime(_p)
+        if _age <= float(max_age):
+            with open(_p, 'r', encoding='utf-8') as _f:
+                _j = json.load(_f) or {}
+            _a = (_j.get('attributes') or {}) if isinstance(_j, dict) else {}
+            if _a.get('ok'):
+                _pl = _a.get('players') or []
+                _d['players'] = [str((x or {}).get('name') or '')
+                                 for x in _pl if isinstance(x, dict)][:60]
+                try:
+                    _d['playerCount'] = int(_a.get('count'))
+                except Exception:
+                    _d['playerCount'] = len(_pl)
+                _d['ok'] = True
+                _d['src'] = 'online.json(%.0fs)' % _age
+    except Exception as _e:
+        _d['err'] = 'online_file:%s' % type(_e).__name__
+    if not _d['ok']:
+        # 回落现采（`list_players` 自己会把结果写回 online.json）
+        try:
+            _lp = list_players(server) or {}
+            if _lp.get('ok'):
+                _pl = _lp.get('players') or []
+                _d['players'] = [str((x or {}).get('name') or '')
+                                 for x in _pl if isinstance(x, dict)][:60]
+                _d['playerCount'] = len(_pl)
+                _d['ok'] = True
+                _d['src'] = 'rcon'
+            else:
+                _d['err'] = (_d['err'] + ';' if _d['err'] else '') + str(_lp.get('error') or 'listfail')[:60]
+        except Exception as _e:
+            _d['err'] = (_d['err'] + ';' if _d['err'] else '') + 'lp_exc:%s' % type(_e).__name__
+    try:
+        _gt = ingame_time(server) or {}
+        if _gt.get('ok'):
+            _d['ingameDay'] = _gt.get('day')
+            _d['ingameClock'] = str(_gt.get('clock') or '')
+            _d['ingameCacheAgeMs'] = _gt.get('cacheAgeMs')
+    except Exception:
+        pass
+    return _d
+
+
+def _srv_state(server, procmap=None, detail=False, probe_rcon=True):
+    # v7032（用户口径 2026-11-28「服务器更新浮窗获取缓存状态非常慢」）：新增 `probe_rcon`。
+    #   原实现**每台都做 RCON TCP 探测（timeout=2s）**；`_upd_ver_info` 只需 arkVersion（来自日志），
+    #   却因此循环探 11 台 —— 停服机每台等满 2s ⇒ 实测 /api/update/status 15.5 秒。
+    u"""v7000（1.8）：自建状态源最小版 —— 进程 + RCON 端口 + 日志阶段。
+    语义对齐 ASM `/server-status` 的 Status：Stopped / Starting / Running。
+    注意：game(7775) / query(27016) 是 **UDP** 端口，不能用 TCP 探测判活（会恒 CLOSED）。"""
+    _at = int(time.time())
+    _out = {'server': server, 'status': 'Stopped', 'pid': None, 'source': '',
+            'rcon': False, 'stage': '', 'stageLabel': '', 'arkVersion': '',
+            'map': '', 'since': None, 'firstLineAt': '', 'at': _at,
+            # v7000（2.1）：版本号来自 local_version.txt（与 ASM 同源）
+            'localVersion': _srv_local_version(server)}
+    if detail:
+        try:
+            _dt = _srv_state_detail(server)
+            _out['players'] = _dt.get('players') or []
+            _out['playerCount'] = _dt.get('playerCount')
+            _out['ingameDay'] = _dt.get('ingameDay')
+            _out['ingameClock'] = _dt.get('ingameClock') or ''
+            _out['detailSrc'] = _dt.get('src')
+            _out['ingameCacheAgeMs'] = _dt.get('ingameCacheAgeMs')
+            if _dt.get('err'):
+                _out['detailErr'] = _dt.get('err')
+        except Exception as _e:
+            _out['detailErr'] = type(_e).__name__
+    # 1) 自建记录
+    try:
+        _rec = (_direct_state_read().get(server) or {})
+        _pid = _rec.get('pid')
+        if _pid:
+            _pid = int(_pid)
+            if _pid_alive_ark(_pid):
+                _out['pid'] = _pid
+                _out['source'] = 'direct'
+                _out['since'] = _rec.get('at')
+    except Exception:
+        pass
+    # 2) 非自建（ASM 起 / 手动起）—— 只在调用方传入 procmap 时才查（单服接口默认跳过，保速度）
+    if not _out['pid'] and procmap is not None:
+        try:
+            _pid2 = (procmap or {}).get(str(SERVERS.get(server) or ''))
+            if _pid2:
+                _out['pid'] = int(_pid2)
+                _out['source'] = 'foreign'
+        except Exception:
+            pass
+    # 2b) v7033（用户口径 2026-11-28「没有进程了，直接就可以判已死」）：
+    #   **进程表判死** —— 日志只能证明「有进展」，证明不了「还活着」。原实现单服查询
+    #   `procmap=None` 就完全不查进程表，只凭日志里的 `proc_open` 字样报 Starting ⇒
+    #   实测 Abe 进程早死（pid=null、wmic 无该服进程）仍显示「初始化模组框架」二十多分钟，
+    #   直到后端重启才暴露。进程表走 10 秒缓存（`_srv_procs_by_port_map_ex`，毫秒级），
+    #   与 `/api/srvctl/status` 同一真相源，不再出现「两套状态」。
+    _pm_ok = False
+    if not _out['pid']:
+        try:
+            _pm3, _pm_ok = _srv_procs_by_port_map_ex(10)
+            _pid3 = (_pm3 or {}).get(str(SERVERS.get(server) or ''))
+            if _pid3:
+                _out['pid'] = int(_pid3)
+                _out['source'] = _out['source'] or 'foreign'
+        except Exception:
+            _pm_ok = False
+    # 3) RCON（TCP 判活）—— v7032：probe_rcon=False 时**不探**（按进程存在粗判），
+    #    供「只要 arkVersion / 不要端口状态」的调用方（如 _upd_ver_info）使用，避免 N 台 × 2s 超时。
+    if probe_rcon:
+        try:
+            _out['rcon'] = bool(_arkbk_rcon_alive(server, timeout=2).get('rconReachable'))
+        except Exception:
+            _out['rcon'] = False
+    else:
+        _out['rcon'] = bool(_out.get('pid'))
+    # 4) 日志阶段
+    _running = False
+    _starting = False
+    _lg_exited = False          # v7033：显式初始化（原来只在 try 内赋值，异常时下方引用会 NameError）
+    try:
+        _lg = _srv_observe_log(server) or {}
+        _marks = _lg.get('marks') or {}
+        _out['firstLineAt'] = str(_lg.get('firstLineAt') or '')
+        _out['arkVersion'] = str(_lg.get('arkVersion') or '')
+        _out['map'] = str(_lg.get('map') or '')
+        for _k, _lab, _pat in SRVCTL_BOOT_MARKS:
+            if _marks.get(_k):
+                _out['stage'], _out['stageLabel'] = _k, _lab
+        # v7001：日志若已出现退出标记 ⇒ 上一轮进程已结束，不能算运行中/启动中
+        _lg_exited = bool(_lg.get('exited'))
+        _running = bool(_marks.get('advertising')) and not _lg_exited
+        _starting = bool(_marks.get('proc_open')) and not _running and not _lg_exited
+    except Exception:
+        pass
+    # 5) 综合判定
+    # v7000-fix（2026-11-28 实测发现）：**RCON 可达是最强判据** —— 单服查询默认不扫进程
+    #   （procmap=None ⇒ pid 恒 null），若仍按「pid 为空即停止」会把手动/ASM 起的服误报 Stopped。
+    # v7005（2026-11-28 实测）：日志**已出现退出标记**时，pid 只可能是「PID 复用 / 死链」，
+    #   此时不能拿 pid 判 Starting（曾导致 Cen 已停服仍显示「启动中」，自建起服也被 already 短路）。
+    #   优先级：RCON 可达 > 日志已退出 > 有进程 > 无进程。
+    # v7033：**进程表可信 + 确实没有该服进程 ⇒ 直接判停**（推翻日志里 proc_open 的残留标记）
+    _dead_by_proc = bool(_pm_ok and not _out['pid'])
+    if _out['rcon']:
+        _out['status'] = 'Running'
+    elif _lg_exited or _dead_by_proc:
+        _out['pid'] = None
+        _out['source'] = ''
+        _out['status'] = 'Stopped'
+        if _dead_by_proc and not _lg_exited:
+            _out['deadBy'] = 'proc'     # 排障用：判停依据是进程表（日志没写退出标记）
+    elif _out['pid'] and _running:
+        _out['status'] = 'Running'
+    elif _out['pid'] or _starting:
+        _out['status'] = 'Starting'
+    else:
+        _out['status'] = 'Stopped'
+    # v7000-fix4：已停的服不再回显**上一次**启动的日志阶段（否则出现「Stopped + advertising」自相矛盾）。
+    #   旧阶段保留到 stageStale 供排障，前端只看 stage / stageLabel（Stopped 时为空）。
+    if _out['status'] == 'Stopped' and _out['stage']:
+        _out['stageStale'] = _out['stage']
+        _out['stage'] = ''
+        _out['stageLabel'] = ''
+    return _out
 
 
 def _diag_self():
@@ -18335,259 +20271,12 @@ def _diag_self():
             'bootTs': int(_BOOT_TS), 'query_user': _login}
 
 
-def _asm_pids():
-    """列出 ASADedicatedManager.exe 的 PID（tasklist，不依赖 PowerShell）"""
-    _out = []
-    try:
-        _r = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq ASADedicatedManager.exe', '/NH'],
-                            capture_output=True, timeout=25)
-        for _line in (_r.stdout or b'').decode('utf-8', 'replace').splitlines():
-            _p = _line.split()
-            if len(_p) >= 2 and _p[0].lower().startswith('asadedicatedmanager'):
-                try:
-                    _out.append(int(_p[1]))
-                except Exception:
-                    pass
-    except Exception:
-        pass
-    return _out
-
-
-def _asm_api_alive():
-    """探测 ASA API 是否还通。判据：HTTP 401/2xx = 活着（API 活着只是没带对 token 也会 401）；
-       连不上 / 502 / 504 / 超时 = 已随 ASM 停（反代没有后端）。"""
-    try:
-        _c = _srvctl_cfg()
-        _code, _txt = _asa_http('GET', _c['base'] + '/server-status', _c['token'], None,
-                               timeout=12, verify=False)
-        return {'alive': (200 <= _code < 300) or _code == 401,
-                'code': _code, 'note': (_txt or '')[:160]}
-    except Exception as _e:
-        return {'alive': False, 'code': 0, 'note': repr(_e)[:240]}
-
-
-ASM_EXE = r'D:\ASADedicatedManager\ASADedicatedManager.exe'
-
-
-def _asm_ctl(action):
-    """action: status | kill | start 。kill **不带 /T**（只杀主进程，用于判断 API 是否残留）"""
-    _r = {'action': action, 'pids_before': _asm_pids()}
-    if action == 'status':
-        _r['api'] = _asm_api_alive()
-        return True, _r
-    if action == 'kill':
-        try:
-            _rr = subprocess.run(['taskkill', '/IM', 'ASADedicatedManager.exe', '/F'],
-                                 capture_output=True, timeout=60)
-            _r['kill_rc'] = _rr.returncode
-            _r['kill_out'] = ((_rr.stdout or b'') + (b'|' if _rr.stdout and _rr.stderr else b'')
-                              + (_rr.stderr or b'')).decode('utf-8', 'replace')[:400]
-        except Exception as _e:
-            _r['kill_err'] = repr(_e)[:200]
-        time.sleep(3)
-        _r['pids_after'] = _asm_pids()
-        _r['api_t3s'] = _asm_api_alive()
-        time.sleep(5)
-        _r['api_t8s'] = _asm_api_alive()
-        return True, _r
-    if action == 'start':
-        if not os.path.isfile(ASM_EXE):
-            return False, {'error': u'ASM 不存在: %s' % ASM_EXE}
-        _DETACHED, _NEWGROUP = 0x8, 0x200
-        _errs = []
-        for _flags in (_DETACHED | _NEWGROUP, _NEWGROUP, 0):
-            try:
-                _pr = subprocess.Popen([ASM_EXE], cwd=os.path.dirname(ASM_EXE), close_fds=True,
-                                       creationflags=_flags,
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL)
-                _r['pid'] = _pr.pid
-                _r['flags'] = _flags
-                break
-            except Exception as _e:
-                _errs.append('0x%x:%r' % (_flags, _e))
-        if 'pid' not in _r:
-            _r['error'] = u'启动失败: ' + ' | '.join(_errs)
-            return False, _r
-        time.sleep(8)
-        _r['pids_after'] = _asm_pids()
-        _r['api'] = _asm_api_alive()
-        return True, _r
-    return False, {'error': u'action 仅支持 status/kill/start'}
-
-
-# ===== v6923（用户口径 2026-11-27）：ASA API 保活探测（只告警，不自动重启 ASM）=====
-#   背景（本次实测）：ASM 的 AutoStartApi=True 已正确落盘到 user.config，但 ASM 重启后
-#   **不会**自动起 API，且 errors.log 里没有任何 API 启动报错（说明启动时那段代码没执行，
-#   属 ASM 自身缺陷）。API 本体是 ASM 进程内 HttpListener（http://+:5050/），
-#   外部无任何命令/动作可拉起（已扫 exe 参数、pdb 符号、文件副作用确认）==> 只能人点按钮。
-#   本线程职责：探测 + 告警（写 admin.log / direct_start.log / 服务日志），
-#   **绝不自动重启 ASM**（重启会中断正在运行的服，代价远大于提醒人工点一下）。
-ASA_API_WATCH = {'at': 0.0, 'alive': None, 'code': 0, 'fails': 0,
-                 'downSince': '', 'lastOkAt': '', 'notified': False, 'interval': 120}
-
-
-def _asa_api_notify(text):
-    """把 ASM API 告警推到既有通知通道（Discord webhook：IPWATCH_WEBHOOK 或 ipwatch_webhook）。
-       未配置时静默跳过 —— 不因通知失败影响探测线程。"""
-    try:
-        _ipwatch_notify(text)
-    except Exception:
-        pass
-
-
-def _asa_api_watch_loop():
-    while True:
-        try:
-            _r = _asm_api_alive()
-            _now = time.strftime('%Y-%m-%d %H:%M:%S')
-            ASA_API_WATCH['at'] = time.time()
-            ASA_API_WATCH['alive'] = bool(_r.get('alive'))
-            ASA_API_WATCH['code'] = int(_r.get('code') or 0)
-            if _r.get('alive'):
-                if ASA_API_WATCH.get('notified'):
-                    _admin_log('[asa-api] RECOVERED code=%s' % _r.get('code'))
-                    _direct_log('ASA_API RECOVERED code=%s' % _r.get('code'))
-                    _sinfo('[asa-api] RECOVERED code=%s' % _r.get('code'))
-                    _asa_api_notify(u'\u2705 ASM API 已恢复（code=%s）' % _r.get('code'))
-                ASA_API_WATCH['fails'] = 0
-                ASA_API_WATCH['downSince'] = ''
-                ASA_API_WATCH['lastOkAt'] = _now
-                ASA_API_WATCH['notified'] = False
-            else:
-                ASA_API_WATCH['fails'] = int(ASA_API_WATCH.get('fails') or 0) + 1
-                if not ASA_API_WATCH.get('downSince'):
-                    ASA_API_WATCH['downSince'] = _now
-                if ASA_API_WATCH['fails'] >= 2:
-                    if not ASA_API_WATCH.get('notified'):
-                        ASA_API_WATCH['notified'] = True
-                        _msg = (u'[asa-api] DOWN code=%s since=%s —— ASM 的 AutoStartApi 失效，'
-                                u'请到 ASM 界面点「启动 API」' % (_r.get('code'), ASA_API_WATCH['downSince']))
-                        _admin_log(_msg)
-                        _direct_log(_msg)
-                        _sinfo(_msg)
-                        _asa_api_notify(u'\u26a0\ufe0f ASM API 未运行（%s）\n%s\n请到 ASM 界面点「启动 API」。'
-                                        % (_r.get('code'), ASA_API_WATCH['downSince']))
-                    else:
-                        _admin_log('[asa-api] still DOWN code=%s fails=%d'
-                                   % (_r.get('code'), ASA_API_WATCH['fails']))
-        except Exception:
-            _sexc('asa_api_watch')
-        try:
-            time.sleep(int(ASA_API_WATCH.get('interval') or 120))
-        except Exception:
-            time.sleep(120)
-
-
-# ===== v6926（用户口径 2026-11-27）：换 MOD 后自动重启 ASM 并恢复开服 =====
-#   实测结论：ASM 的 MOD 清单**只在 ASM 启动时构建**（改 modInfos.json 后无论是否重启 ASM
-#   都不生效；登记表里加假 MOD 9999999 重启后仍不进 -mods）⇒ 正确顺序只能是
-#   「分发（写盘）→ 重启 ASM → 点启动 API → 开服」。
-#   本编排把后三步自动化：检查全服已停 → kill/start ASM → 后台等 API（用户点按钮）
-#   → API 恢复后自动把「分发前在跑的服」重新启动。
-ASM_RR = {'running': False, 'at': '', 'stage': '', 'msg': '',
-          'resume': [], 'started': [], 'failed': [], 'asmPid': 0, 'apiAlive': None,
-          'waitSec': 0, 'batch': ''}
-
-
-def _asm_rr_status():
-    return dict(ASM_RR)
-
-
-def _srv_busy_list():
-    """当前在跑的服清单（先用 force=True 刷新一次全局缓存，再逐台读缓存）"""
-    try:
-        _cfg_proc_start('Isl', force=True)
-    except Exception:
-        pass
-    out = []
-    for s in SERVERS:
-        try:
-            if _cfg_proc_start(s):
-                out.append(s)
-        except Exception:
-            pass
-    return out
-
-
-def _asm_restart_resume_async(user, resume, batch='', wait_max=1800):
-    """启动后台编排线程；返回 {ok, busy, resume}（busy 非空 ⇒ 已拒绝）"""
-    resume = [s for s in (resume or []) if s in SERVERS]
-    busy = _srv_busy_list()
-    if busy:
-        ASM_RR.update({'running': False, 'at': time.strftime('%Y-%m-%d %H:%M:%S'),
-                       'stage': 'abort', 'batch': batch, 'resume': resume,
-                       'msg': u'还有 %d 台在运行，已中止重启 ASM：%s'
-                              % (len(busy), ', '.join(busy))})
-        _admin_log('[asm-rr] ABORT busy=%s' % ','.join(busy))
-        return {'ok': False, 'code': 'servers_running', 'busy': busy, 'resume': resume,
-                'error': u'还有 %d 台服务器在运行，请先全部停止再重启 ASM' % len(busy)}
-
-    def _job():
-        ASM_RR.update({'running': True, 'at': time.strftime('%Y-%m-%d %H:%M:%S'),
-                       'stage': 'kill', 'msg': u'正在停止 ASM…', 'resume': list(resume),
-                       'started': [], 'failed': [], 'asmPid': 0, 'apiAlive': None,
-                       'waitSec': 0, 'batch': batch})
-        try:
-            _ok, _info = _asm_ctl('kill')
-            if not _ok:
-                ASM_RR.update({'running': False, 'stage': 'fail',
-                               'msg': u'停止 ASM 失败：%r' % (_info,)})
-                return
-            ASM_RR.update({'stage': 'start', 'msg': u'正在启动 ASM…'})
-            _ok2, _info2 = _asm_ctl('start')
-            try:
-                ASM_RR['asmPid'] = int((_info2 or {}).get('pid') or 0)
-            except Exception:
-                ASM_RR['asmPid'] = 0
-            if not _ok2:
-                ASM_RR.update({'running': False, 'stage': 'fail',
-                               'msg': u'启动 ASM 失败：%r' % (_info2,)})
-                return
-            ASM_RR.update({'stage': 'wait_api',
-                           'msg': u'ASM 已启动，等待 API 就绪（需在 ASM 界面点「启动 API」）…'})
-            _t0 = time.time()
-            while time.time() - _t0 < wait_max:
-                _a = _asm_api_alive()
-                ASM_RR['waitSec'] = int(time.time() - _t0)
-                ASM_RR['apiAlive'] = bool(_a.get('alive'))
-                if _a.get('alive'):
-                    break
-                time.sleep(10)
-            if not ASM_RR.get('apiAlive'):
-                ASM_RR.update({'running': False, 'stage': 'need_manual',
-                               'msg': (u'等待 %d 秒后 API 仍未就绪 —— 请到 ASM 界面点「启动 API」，'
-                                       u'然后重新触发恢复开服') % int(time.time() - _t0)})
-                _admin_log('[asm-rr] NEED_MANUAL wait=%ds' % int(time.time() - _t0))
-                return
-            ASM_RR.update({'stage': 'resume', 'msg': u'API 已就绪，正在恢复开服…'})
-            for s in resume:
-                try:
-                    _srvctl_startq_new(user, [s], 'modsresume')
-                    ASM_RR['started'].append(s)
-                except Exception:
-                    ASM_RR['failed'].append(s)
-                time.sleep(2)
-            ASM_RR.update({'running': False, 'stage': 'done',
-                           'msg': u'已重启 ASM 并恢复开服 %d 台%s'
-                                  % (len(ASM_RR['started']),
-                                     (u'，失败 %d 台' % len(ASM_RR['failed'])) if ASM_RR['failed'] else u'')})
-            _admin_log('[asm-rr] DONE started=%s failed=%s'
-                       % (','.join(ASM_RR['started']), ','.join(ASM_RR['failed'])))
-        except Exception as _e:
-            ASM_RR.update({'running': False, 'stage': 'fail', 'msg': u'编排异常：%r' % (_e,)})
-            _sexc('asm_rr')
-
-    threading.Thread(target=_job, daemon=True, name='asm-rr').start()
-    return {'ok': True, 'busy': [], 'resume': resume,
-            'note': u'已开始：停止 ASM → 启动 ASM → 等待你点「启动 API」→ 自动恢复开服'}
-
 
 def _srv_direct_status(srv):
     _st = _direct_state_read()
     _cur = _st.get(srv) or {}
     _pid = _cur.get('pid')
-    return {'server': srv, 'pid': _pid, 'alive': bool(_pid and _pid_alive(_pid)),
+    return {'server': srv, 'pid': _pid, 'alive': bool(_pid and _pid_alive_ark(_pid)),
             'at': _cur.get('at'), 'mods': _cur.get('mods')}
 
 
@@ -18630,43 +20319,26 @@ def _upd_ver_info(picked=None):
         except Exception:
             _to = ''
         try:
-            _cfg = _srvctl_cfg()
-            if _cfg.get('token'):
-                _code, _text = _asa_http('GET', _cfg['base'] + '/server-status',
-                                         _cfg['token'], None,
-                                         timeout=_cfg['timeout'], verify=_cfg['verify'])
-                if 200 <= _code < 300:
-                    _doc = json.loads(_text) or {}
-                    _rev = {}
-                    for _k, _v in SERVER_THEMES.items():
-                        _rev[(_v or {}).get('name') or ''] = _k
-                    _vs, _offs = [], []
-                    for _it in (_doc.get('servers') or []):
-                        _pn = str(_it.get('ProfileName') or '')
-                        _sid = _pn if _pn in SERVERS else _rev.get(_pn, '')
-                        if picked and _sid not in picked:
-                            continue
-                        _sv = str(_it.get('ServerVersion') or '')
-                        if _sv:
-                            _vs.append(_sv)
-                        _ov = str(_it.get('OfficialServerVersion') or '')
-                        if _ov:
-                            _offs.append(_ov)
-                    if not _to and _offs:
-                        # v6231：**取最大版本**，不能取众数 —— 实测 11 台里手点过验证的
-                        #   Gen 是 v97.5，其余 10 台仍缓存 v96.9；众数必然是旧的 96.9。
-                        _cand = [(x, _ver_seg(_extract_ver(x))) for x in _offs]
-                        _cand = [t for t in _cand if t[1]]
-                        if _cand:
-                            _cand.sort(key=lambda t: (t[1][0], _vnum(t[1][1])))
-                            _to = _cand[-1][0]
-                            out['src'] = 'asam'
-                    if _vs:
-                        _seg = [(x, _ver_seg(_extract_ver(x))) for x in _vs]
-                        _seg = [t for t in _seg if t[1]]
-                        if _seg:
-                            _seg.sort(key=lambda t: (t[1][0], _vnum(t[1][1])))
-                            _from = _seg[0][0]
+            # v7000（G6）：同样改为自建状态源（日志 `ARK Version`）
+            #   官方版本主源仍是 `_official_version_ex()`；ASM 的 OfficialServerVersion 兜底已去除
+            _pm_vi = _srv_procs_by_port_map()
+            _vs = []
+            for _s_vi in SERVERS:
+                if picked and _s_vi not in picked:
+                    continue
+                try:
+                    # v7032：这里只要 arkVersion（日志里就有），**不需要探 RCON** —— 否则 11 台 × 2s
+                    _sv_vi = str((_srv_state(_s_vi, _pm_vi, probe_rcon=False) or {}).get('arkVersion') or '')
+                except Exception:
+                    _sv_vi = ''
+                if _sv_vi:
+                    _vs.append(_sv_vi)
+            if _vs:
+                _seg = [(x, _ver_seg(_extract_ver(x))) for x in _vs]
+                _seg = [t for t in _seg if t[1]]
+                if _seg:
+                    _seg.sort(key=lambda t: (t[1][0], _vnum(t[1][1])))
+                    _from = _seg[0][0]
         except Exception:
             pass
         out['from'] = _extract_ver(_from) or _from
@@ -19849,7 +21521,7 @@ UTASK_OK_TTL = 60.0
 UTASK_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tasks_state.json')
 _UTASK_ACT_LABEL = {'start': u'启动', 'kill': u'强制终止', 'savekill': u'存档后终止',
                     'saveworld': u'保存世界', 'destroy': u'清理恐龙', 'rcon': u'RCON',
-                    'refresh': u'刷新状态', 'fullbackup': u'完整备份', 'update': u'更新',
+                    'refresh': u'刷新状态', 'update': u'更新',
                     'restart': u'重启（IP 切换）', 'rollback': u'安全回档',
                     'cfg': u'配置保存'}   # v6784：SOK 配置保存（任务总线条目）
 _UTASK = {'rev': 0, 'seq': 0, 'items': []}
@@ -20089,6 +21761,80 @@ def _utask_put(key, server, action, user, label=None, msg='', pct=0, phase='run'
         _utask_gc_locked(now)
         _utask_save_locked()
         return dict(t)
+
+
+UTASK_START_GUARD_SEC = 180      # 启动任务跑满多久才开始查进程
+UTASK_START_GUARD_TICK = 30      # 巡检周期（秒）
+UTASK_START_GUARD_NEED = 2       # 连续命中几次才判失败（防「刚起服进程表短暂查不到」误杀）
+_UTASK_START_GUARD = {}          # key -> 连续 miss 次数
+
+
+def _utask_start_guard_once():
+    """v7036（用户口径 2026-11-28「任务条显示 Abe 正在加载模组，直到后端重启才报错」）：
+       启动任务的**兜底失败判定** —— 原来只有「启动队列」（`_startq_worker`）会判失败，
+       而 MOD 分发后自动起服 / 手动起服不经队列 ⇒ 没有任何消费者把「进程已死」转成任务失败，
+       任务条会永远停在最后的 run 阶段（如「加载模组资源…」），直到后端重启清空内存任务才暴露。
+
+       判据（保守）：任务 `action=start` 且 `phase=run`、已跑超 180 秒、
+                    `_srv_state()` 连续 2 次报 `Stopped` ⇒ 置 fail。
+       注：若该服有主任务（编排/回档），`_utask_put` 会自动改投给主任务，不会另起一条。"""
+    now = time.time()
+    cand = []
+    with _UTASK_LOCK:
+        for t in list(_UTASK['items']):
+            if str(t.get('action') or '') != 'start':
+                continue
+            if str(t.get('phase') or '') != 'run':
+                continue
+            _t0 = float(t.get('t0') or now)
+            if (now - _t0) < UTASK_START_GUARD_SEC:
+                continue
+            _srv = str(t.get('server') or '')
+            if not _srv:
+                continue
+            cand.append((str(t.get('key') or ''), _srv, str(t.get('operator') or ''), _t0))
+    if not cand:
+        _UTASK_START_GUARD.clear()
+        return 0
+    _alive = set(x[0] for x in cand)
+    for _k in [k for k in list(_UTASK_START_GUARD.keys()) if k not in _alive]:
+        _UTASK_START_GUARD.pop(_k, None)
+    hit = 0
+    for key, srv, op, _t00 in cand:
+        try:
+            st = _srv_state(srv) or {}
+        except Exception:
+            continue
+        if str(st.get('status') or '') != 'Stopped':
+            _UTASK_START_GUARD.pop(key, None)
+            continue
+        _n = int(_UTASK_START_GUARD.get(key) or 0) + 1
+        _UTASK_START_GUARD[key] = _n
+        if _n < UTASK_START_GUARD_NEED:
+            continue
+        _UTASK_START_GUARD.pop(key, None)
+        hit += 1
+        try:
+            _utask_put(key, srv, 'start', op,
+                       msg=u'启动失败：进程已退出',
+                       pct=0, phase='fail',
+                       err=(u'进程已退出（进程表连续 %d 次确认无该进程，任务已运行 %ds）%s'
+                            % (_n, int(now - float(_t00 or now)), _startq_logtail(srv))))
+        except Exception:
+            _sexc('utask_start_guard_put')
+    return hit
+
+
+def _utask_start_guard_loop():
+    while True:
+        try:
+            time.sleep(UTASK_START_GUARD_TICK)
+        except Exception:
+            return
+        try:
+            _utask_start_guard_once()
+        except Exception:
+            _sexc('utask_start_guard_loop')
 
 
 def _utask_stage(key, server, action, user, msg='', pct=0):
@@ -21659,6 +23405,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(401, {'ok': False, 'error': _err})
                 return
             self._send(200, {'ok': True, 'data': _load_user_prefs(username)})
+        elif path == '/api/rules/locks':
+            # v7055（P3-3）：读锁定表（前端打开规则浮窗时拉一次）
+            _qs_rl = parse_qs(parsed.query)
+            _u_rlg = _srvctl_guard(self, _qs_rl, need_token=True)
+            if not _u_rlg:
+                return
+            _s_rlg = (_qs_rl.get('server') or [''])[0].strip()
+            if _s_rlg and _s_rlg not in SERVERS:
+                self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器'})
+                return
+            try:
+                if _s_rlg:
+                    self._send(200, {'ok': True, 'server': _s_rlg,
+                                     'locked': _rules_locks_of(_s_rlg)})
+                else:
+                    self._send(200, {'ok': True, 'locks': dict(
+                        (k, _rules_locks_of(k)) for k in SERVERS.keys())})
+            except Exception as _e_rlg:
+                _sexc('rules_locks_get')
+                self._send(500, {'ok': False, 'code': 'exc', 'error': repr(_e_rlg)})
         elif path == '/api/cfg_rules':
             # 2026-10-27：配置改动规则只读接口（本地读 ini + 拼 CF 基线 + mtime 缓存/ETag/304）
             _qs = parse_qs(parsed.query)
@@ -21728,9 +23494,11 @@ class Handler(BaseHTTPRequestHandler):
             _sd = _srv_cfg_read()
             self._send(200, {'ok': True,
                              'server_domain': _sd.get('server_domain') or '',
-                             'asa_base': _sd.get('asa_base') or 'https://asa.whiterober.com',
-                             'asa_token_masked': _asa_mask(_sd.get('asa_token') or ''),
-                             'asa_configured': bool(_sd.get('asa_token')),
+                             'steamcmd_path': str(_sd.get('steamcmd_path') or ''),
+                             'steamcmd_resolved': (lambda _r: {
+                                 'exe': _r.get('exe') or '', 'dir': _r.get('dir') or '',
+                                 'ok': bool(_r.get('ok')), 'src': _r.get('src') or '',
+                                 'err': _r.get('err') or ''})(_steamcmd_apply_config()),
                              'cf_key_masked': _asa_mask(_sd.get('cf_key') or ''),
                              'cf_key_configured': bool(_sd.get('cf_key')),
                              'google_api_key_masked': _asa_mask(_sd.get('google_api_key') or ''),
@@ -21871,6 +23639,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, api_status())
             return
+        elif path == '/api/update/cache/auto':
+            # v7025（阶段 4）：更新缓存自动拉取 —— 状态查询（只读）
+            _qs_ua = parse_qs(parsed.query)
+            _u_ua = _srvctl_guard(self, _qs_ua)
+            if not _u_ua:
+                return
+            self._send(200, _updcache_auto_status())
+            return
         elif path == '/api/update/status':
             # v6206：SteamCMD Cache 状态（只读）—— 缓存 buildid / 11 台对比 / 落后清单
             #   ?players=1 才逐台查在线人数（慢接口，前端默认不传）
@@ -21940,73 +23716,112 @@ class Handler(BaseHTTPRequestHandler):
                 _r_z = {'ok': False, 'error': 'status_fail'}
             self._send(200, _r_z)
             return
-        elif path == '/api/asm/restart/status':
-            # v6927：换 MOD 后「重启 ASM + 恢复开服」编排状态（GET，前端轮询）
-            _qs_rs = parse_qs(parsed.query)
-            _u_rs = _srvctl_guard(self, _qs_rs, need_token=True)
-            if not _u_rs:
+        elif path == '/api/srvctl/status/rev':
+            # v7008（用户口径 2026-11-28「浮窗状态更新不及时，只针对确认变化的服更新」）：
+            #   轻量**状态签名**接口。前端每 2s 轮一次（响应 ~200 字节），
+            #   签名没变就**不拉全量、不重绘**；变了才拉 `?servers=变的那几台` 并局部更新。
+            #   零 ASM / 零 RCON / 零日志读 —— 纯复用 `_srv_procs_by_port_map()` 的 10s 缓存。
+            _qs_rv = parse_qs(parsed.query)
+            _u_rv = _srvctl_guard(self, _qs_rv)   # token 优先，无 token 时兼容 username 直报
+            if not _u_rv:
                 return
-            self._send(200, {'ok': True, 'status': _asm_rr_status()})
+            _pm_rv, _pm_ok_rv = _srv_procs_by_port_map_ex(10)
+            _ct_rv = _srv_proc_ctimes()
+            _now_rv = time.time()
+            _rev = {}
+            for _sid_rv in SERVERS:
+                _port_rv = str(SERVERS.get(_sid_rv) or '')
+                _pid_rv = (_pm_rv or {}).get(_port_rv)
+                if _pid_rv:
+                    # v7009：同 `/status` —— 用 startq.active 判 Starting（不依赖有 +8h 偏差的 ctime）
+                    try:
+                        _act_set_rv = set((_SRVCTL_STARTQ.get('active') or {}).keys())
+                    except Exception:
+                        _act_set_rv = set()
+                    _rev[_sid_rv] = ('s|' if _sid_rv in _act_set_rv else 'r|') + str(int(_pid_rv))
+                elif _pm_ok_rv:
+                    _rev[_sid_rv] = 'x'      # x = Stopped
+                else:
+                    _rev[_sid_rv] = '?'      # ? = 进程表两种查询都失败，状态未知
+            self._send(200, {'ok': True, 'rev': _rev,
+                             'procMapOk': bool(_pm_ok_rv), 'at': int(_now_rv),
+                             'ms': 0})
             return
         elif path == '/api/srvctl/status':
-            # P3：转发 ASA GET /server-status（仅读）；仅二级管理员可读
+            # v7001（5.4 脱离 ASM · 用户口径 2026-11-28）：**彻底不再询问 ASM**。
+            #   旧实现主路径是 `GET ASM /server-status`，而 ASM 不认 `DoExit` ⇒ 服已停仍报 Running，
+            #   前端永不刷新（实测 Cen 14:56 停服，14:58 页面仍显示「运行中」）。
+            #   新实现状态源全自建：**进程表**（wmic/CIM，一次查询 + 10s 缓存）+ 进程启动时长。
+            #   零 ASM 调用 / 零 RCON / 零日志全量读 ⇒ 毫秒级。
             _qs = parse_qs(parsed.query)
             _u = _srvctl_guard(self, _qs)   # v6023：token 优先，无 token 时兼容 username 直报
             if not _u:
                 return
-            _cfg = _srvctl_cfg()
-            if not _cfg['token']:
-                self._send(200, {'ok': False, 'code': 'asa_no_token',
-                                 'error': 'asa_token 未配置', 'servers': []})
-                return
             _t0 = time.time()
-            try:
-                _code, _text = _asa_http('GET', _cfg['base'] + '/server-status', _cfg['token'],
-                                         None, timeout=_cfg['timeout'], verify=_cfg['verify'])
-            except Exception as _e:
-                self._send(504, {'ok': False, 'code': 'asa_timeout', 'error': str(_e)})
-                return
-            if not (200 <= _code < 300):
-                _cd = 'asa_unauthorized' if _code in (401, 403) else 'asa_error'
-                self._send(502, {'ok': False, 'code': _cd, 'error': 'ASA HTTP %s' % _code})
-                return
-            _arr = []
-            try:
-                _arr = (json.loads(_text) or {}).get('servers') or []
-            except Exception:
-                _arr = []
-            _want = (_qs.get('servers') or [''])[0].strip()
-            _sel = set(x.strip() for x in _want.split(',') if x.strip()) if _want else None
-            _rev = {}
-            for _k, _v in SERVER_THEMES.items():
-                _rev[(_v or {}).get('name') or ''] = _k
+            _want_st = (_qs.get('servers') or [''])[0].strip()
+            _sel_st = set(x.strip() for x in _want_st.split(',') if x.strip()) if _want_st else None
+            _pm_st, _pm_ok = _srv_procs_by_port_map_ex(10)
+            _ct_st = _srv_proc_ctimes()
+            _now_st = time.time()
             _out = []
-            for _it in _arr:
-                _pn = str(_it.get('ProfileName') or '')
-                # P3b：ASA /server-status 返回的 ProfileName 是**英文 ID**（Isl/Sco/…），
-                # 而转发 /start 等用的是**中文名**（对齐 AppDaemon）⇒ 两条路都要认
-                _sid = _pn if _pn in SERVERS else _rev.get(_pn, '')
-                if _sel and _sid not in _sel:
+            for _sid in SERVERS:
+                if _sel_st and _sid not in _sel_st:
                     continue
-                _out.append({'server': _sid, 'profileName': _pn,
-                             'status': str(_it.get('Status') or ''),
-                             'version': str(_it.get('OfficialServerVersion') or ''),
-                             # v5981：该服**实际运行**版本（前端角标显示用；OfficialServerVersion 是官方网络值，语义不同）
-                             'serverVersion': str(_it.get('ServerVersion') or ''),
-                             # v6160：本次进程启动时刻（epoch 秒）—— IP 失效判定用；0 = 取不到
-                             'bootAt': _srv_boot_at(_sid) if _sid else 0})
-            # v6231：官方服务器版本改走**权威取数链**（官方 CDN ini > 官方服务器列表众数 > 资讯广场）
-            #   原先是纯资讯广场 patch_pc（Discord 抓取不稳，实测滞后：官服已 v97.5 而它只到 97.13）
+                _port_st = str(SERVERS.get(_sid) or '')
+                _pid_st = (_pm_st or {}).get(_port_st)
+                _b_at = int(_ct_st.get(_port_st) or 0)
+                if _pid_st:
+                    # v7009：**Starting 判据改用 startq.active** —— 原「进程启动 <5 分钟」依赖
+                    #   `_srv_proc_ctimes()` 的 CreationDate（实测有 +8h 时区偏差，Sco 已跑 15 分钟
+                    #   仍被算成 Starting）。startq.active 是「正在启动」的权威集合，语义准确。
+                    try:
+                        _act_set_st = set((_SRVCTL_STARTQ.get('active') or {}).keys())
+                    except Exception:
+                        _act_set_st = set()
+                    _st_val, _st_src = ('Starting' if _sid in _act_set_st else 'Running'), 'self'
+                elif _pm_ok:
+                    # 进程表可信且确实没有该服进程 ⇒ 已停（**直接推翻 ASM 的 Running**）
+                    _st_val, _st_src = 'Stopped', 'self'
+                else:
+                    # 进程表两种查询都失败 ⇒ 不能据此判停，沿用上一次结果并标 stale
+                    _last = _SRVCTL_STATUS_LAST.get(_sid) or ''
+                    _st_val, _st_src = (_last or 'unknown'), 'stale'
+                _out.append({'server': _sid, 'profileName': _sid,
+                             'status': _st_val,
+                             'statusSrc': _st_src,
+                             'pid': int(_pid_st) if _pid_st else None,
+                             'version': '',
+                             # v7002-fix：v7001 误给 `ark_4958235743716005320` ⇒ 前端「运行版本」
+                             #   原样显示这串数字（实测页面 11 台里 8 台显示 ark_49...，崩）。
+                             #   改回与 ASM 同格式（前端从中解析 `98.23`），原始串放到 localVersion。
+                             'serverVersion': '',
+                             'localVersion': _srv_local_version(_sid),
+                             'bootAt': _b_at})
+            try:
+                _SRVCTL_STATUS_LAST.update(dict((x['server'], x['status']) for x in _out))
+            except Exception:
+                pass
+            # 官方版本改走本地权威链（G6 同源），不再取 ASM 的 OfficialServerVersion
             try:
                 _oe2 = _official_version_ex()
             except Exception:
                 _oe2 = {'ver': '', 'src': '', 'err': 'chain_fail'}
+            _ov = _oe2.get('ver') or ''
+            for _x in _out:
+                # version 保留**纯版本号**（原 ASM 是 "Official Server Network Status: Online (v98.23)"）；
+                # 前端解析 v98.23 的两种写法都能过，这里给最干净的形态。
+                _x['version'] = _ov
+                # v7002-fix：与 ASM `ServerVersion` 同格式，前端据此显示「运行版本 98.23」
+                _x['serverVersion'] = (u'服务器版本: ' + _ov) if _ov else u''
             self._send(200, {'ok': True, 'servers': _out,
-                             'official': _oe2.get('ver') or '',
+                             'official': _ov,
                              # v6280：状态词（online/deploying/down/unknown），前端做中文标识
                              'officialState': _oe2.get('state') or 'unknown',
                              'officialSrc': _oe2.get('src') or '',
                              'officialErr': _oe2.get('err') or '',
+                             # v7001：进程表是否可信（false 时 status 来自上次缓存，statusSrc=stale）
+                             'procMapOk': bool(_pm_ok),
+                             'statusMode': 'self',
                              'ms': int((time.time() - _t0) * 1000)})
             return
         elif path in ('/api/pkg/local/list', '/api/pkg/local/get'):
@@ -22298,6 +24113,93 @@ class Handler(BaseHTTPRequestHandler):
                              'defaultPwdIsFallback': (_ua_default_pwd() == UA_DEFAULT_PWD_FALLBACK),
                              'cfgHasFile': os.path.isfile(UA_CFG_FILE),
                              'accountsFile': os.path.basename(ACCOUNTS_FILE)})
+        elif path == '/api/srvctl/state' or path == '/api/srvctl/state/all':
+            # v7000（1.8）：自建状态源（不依赖 ASM `/server-status`）。只读 GET。
+            # v7000-fix3：`_do_GET_body` 里**没有** `qs` 变量 ⇒ 必须就地解析（否则 NameError 断连）。
+            _qs_st = parse_qs(parsed.query)
+            _u_st = _srvctl_guard(self, _qs_st, need_token=False)
+            if not _u_st:
+                return
+            _detail = (_qs_st.get('detail') or [''])[0] in ('1', 'true', 'yes')
+            if path.endswith('/all'):
+                _pm = _srv_procs_by_port_map()
+                _arr = [_srv_state(_x, _pm, _detail) for _x in SERVERS]
+                _run = sum(1 for _x in _arr if _x.get('status') == 'Running')
+                self._send(200, {'ok': True, 'at': int(time.time()),
+                                 'count': len(_arr), 'running': _run, 'servers': _arr})
+                return
+            _s_st = str((_qs_st.get('server') or [''])[0] or '').strip()
+            if _s_st not in SERVERS:
+                self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
+                                 'servers': sorted(SERVERS.keys())})
+                return
+            _pm_s = _srv_procs_by_port_map() if (_qs_st.get('scan') or [''])[0] in ('1', 'true') else None
+            self._send(200, {'ok': True, 'state': _srv_state(_s_st, _pm_s, _detail)})
+        elif path == '/api/srvctl/argv':
+            # v7000（阶段3）：参数对账（注册表渲染 vs 日志回放）。只读。
+            _qs_av = parse_qs(parsed.query)
+            _u_av = _srvctl_guard(self, _qs_av, need_token=False)
+            if not _u_av:
+                return
+            _s_av = str((_qs_av.get('server') or [''])[0] or '').strip()
+            if _s_av and _s_av not in SERVERS:
+                self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器'})
+                return
+            if _s_av:
+                self._send(200, {'ok': True, 'diff': _srv_argv_diff(_s_av),
+                                 'registry': bool((_srv_registry() or {}).get(_s_av))})
+                return
+            _rows = []
+            for _x in SERVERS:
+                try:
+                    _rows.append(_srv_argv_diff(_x))
+                except Exception as _e:
+                    _rows.append({'server': _x, 'ok': False, 'note': repr(_e)})
+            _bad = [_r['server'] for _r in _rows if not _r.get('ok')]
+            self._send(200, {'ok': True, 'count': len(_rows), 'mismatch': _bad, 'rows': _rows})
+        elif path == '/api/srv/argv':
+            # v7040（P1-1）：「规则」浮窗 · 启动参数**只读**接口。无任何写操作。
+            #   权限：_srvctl_guard 已保证 level>=2；本接口额外要求 level>=3（主宰者）。
+            _qs_sa = parse_qs(parsed.query)
+            _u_sa = _srvctl_guard(self, _qs_sa, need_token=False)
+            if not _u_sa:
+                return
+            if _role_level(_u_sa) < 3:
+                self._send(403, {'ok': False, 'code': 'owner_only', 'error': u'仅主宰者可用'})
+                return
+            _s_sa = str((_qs_sa.get('server') or [''])[0] or '').strip()
+            if _s_sa not in SERVERS:
+                self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
+                                 'servers': sorted(SERVERS.keys())})
+                return
+            _reg_sa = (_srv_registry() or {}).get(_s_sa) or {}
+            try:
+                _ren_sa = _srv_argv_render(_s_sa)
+            except Exception as _e:
+                _ren_sa = {'ok': False, 'error': repr(_e)}
+            try:
+                _dif_sa = _srv_argv_diff(_s_sa)
+            except Exception as _e:
+                _dif_sa = {'ok': False, 'note': repr(_e)}
+            try:
+                _fld_sa = _srv_argv_fields(_s_sa)
+            except Exception as _e:
+                _fld_sa = {'ok': False, 'error': repr(_e)}
+            self._send(200, {
+                'ok': True, 'server': _s_sa,
+                'fields': _fld_sa,
+                'flags': list(_fld_sa.get('flags') or []),
+                'template': str(_reg_sa.get('template') or ''),
+                'hasTemplate': bool(_reg_sa.get('template')),
+                'cmdline': (_ren_sa.get('cmdline') or ''),
+                'exe': (_ren_sa.get('exe') or ''),
+                'cwd': (_ren_sa.get('cwd') or ''),
+                'mods': (_ren_sa.get('mods') or ''),
+                'render': _ren_sa,
+                'diff': _dif_sa,
+                'mtimes': {'registry': _mt_str(SRV_REGISTRY_FILE)},
+                'perm': {'user': _u_sa, 'level': _role_level(_u_sa)},
+            })
         elif path == '/api/bb_notes':
             # 2026-10-28：粑粑笔记（公开只读；内容由拥有者「导入 MD」覆盖）
             self._send(200, _bb_notes_read())
@@ -22640,6 +24542,60 @@ class Handler(BaseHTTPRequestHandler):
                                     str(body.get('pwd') or ''))
             self._send(200 if _r_sc.get('ok') else 400, _r_sc)
             return
+        if path == '/api/update/cache/auto':
+            # v7025（阶段 4）：更新缓存自动拉取 —— 开关 / 间隔 / 磁盘门限 / 立即检测
+            #   body: {enabled?:bool, interval?:int(秒), diskMinGB?:float, runOnce?:bool}
+            # v7028（修 401）：原写 need_token=True ⇒ 前端配置类接口只带 username/nick（不带 token），
+            #   必然 401「会话已过期」。与 /api/server_config 等同款：token 优先、无 token 回落 username。
+            _u_ub = _srvctl_guard(self, qs)
+            if not _u_ub:
+                return
+            if _role_level(_u_ub) < 2:
+                self._send(403, {'ok': False, 'code': 'admin_only', 'error': u'仅二级管理员可用'})
+                return
+            if bool(body.get('runOnce')):
+                _r_one = _updcache_auto_once('manual')
+                _r_one['status'] = _updcache_auto_status()
+                self._send(200, _r_one)
+                return
+            try:
+                _d_ua = _srv_cfg_read()
+                _chg = []
+                if ('enabled' in body) or ('enabled' in qs):
+                    _ev = body.get('enabled', g('enabled', ''))
+                    _d_ua['update_cache_auto'] = str(_ev).lower() in ('1', 'true', 'yes', 'on')
+                    _chg.append('enabled=%s' % _d_ua['update_cache_auto'])
+                if ('interval' in body) or ('interval' in qs):
+                    try:
+                        _iv = int(body.get('interval', g('interval', 1800)) or 1800)
+                    except Exception:
+                        _iv = 1800
+                    _iv = max(300, min(86400, _iv))
+                    _d_ua['update_cache_auto_interval'] = _iv
+                    _chg.append('interval=%ss' % _iv)
+                if ('diskMinGB' in body) or ('diskMinGB' in qs):
+                    try:
+                        _dg = float(body.get('diskMinGB', g('diskMinGB', 20)) or 20)
+                    except Exception:
+                        _dg = 20.0
+                    _dg = max(0.0, min(2000.0, _dg))
+                    _d_ua['update_cache_auto_disk_min_gb'] = _dg
+                    _chg.append('diskMinGB=%s' % _dg)
+                if not _chg:
+                    self._send(400, {'ok': False, 'code': 'bad_arg',
+                                     'error': u'缺少 enabled / interval / diskMinGB / runOnce'})
+                    return
+                _srv_cfg_write(_d_ua)   # v7029：该函数**无返回值**（成功 None / 失败抛异常），
+                #   原写法 `_ok_w = ...` + `if not _ok_w` ⇒ 恒判失败（实际已写入）⇒ 前端误报「写配置失败」。
+            except Exception as _e_ua:
+                self._send(500, {'ok': False, 'error': repr(_e_ua)[:300]})
+                return
+            try:
+                _admin_log('[updcache-auto] cfg by %s: %s' % (_u_ub, ', '.join(_chg)))
+            except Exception:
+                pass
+            self._send(200, dict(_updcache_auto_status(), changed=_chg))
+            return
         if path == '/api/update/cache/pull':
             # v6402（危险）：按指定 manifest 拉取缓存 → 覆盖 D:\\Cache → 写 acf
             _u_cp = _srvctl_guard(self, qs, need_token=True)
@@ -22953,10 +24909,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, {'ok': True, 'dry': False, 'started': True, 'batchId': _bid,
                              'plans': _plans_md, 'skipped': _bad_md, 'resetAsm': bool(_reset_asm),
-                             'note': (u'已开始分发（换 MOD 模式）：逐台 停服→备份→复制→校验，'
-                                      u'全部完成后统一重启 ASM，等你点「启动 API」后自动恢复开服')
-                                     if _reset_asm else
-                                     u'已开始分发：逐台 停服→备份→复制→校验→起服（原本停服的保持停服）'})
+                             'note': (u'已开始分发：逐台 停服→备份→复制→校验→**立即起服**'
+                                      u'（每台处理完马上开，不等其他服；原本停服的保持停服）')})
             return
         if path == '/api/api/pkg/download':
             # v6307（用户口径）：更新缓存 = 从 GitHub 下载最新 AsaApi 官方包（库 + Permissions）
@@ -23996,16 +25950,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # P3：除 server_domain 外，支持写 asa_token / asa_base（仅显式提供时才改，留空=不修改）
             _has_dom = ('server_domain' in body) or ('server_domain' in qs)
-            _has_tok = ('asa_token' in body) or ('asa_token' in qs)
-            _has_base = ('asa_base' in body) or ('asa_base' in qs)
             _has_udry = ('update_dry' in body) or ('update_dry' in qs)
             _has_adry = ('arkbk_dry' in body) or ('arkbk_dry' in qs)   # v6668：安全回档「默认预演」
+            # v7022（修清空无效）：`steamcmd_path_clear` 时 body 里没有 `steamcmd_path` 键，
+            #   原写法 `_has_sc` 为 False ⇒ 整个 if 块被跳过、清空永远不生效。
+            #   故把 clear 也计入 `_has_sc`（先算 _clr_sc 再算 _has_sc）。
+            _clr_sc = bool(body.get('steamcmd_path_clear'))
+            _has_sc = (('steamcmd_path' in body) or ('steamcmd_path' in qs) or _clr_sc)   # v7019
             _has_cf = ('cf_key' in body) or ('cf_key' in qs)   # v6282: CurseForge API Key
             _has_mp = ('mods_policy' in body) or ('mods_policy' in qs)   # v6284: MOD 策略
             # v6237：汉化补丁配置（folder_url / variant / auto_check）
             _bzp = body.get('zh_patch') if isinstance(body.get('zh_patch'), dict) else {}
             _has_zhp = bool(_bzp) or ('zh_folder_url' in body) or ('zh_variant' in body)
-            _clr_tok = bool(body.get('asa_token_clear'))
             _clr_cf = bool(body.get('cf_key_clear'))
             # v6457：Google API Key（Drive v3 直连用）
             _has_gk = ('google_api_key' in body) or ('google_api_key' in qs)
@@ -24017,16 +25973,6 @@ class Handler(BaseHTTPRequestHandler):
                     _d['server_domain'] = _dom
                 else:
                     _dom = _d.get('server_domain') or ''
-                if _has_tok:
-                    _tk = str(body.get('asa_token', g('asa_token', '')) or '').strip()
-                    if _tk:
-                        _d['asa_token'] = _tk
-                    elif _clr_tok:
-                        _d.pop('asa_token', None)
-                if _has_base:
-                    _bb = str(body.get('asa_base', g('asa_base', '')) or '').strip().rstrip('/')
-                    if _bb:
-                        _d['asa_base'] = _bb
                 if _has_udry:
                     # v6233：服务器更新「默认预演」开关（true=只出清单）
                     _udv = body.get('update_dry', g('update_dry', ''))
@@ -24057,6 +26003,13 @@ class Handler(BaseHTTPRequestHandler):
                             else:
                                 _cur['common'] = [x.strip() for x in str(_cv or '').replace(u'，', ',').split(',') if x.strip()]
                         _d['mods_policy'] = _cur
+                if _has_sc:
+                    # v7019：服务端 SteamCMD 路径（目录 / exe 全路径 均可；留空=不修改；clear=清空回落自动探测）
+                    _scv = str(body.get('steamcmd_path', g('steamcmd_path', '')) or '').strip().strip('"')
+                    if _scv:
+                        _d['steamcmd_path'] = _scv
+                    elif _clr_sc:
+                        _d.pop('steamcmd_path', None)
                 if _has_cf:
                     # v6282：CurseForge API Key（仅存服务器本地；留空=不修改）
                     _ck = str(body.get('cf_key', g('cf_key', '')) or '').strip()
@@ -24124,9 +26077,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, {'ok': False, 'error': repr(e)})
                 return
             self._send(200, {'ok': True, 'server_domain': _dom,
-                             'asa_base': _d.get('asa_base') or 'https://asa.whiterober.com',
-                             'asa_token_masked': _asa_mask(_d.get('asa_token') or ''),
-                             'asa_configured': bool(_d.get('asa_token')),
+                             'steamcmd_path': str(_d.get('steamcmd_path') or ''),
+                             'steamcmd_resolved': (lambda _r: {
+                                 'exe': _r.get('exe') or '', 'dir': _r.get('dir') or '',
+                                 'ok': bool(_r.get('ok')), 'src': _r.get('src') or '',
+                                 'err': _r.get('err') or ''})(_steamcmd_apply_config()),
                              'update_dry': bool(_upd_dry_default()),
                              'arkbk_dry': bool(_arkbk_dry_default()),
                              'cf_key_masked': _asa_mask(_d.get('cf_key') or ''),
@@ -24423,41 +26378,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, {'ok': True, 'self': _diag_self()})
             return
-        if path == '/api/asm/restart':
-            # v6926：手动触发「重启 ASM + 等 API + 恢复开服」（仅系统拥有者）
-            _u_rr = _srvctl_guard(self, qs, need_token=True)
-            if not _u_rr:
-                return
-            if _role_level(_u_rr) < 3:
-                self._send(403, {'ok': False, 'code': 'owner_only', 'error': u'仅系统拥有者可用'})
-                return
-            _arr_rr = body.get('servers')
-            if not isinstance(_arr_rr, list):
-                _arr_rr = [x.strip() for x in str(body.get('servers') or '').split(',') if x.strip()]
-            _sv_rr = [s for s in [str(x or '').strip() for x in _arr_rr] if s in SERVERS]
-            _r_rr = _asm_restart_resume_async(_u_rr, _sv_rr,
-                                             batch=str(body.get('batchId') or ''))
-            self._send(200 if _r_rr.get('ok') else 409, dict(_r_rr, by=_u_rr))
-            return
-        if path == '/api/asm/restart/status':
-            _u_rs = _srvctl_guard(self, qs, need_token=True)
-            if not _u_rs:
-                return
-            self._send(200, {'ok': True, 'status': _asm_rr_status()})
-            return
-        if path == '/api/asm/ctl':
-            # v6922：ASM 进程控制 + API 存活探测（仅系统拥有者）
-            _u_ac = _srvctl_guard(self, qs, need_token=True)
-            if not _u_ac:
-                return
-            if _role_level(_u_ac) < 3:
-                self._send(403, {'ok': False, 'code': 'owner_only', 'error': u'仅系统拥有者可用'})
-                return
-            _act_ac = str(body.get('action') or g('action') or 'status').strip().lower()
-            _ok_ac, _info_ac = _asm_ctl(_act_ac)
-            _info_ac['by'] = _u_ac
-            self._send(200 if _ok_ac else 500, {'ok': bool(_ok_ac), 'result': _info_ac})
-            return
         if path == '/api/srvctl/direct':
             # v6920：自接管启动/停止（绕开 ASM 的参数过滤）。仅三级管理员。
             _u_dc = _srvctl_guard(self, qs, need_token=True)
@@ -24491,6 +26411,94 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200 if _ok_dc else 500, {'ok': bool(_ok_dc), 'server': _srv_dc,
                                                 'action': _act_dc, 'info': _info_dc,
                                                 'by': _u_dc})
+            return
+        if path == '/api/srv/argv':
+            # v7052（P2-1）：启动参数**写入**（仅主宰者）。写入目标 = srv_registry.json。
+            _u_aw = _srvctl_guard(self, qs, need_token=True)
+            if not _u_aw:
+                return
+            if _role_level(_u_aw) < 3:
+                self._send(403, {'ok': False, 'code': 'owner_only', 'error': u'仅主宰者可用'})
+                return
+            _s_aw = str(body.get('server') or (qs.get('server') or [''])[0] or '').strip()
+            if _s_aw not in SERVERS:
+                self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
+                                 'servers': sorted(SERVERS.keys())})
+                return
+            try:
+                _r_aw = _srv_argv_apply(_s_aw, body, _u_aw)
+            except Exception as _e_aw:
+                _sexc('srv_argv_apply')
+                _r_aw = {'ok': False, 'code': 'exc', 'error': repr(_e_aw)}
+            if _r_aw.get('ok'):
+                try:
+                    _srvctl_log(_u_aw, _s_aw, 'rules_argv', True, 0,
+                                _srvctl_reply_zh(u'启动参数已更新'))
+                except Exception:
+                    pass
+            _st_map = {'invalid': 400, 'bad_server': 400, 'placeholder_missing': 400,
+                       'needs_confirm': 409}
+            _st_aw = 200 if _r_aw.get('ok') else _st_map.get(str(_r_aw.get('code') or ''), 500)
+            self._send(_st_aw, _r_aw)
+            return
+        if path == '/api/rules/locks':
+            # v7055（P3-3）：规则浮窗单服单键锁定（仅主宰者）
+            _u_rl = _srvctl_guard(self, qs, need_token=True)
+            if not _u_rl:
+                return
+            if _role_level(_u_rl) < 3:
+                self._send(403, {'ok': False, 'code': 'owner_only', 'error': u'仅主宰者可用'})
+                return
+            _s_rl = str(body.get('server') or (qs.get('server') or [''])[0] or '').strip()
+            try:
+                if _s_rl:
+                    _r_rl = _rules_lock_set(_s_rl, body.get('keys') or [])
+                else:
+                    _r_rl = {'ok': True, 'locks': dict(
+                        (k, _rules_locks_of(k)) for k in SERVERS.keys())}
+            except Exception as _e_rl:
+                _sexc('rules_lock_set')
+                _r_rl = {'ok': False, 'code': 'exc', 'error': repr(_e_rl)}
+            self._send(200 if _r_rl.get('ok') else 400, _r_rl)
+            return
+        if path == '/api/cfg_rules/save':
+            # v7054（P3-1）：ini **写入**（仅主宰者；仅停服可写）
+            _u_cw = _srvctl_guard(self, qs, need_token=True)
+            if not _u_cw:
+                return
+            if _role_level(_u_cw) < 3:
+                self._send(403, {'ok': False, 'code': 'owner_only', 'error': u'仅主宰者可用'})
+                return
+            _s_cw = str(body.get('server') or (qs.get('server') or [''])[0] or '').strip()
+            _f_cw = str(body.get('file') or 'GUS').strip().upper()
+            try:
+                _st_cw, _r_cw = _cfg_rules_apply(_s_cw, _f_cw, body, _u_cw)
+            except Exception as _e_cw:
+                _sexc('cfg_rules_apply')
+                _st_cw, _r_cw = 500, {'ok': False, 'code': 'exc', 'error': repr(_e_cw)}
+            self._send(_st_cw, _r_cw)
+            return
+        if path == '/api/srvctl/state' or path == '/api/srvctl/state/all':
+            # v7000（1.8）：自建状态源（不依赖 ASM `/server-status`）。只读接口。
+            _u_st = _srvctl_guard(self, qs, need_token=False)
+            if not _u_st:
+                return
+            # v7000-fix：**POST 分支里没有 `_qs_st`**（那是 GET 分支的局部变量），必须用 `qs`，
+            #   否则 POST /api/srvctl/state 会 NameError 断连。
+            _detail = (qs.get('detail') or [''])[0] in ('1', 'true', 'yes')
+            if path.endswith('/all'):
+                _pm = _srv_procs_by_port_map()
+                _arr = [_srv_state(_x, _pm, _detail) for _x in SERVERS]
+                _run = sum(1 for _x in _arr if _x.get('status') == 'Running')
+                self._send(200, {'ok': True, 'at': int(time.time()),
+                                 'count': len(_arr), 'running': _run, 'servers': _arr})
+                return
+            _s_st = str(body.get('server') or g('server') or '').strip()
+            if _s_st not in SERVERS:
+                self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
+                                 'servers': sorted(SERVERS.keys())})
+                return
+            self._send(200, {'ok': True, 'state': _srv_state(_s_st, None, _detail)})
             return
         if path == '/api/srvctl/action' or path == '/api/srvctl/rcon':
             # v6023（用户口径）：写接口**强制** token —— 挡住「知道管理员用户名即可 curl 启停/清龙」
@@ -24630,41 +26638,6 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 for s in _srvl:
                     _srvctl_release(s, _act)
-            return
-        if path == '/api/asa_test':
-            # P3：测试 ASA token 连通性（仅 owner）
-            _u = g('username')
-            _n = g('nick')
-            _ok, _err = _harvest_auth(_u, _n)
-            if not _ok:
-                self._send(401, {'ok': False, 'error': _err})
-                return
-            if _u not in CFG_OWNERS:
-                self._send(403, {'ok': False, 'error': 'owner only'})
-                return
-            _cfg = _srvctl_cfg()
-            if not _cfg['token']:
-                self._send(200, {'ok': False, 'code': 'asa_no_token', 'error': 'asa_token 未配置'})
-                return
-            _t0 = time.time()
-            try:
-                _code, _text = _asa_http('GET', _cfg['base'] + '/server-status', _cfg['token'],
-                                         None, timeout=_cfg['timeout'], verify=_cfg['verify'])
-                _ms = int((time.time() - _t0) * 1000)
-                if 200 <= _code < 300:
-                    _cnt = 0
-                    try:
-                        _cnt = len((json.loads(_text) or {}).get('servers') or [])
-                    except Exception:
-                        _cnt = 0
-                    self._send(200, {'ok': True, 'count': _cnt, 'ms': _ms})
-                else:
-                    self._send(200, {'ok': False,
-                                     'code': 'asa_unauthorized' if _code in (401, 403) else 'asa_error',
-                                     'error': 'ASA HTTP %s' % _code, 'ms': _ms})
-            except Exception as _e:
-                self._send(200, {'ok': False, 'code': 'asa_error', 'error': str(_e),
-                                 'ms': int((time.time() - _t0) * 1000)})
             return
         if path == '/api/cfg_rules/refresh':
             _u = g('username')
@@ -25166,15 +27139,18 @@ def main():
     # v6415：SteamDB/Steam 官方 latest buildId↔manifest 自动配对（每 30 分钟）
     try:
         threading.Thread(target=_steamdb_pair_loop, daemon=True, name='steamdb-pair').start()
+        # v7030：缓存目录体积后台预热（避免首次打开「服务器更新」浮窗等 11 秒）
+        threading.Timer(3.0, _upd_dir_gb_prewarm).start()
+        # v7035：MOD 启用表对齐后台预热（对齐实测 24.8 秒，绝不能放在请求路径里）
+        threading.Timer(5.0, _mods_align_kick).start()
+        # v7036：启动任务条兜底（进程已死但任务条还在 run ⇒ 置 fail，不必等后端重启）
+        threading.Thread(target=_utask_start_guard_loop, daemon=True,
+                         name='utask-start-guard').start()
+    # v7025（阶段 4）：更新缓存自动拉取 loop（默认关闭，关闭态只睡不动作）
+        threading.Thread(target=_updcache_auto_loop, daemon=True, name='updcache-auto').start()
         _sinfo('steamdb-pair thread started: interval=%ss' % STEAMDB_PAIR_INTERVAL)
     except Exception:
         _sexc('steamdb_pair_start')
-    # v6923：ASA API 保活探测（ASM 重启后 API 不会自动起，只能人点按钮）
-    try:
-        threading.Thread(target=_asa_api_watch_loop, daemon=True, name='asa-api-watch').start()
-        _sinfo('asa-api-watch thread started: interval=%ss' % ASA_API_WATCH.get('interval'))
-    except Exception:
-        _sexc('asa_api_watch_start')
     print('dino_backend listening on :{}'.format(PORT))
     print('  RCON_HOST={}  DINO_DATA={}'.format(RCON_HOST, DINO_DATA))
     print('  ASA_DATA={}  ALLOW_ORIGIN={}'.format(ASA_DATA, ALLOW_ORIGIN))
