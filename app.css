@@ -2130,7 +2130,7 @@ html::-webkit-scrollbar-thumb:hover{background:#555}
 #lbWikiOverlay .wiki-body th{background:#1e1e2a;color:#a78bfa;font-weight:600}
 #lbWikiOverlay .wiki-body tr:nth-child(even) td{background:#ffffff04}
 #lbWikiOverlay .wiki-body img{max-width:100%;max-height:420px;height:auto;object-fit:contain;border-radius:4px;background:#ffffff08}
-#lbWikiOverlay .wiki-body code{background:#ffffff14;border-radius:4px;padding:1px 5px;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#93c5fd}
+#lbWikiOverlay .wiki-body code{background:#ffffff14;border-radius:4px;padding:1px 5px;font-size:11.5px;color:#93c5fd}
 #lbWikiOverlay .wiki-body blockquote{border-left:3px solid #7c3aed;padding-left:10px;color:#94a3b8;margin:8px 0}
 #lbWikiOverlay .loading{padding:40px 0;text-align:center;color:#888;font-size:13px}
 #lbWikiOverlay .spin{display:inline-block;width:16px;height:16px;border:2px solid #7c3aed;border-right-color:transparent;border-radius:50%;animation:sp .7s linear infinite;vertical-align:-3px;margin-right:8px}#lbWikiOverlay .tc-tb th, #lbWikiItemOverlay .tc-tb th, #lbNews .tc-tb th, #lbWikiOverlay .tc-tb td, #lbWikiItemOverlay .tc-tb td, #lbNews .tc-tb td{border-bottom:1px solid #22222e;padding:6px 8px;text-align:left;white-space:nowrap}#lbWikiOverlay .tc-intro p, #lbWikiOverlay .tc-intro .tc-line, #lbWikiItemOverlay .tc-intro p, #lbNews .tc-intro p, #lbWikiItemOverlay .tc-intro .tc-line, #lbNews .tc-intro .tc-line{margin:0;font-size:12.8px;color:#cbd5e1;line-height:1.9}
@@ -3205,6 +3205,10 @@ summary .lb-id-btn[data-facwatch].lb-watch-on:hover{color:#fbbf24}   /* v4681：
 .lb-task{margin-bottom:6px}
 .lb-task-pg{position:relative;display:flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:6px;background:#1e1e28;overflow:hidden}
 .lb-task-fill{position:absolute;left:0;top:0;bottom:0;width:0;opacity:.45;transition:width .35s ease}
+/* v7199：拿不到百分比时（服务端还没写出任何启动里程碑）用"不确定进度"往返条，
+   让"在跑但量不出"与"卡死"在视觉上区分开；宽度固定 35%，靠 margin-left 循环移动。 */
+.lb-task-fill.lb-task-fill-indet{transition:none;animation:lbTaskIndet 1.9s ease-in-out infinite}
+@keyframes lbTaskIndet{0%{margin-left:-35%}100%{margin-left:100%}}
 .lb-task-pg>*:not(.lb-task-fill){position:relative;z-index:1}
 .lb-task-pg .mdi{font-size:13px;line-height:1}
 .lb-task-main{font-size:11.5px;font-weight:600;color:#e8ebf2;white-space:nowrap;flex:none}
@@ -4398,6 +4402,12 @@ summary .lb-id-btn[data-facwatch].lb-watch-on:hover{color:#fbbf24}   /* v4681：
 .lb-kmsim-panel{position:absolute;right:10px;top:10px;width:min(300px,36%);max-height:calc(100% - 20px);overflow:auto;
   background:#1a1a24f2;border:1px solid #33333f;border-radius:10px;padding:10px;display:none;z-index:20}
 .lb-kmsim-panel.show{display:block}
+/* v7144：同构键位「仅本手柄 / 共用」切换按钮（pad 列每行动作名右侧） */
+.lb-km-devon{margin-left:6px;padding:1px 6px;border-radius:9px;font-size:10.5px;line-height:1.5;
+  border:1px solid #3a3a48;background:#23232e;color:#8b8b9e;cursor:pointer;vertical-align:middle;
+  transition:background .15s,color .15s,border-color .15s}
+.lb-km-devon:hover{border-color:#a78bfa;color:#c9bcff}
+.lb-km-devon.on{background:#3a2f55;border-color:#4a3f6e;color:#c9bcff}
 .lb-kmsim-panel h3{margin:0 0 6px;font-size:12.5px;color:#a78bfa;display:flex;align-items:center;gap:6px}
 .lb-kmsim-row{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:6px;background:#20202b;margin-bottom:4px;font-size:12px;cursor:pointer}
 .lb-kmsim-row:hover{background:#2a2340}
@@ -4421,3 +4431,68 @@ summary .lb-id-btn[data-facwatch].lb-watch-on:hover{color:#fbbf24}   /* v4681：
 .lb-kmsim-xk{display:inline-flex;align-items:center;justify-content:center;cursor:pointer;color:#d2d2e0}
 .lb-kmsim-xk:hover{color:#a78bfa}
 .lb-kmsim-xk.empty{opacity:.4}
+
+/* ===== v7186（用户口径「code 这些字体还是不对」—— v7171 的局部补丁升级为全局）=====
+   根因：项目从未重置 `<code>/<kbd>/<samp>` 的字体，它们一律吃浏览器默认 font-family:monospace，
+   与正文（-apple-system / Segoe UI / Roboto 无衬线）混成两套字体，视觉突兀。
+   v7171 只给 `#lbSrvAddOv code` 打过补丁 ⇒ 每新增一个浮窗（管服 / 归档预演 / 编辑面板…）
+   都会重新冒出同样的等宽字（v7186 实测 `#lbSrvMgrOv code` → `font-family: monospace`）。
+   修法：全局让行内 code 继承正文字体，只靠 color / 底色区分。
+   例外：多行命令块 `.tc-code`（要复制粘贴、需字符对齐）保持等宽，不受本规则影响。
+   ⚠️ 不要再用「#某浮窗 code」这种局部写法 —— 漏一个浮窗就复发。 */
+code,kbd,samp{font-family:inherit}
+
+/* ===== v7181（用户报障「div.lw-body 移动端界面崩了」）=====
+   管服列表行：桌面单行横排，手机（≤640px）降级为三行。
+   根因：原来每行是 `display:flex;flex-wrap:nowrap` + 9 个直接子级（emoji/图标/中文名/缩写/
+   地图/端口/人数/状态/按钮组），自然宽约 557px；实测 393px 屏可用仅 361px ⇒ flex 强压，
+   「畸变」被压成 13×38、「运行中」13×63 ⇒ 中文逐字竖排，整行视觉崩塌。
+   修法：分组为 .srv-id / .srv-st / .srv-meta / .srv-acts，窄屏显式让 meta 与 acts 各占整行。 */
+.lb-srvrow{display:flex;align-items:center;gap:9px;min-width:0;
+  padding:7px 9px;border-radius:8px;background:#16161f;border:1px solid #262633;margin-bottom:6px}
+.lb-srvrow.is-dim{opacity:.62}
+.lb-srvrow>span,.lb-srvrow>i{white-space:nowrap;flex:0 0 auto}
+.lb-srvrow .srv-emoji{font-size:16px;line-height:1}
+.lb-srvrow .srv-mdi{font-size:18px}
+.lb-srvrow .srv-name{font-size:13px;color:#e2e8f0;font-weight:600}
+.lb-srvrow .srv-abbr{font-size:11px;color:#6b7280;font-family:ui-monospace,Consolas,monospace}
+.lb-srvrow .srv-st{display:inline-flex;align-items:center;gap:2px;font-size:11px}
+.lb-srvrow .srv-st.is-on{color:#4ade80}
+.lb-srvrow .srv-st.is-off{color:#6b7280}
+/* meta 是唯一允许被压缩的一组；压缩也只截断、绝不让文字竖排 */
+.lb-srvrow .srv-meta{display:inline-flex;align-items:center;gap:9px;min-width:0;
+  flex:0 1 auto;overflow:hidden}
+.lb-srvrow .srv-meta>span{font-size:11px;color:#7a7a8e;white-space:nowrap}
+.lb-srvrow .srv-badge{font-size:10.5px;color:#f59e0b;border:1px solid #f59e0b55;
+  border-radius:8px;padding:1px 6px;flex:0 0 auto}
+.lb-srvrow .srv-acts{display:inline-flex;gap:6px;margin-left:auto;flex:0 0 auto}
+@media(max-width:640px){
+  /* 手机：第1行 图标+名字+缩写+状态 / 第2行 地图·端口·人数 / 第3行 按钮。
+     DOM 顺序是「meta 在 st 之前」（桌面端要保持原样），所以这里用 order 把后两组推到下面 —— 不靠改 DOM 顺序。 */
+  .lb-srvrow{flex-wrap:wrap;row-gap:6px;padding:8px 10px}
+  .lb-srvrow .srv-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .lb-srvrow .srv-meta{flex:1 1 100%;order:10;flex-wrap:wrap;row-gap:3px;overflow:visible}
+  .lb-srvrow .srv-acts{flex:1 1 100%;order:20;margin-left:0;justify-content:flex-end}
+}
+/* 管服「编辑」表单：桌面三列/两列，手机一律单列（原 1.4fr/.7fr/.9fr 三列在 361px 下每列不足 80px） */
+.lb-srvform-grid3{display:grid;grid-template-columns:1.4fr .7fr .9fr;gap:8px}
+.lb-srvform-grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+@media(max-width:640px){
+  .lb-srvform-grid3,.lb-srvform-grid2{grid-template-columns:1fr}
+}
+/* ===== v7188（用户口径「AI推色三段式 样式根本不是这样的啊？是在同一个胶囊里，而且是贴满的，圆角」）=====
+   管服编辑面板的三色输入：由「三个各自带边框+6px 圆角+8px 间隔的独立色块」改为
+   **一条共用圆角的三段式胶囊**（暗 → 主 → 亮），三段等分贴满、彼此无缝、只有外层有圆角。
+   关键坑：`input[type=color]` 原生带 `::-webkit-color-swatch-wrapper{padding}` 与
+   `::-webkit-color-swatch{border}`，不清掉就会在胶囊内部露出白边 —— 外观上像三段之间夹了缝。
+   段内白字标签叠在 input 之上（`pointer-events:none` 不挡点击），双层文字阴影保证任意配色可读。 */
+.lb-srvcol-pill{display:flex;height:34px;border-radius:8px;overflow:hidden;border:1px solid #333;background:#12121a}
+.lb-srvcol-seg{position:relative;flex:1;min-width:0;display:flex}
+.lb-srvcol-pill input[type=color]{width:100%;height:100%;margin:0;padding:0;border:0;border-radius:0;
+  background:none;appearance:none;-webkit-appearance:none;cursor:pointer}
+.lb-srvcol-pill input[type=color]::-webkit-color-swatch-wrapper{padding:0}
+.lb-srvcol-pill input[type=color]::-webkit-color-swatch{border:none;border-radius:0}
+.lb-srvcol-pill input[type=color]::-moz-color-swatch{border:none;border-radius:0}
+.lb-srvcol-lab{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  font-size:11.5px;font-weight:600;color:#fff;pointer-events:none;user-select:none;
+  text-shadow:0 1px 3px rgba(0,0,0,.85),0 0 6px rgba(0,0,0,.55)}

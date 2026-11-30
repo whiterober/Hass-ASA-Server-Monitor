@@ -908,7 +908,19 @@ def append_audit(rec):
 EXE_PATH = os.path.join(DINO_DATA, 'ark_save_reader.exe')
 OFFLINE_DIR = os.path.join(DINO_DATA, '_offline')
 CRYO_TTL_DEFAULT = 1800          # _cryo 超过 30 分钟视为过期（§15 C1）
+# v7100（用户口径 2026-11-30）：备份清单不再手写 —— 由后端调用 set_servers() 从
+#   srv_registry.json 派生（唯一的运行时来源）。此处常量仅作**未被注入时**的兜底。
+# 注：原值是 10 台（漏 Bob）；改为注册表派生后 Bob 会自动纳入。
 _ALL_SERVERS = ('Isl', 'Sco', 'Cen', 'Abe', 'Ext', 'Ast', 'Rag', 'Val', 'Los', 'Gen')
+
+
+def set_servers(names):
+    """v7100：由 dino_backend._srv_list_reload() 注入在册服务器清单（保持顺序稳定）。"""
+    global _ALL_SERVERS
+    _lst = [str(x).strip() for x in (names or []) if str(x).strip()]
+    if _lst:
+        _ALL_SERVERS = tuple(_lst)
+    return _ALL_SERVERS
 
 _EXE_CACHE = {}                  # cacheKey -> {'ts':float, 'parsed':dict}
 _EXE_CACHE_TTL = 600             # 同一目标档解析结果缓存 10 分钟（§15 O1）

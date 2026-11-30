@@ -141,40 +141,36 @@ curl -X POST "http://192.168.199.3:8080/api/refresh_tamed?server=Isl"
 
 ---
 
-## 8. 🔒 双轨隔离规矩（必须遵守，保旧链路零影响）
+## 8. 🔒 架构说明（2026-11-30 v7100：已彻底脱离 HA）
 
-> 新架构（`dino.whiterober.ccwu.cc`）与旧架构（`hass.whiterober.com`）**双轨并行**，靠三个隔离保证旧链路完全不受影响。
+> 已**不再存在双轨**：前端 `LB_ARCH` 恒为 `new`，HA（`/local/asa-data`）分支已从代码中删除。
+> HA 侧 AppDaemon 脚本 `asa_server_monitor_reliable.py` 已归档到 `归档/`，不再参与任何链路。
 
-### 8.1 文件隔离（最关键）
+### 8.1 部署位置
 
-| 文件 | 位置 | 版本 |
+| 文件 | 位置 | 说明 |
 |------|------|------|
-| `dino-import.html`（旧） | HA `/config/www/dino-import.html` | **旧代码，禁止覆盖** |
-| `index.html`（新） | CF Pages `dino-import` 项目 | 双兼容新代码 |
+| `app_core.js` / `app.css` / 静态资源 | CF Pages `dino-import` 项目 | 前端唯一部署目标 |
+| `dino_backend.py` | 数据机（本机），由 `install_services.ps1` 注册为服务 | 后端唯一部署目标 |
 
-> 🔴 **铁律**：**禁止**把新版 `dino-import-new.html` 覆盖上传到 HA `/config/www/dino-import.html`。
-> 否则旧链路（hass.whiterober.com）会被新代码接管，可能因新后端未完全就绪而退化。
+### 8.2 前端地址（唯一）
 
-### 8.2 代码隔离（双兼容自动兜底）
+- `LB_ASA` = `https://dino.whiterober.ccwu.cc`（静态资源）
+- `LB_API` = `https://data.whiterober.ccwu.cc`（后端接口）
 
-新版前端含 `LB_ARCH` 架构检测：
-- **hass 域名** → `LB_ARCH=old` → `LB_ASA='/local/asa-data'`、`LB_API=''` → 路径**精确还原**为旧行为
-- **ccwu.cc 域名** → `LB_ARCH=new` → 走 `data.whiterober.ccwu.cc` 新链路
+> 局域网 IP / 其他域名访问不再走任何「旧架构」分支 —— 一律直连上述两个域名。
 
-> 即使将来把新版也部署到 HA，在 hass 域名下也会自动走旧路径，行为与旧版一致。
+### 8.3 服务器清单（单一事实源）
 
-### 8.3 后端隔离（HA 服务全不动）
+- **唯一事实源** = 后端 `srv_registry.json`
+- `SERVERS` / `SERVER_THEMES` / `ark_backup` 备份清单 / 前端 `LB.SERVERS` 全部由它派生
+- 查询：`GET /api/servers`；对照：`GET /api/servers/diff`；热重载：`POST /api/servers/reload`
+- 兜底开关：环境变量 `SRV_LIST_SRC=const` 可回到改造前的硬编码清单（仅在注册表异常时使用）
 
-- HA 的 `scripts.yaml` / `configuration.yaml` / AppDaemon `asa_server_monitor_reliable.py` / webhook / sensor —— **全部不改**
-- 新后端 `dino_backend.py` 是独立进程，与 HA 无耦合
-- 旧链路（script → 事件 → AppDaemon → RCON）继续独立工作
+### 8.4 回滚
 
-### 8.4 切换规则
-
-| 操作 | 做法 |
+| 场景 | 做法 |
 |------|------|
-| 保持并行 | 什么都不用做，双轨同时可用 |
-| 切到新轨 | 把新版覆盖到 HA www 目录（新代码在 hass 域名自动走旧路径，或直接引导用户用 ccwu.cc 域名） |
-| 回滚旧轨 | 用旧版备份恢复 HA www 目录即可 |
-
-> 推荐长期保持双轨：旧轨给老入口（hass），新轨给全国加速入口（ccwu.cc），互不干扰。
+| 清单派生异常 | 设 `SRV_LIST_SRC=const` 重启后端（行为等同改造前） |
+| 前端异常 | 用 `bak/app_core.js_backup_<ts>.js` 覆盖 |
+| 后端异常 | 用 `bak/dino_backend.py_backup_<ts>.py` 覆盖 |

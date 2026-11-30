@@ -1,13 +1,13 @@
 
-// ====== 双架构兼容（2026-08-28）：新架构 = CF Pages(dino.whiterober.ccwu.cc) + data.whiterober.ccwu.cc 数据子域；旧架构 = HA /local/ ======
-// 旧架构行为完全不变（LB_ASA='/local/asa-data'、LB_API='' 相对路径）；新架构自动切 data 子域
+// ====== 架构：CF Pages(dino.whiterober.ccwu.cc) + data.whiterober.ccwu.cc 数据子域 ======
+// v7100（用户口径 2026-11-30「所有 HA 相关都要清理掉，早就脱离 HA 了」）：双架构收口 —— HA(/local/) 分支全部删除
 (function(){try{if(/iPhone|iPad|iPod/i.test(navigator.userAgent||''))document.documentElement.classList.add('ios');}catch(e){}})(); // v644：iOS 性别基线标记
-var LB_ARCH = (location.hostname || '').indexOf('whiterober.ccwu.cc') >= 0 ? 'new' : 'old';
-// 静态资源（汉化/图标/颜色 6 个 JSON，平铺于 CF Pages 根目录）：新架构走 CF Pages 同域（dino.whiterober.ccwu.cc），全国边缘缓存；旧架构走 HA /local/asa-data
-var LB_ASA = LB_ARCH === 'new' ? 'https://dino.whiterober.ccwu.cc' : '/local/asa-data';
-// 状态文件（refresh_status/wild_status，后端动态写入）：新架构走 data 域后端；旧架构走 HA /local/asa-data
-var LB_STATUS = LB_ARCH === 'new' ? 'https://data.whiterober.ccwu.cc/asa-data' : '/local/asa-data';
-var LB_API = LB_ARCH === 'new' ? 'https://data.whiterober.ccwu.cc' : '';
+var LB_ARCH = 'new';   // 恒为新架构（保留变量名，供历史判断点直接恒真）
+// 静态资源（汉化/图标/颜色 6 个 JSON，平铺于 CF Pages 根目录）：同域加载，全国边缘缓存
+var LB_ASA = 'https://dino.whiterober.ccwu.cc';
+// 状态文件（refresh_status/wild_status，后端动态写入）：data 域后端
+var LB_STATUS = 'https://data.whiterober.ccwu.cc/asa-data';
+var LB_API = 'https://data.whiterober.ccwu.cc';
 /* ===== 2026-11-05 B2：UI 模块按需加载（app_ui.min.js ≈ 285 KB min / 95 KB br）=====
    首屏不再加载 app_ui，改由 lbUIEnsure() 在首次真正需要时注入；省首屏约 12% 传输。
    约定（改前必读）：
@@ -278,7 +278,7 @@ if ('serviceWorker' in navigator) {
 var selectedFile = null, parsedData = null;
 var ASB_DB = null;
 var ZH_MAP = {};
-// ====== 加载汉化映射（直接调用 ASA 后台管理项目维护的 /local/asa-data/icon_zh_map.json，不在根目录自维护一份） ======
+// ====== 加载汉化映射（LB_ASA/icon_zh_map.json 由静态资源域提供，不在根目录自维护一份） ======
 var ZH_READY = authFetch(LB_ASA + '/icon_zh_map.json?v='+LB_VERSION, {}).then(function(r){return r.json();}).then(function(d){ ZH_MAP = d; }).catch(function(e){ if(LB_DEBUG)console.log('ZH fail:', e); });
 // ====== 基因词条中文映射（gene_traits_zh.json：词条名→中文，59 条，2026-08-13） ======
 var LB_GENE_ZH = {};
@@ -922,7 +922,9 @@ function solveLevels(species, statsByName, TE_min, TE_max, origin, charLevel, im
 // 全原生认证：浏览器自动处理 HTTP Basic Auth
 // 所有 NAS 请求使用 credentials: 'include'
 // 自动适配路径：本地 file:// 走相对路径，HTTPS NPM 反代走 /dino-data/
-var DINO_DATA = 'https://whiterober:%401219Wu1219%40@wiim.whiterober.com/dino-import/';  // 导入(ini) 走 NPM /dino-import/
+// v7100（用户口径 2026-11-30）：旧 NAS ini 导入（WebDAV）已随 HA 架构移除。
+//   原地址内嵌明文凭据，已彻底清除；下列 refreshFiles/deleteGroup/loadFileMeta 均为不可达死代码，待后续清理。
+var DINO_DATA = '';
 
 // 统一 fetch 包装：绕过 Chrome 对 URL 凭据的 fetch() 限制
 // ① 解析 URL 内嵌凭据（user:pass@）→ 生成 Authorization: Basic 头
@@ -1005,10 +1007,10 @@ function authFetch(url, opts) {
 // 预加载 ASB JSON
 loadASB().catch(function(e){ console.warn('ASB load fail:', e); });
 // 页面加载后直接刷新文件列表
-// 2026-08-28：新架构（dino.whiterober.ccwu.cc 独立后端）已完全切割 NAS —— ini 导入（NAS WebDAV）不在新架构使用，不触发 refreshFiles（避免无谓 NAS 请求）；旧架构（HA /local/）保持原行为
-if(LB_ARCH !== 'new'){ (function(){ refreshFiles(); })(); }
+// v7100：ini 导入（旧 NAS WebDAV）已随 HA 架构一并移除，本入口不再触发
 
 async function refreshFiles() {
+  if(!DINO_DATA) return;   // v7100：ini 导入已移除
   var list = document.getElementById('fileList');
   list.innerHTML = '<div style="text-align:center;padding:20px;color:#555">加载中...</div>';
   try {
@@ -1088,6 +1090,7 @@ async function refreshFiles() {
 
 // 删除分组内所有文件
 async function deleteGroup(gi) {
+  if(!DINO_DATA) return;   // v7100：ini 导入已移除，禁止任何 DELETE 请求
   var g = window._fileGroups && window._fileGroups[gi];
   if (!g || !g.files || g.files.length === 0) return;
   if (!confirm('确认删除 ' + g.files.length + ' 个文件？\n此操作不可撤销。')) return;
@@ -1113,6 +1116,7 @@ async function deleteGroup(gi) {
 
 // 异步加载文件头部元数据（物种/名称/等级）
 async function loadFileMeta(filename) {
+  if(!DINO_DATA) return;   // v7100：ini 导入已移除
   try {
     var res = await authFetch(DINO_DATA + filename, {});
     if (!res.ok) return;
@@ -1820,7 +1824,9 @@ function lbVersionPrompt(newVer, curVer){
     if(lb2) lb2.onclick = function(){ var o = document.getElementById('lbVerPrompt'); if(o) o.remove(); };
   }catch(e){}
 }
-// 服务器列表：HA API（apps.yaml sensor.asa_server_themes）优先；无 HA 环境（解耦）时用内置兜底（localStorage 上次同步缓存 → 代码常量）
+// 服务器列表：后端 /api/servers（唯一事实源 = srv_registry.json）→ localStorage 快照 → 本文件兜底
+// v7100：⚠ 本兜底常量由后端 `GET /api/servers?format=js` 自 srv_registry.json 生成，**请勿手改**；
+//        新增服务器后调用该接口刷新即可（运行时优先用 localStorage 快照，兜底仅在首访且后端不可达时生效）
 var LB_FALLBACK_SERVERS = [
   {abbr:'Isl',name:'孤岛',icon:'🏝️'},{abbr:'Sco',name:'焦土',icon:'🔥'},{abbr:'Cen',name:'核心岛',icon:'💎'},
   {abbr:'Abe',name:'畸变',icon:'☢️'},{abbr:'Ext',name:'灭绝',icon:'☄️'},{abbr:'Ast',name:'星耀',icon:'✨'},
@@ -1837,18 +1843,32 @@ function lbInitServers(){
 lbInitServers();
 LB.DAY30 = 30*24*3600;                    // 30 游戏天（世界秒）
 LB.ASA_LAUNCH_MS = Date.UTC(2023,9,25);   // ASE 脏数据阈值
-LB.SVC_REFRESH = LB_API + '/api/services/script/refresh_tamed'; // HA script 发事件 → AppDaemon listen_event（v1.6 事件链路）
-LB.SVC_WILD = LB_API + '/api/services/script/search_wild_dinos'; // 搜野生：HA script 发事件 search_wild_request → AppDaemon RCON WildDinos
-LB.SVC_TRACK = LB_API + '/api/services/script/track_dino';         // 实时追踪野生龙（2026-08-25）：script → track_dino_request → RCON TrackDino
-LB.SVC_STOP_TRACK = LB_API + '/api/services/script/stop_track_dino'; // 停止追踪：script → stop_track_dino_request → RCON StopTrackDino
-LB.SVC_PLAYER_POS = LB_API + '/api/services/script/player_pos';    // 玩家位置：script → player_pos_request → RCON PlayerPos（查玩家所在服/坐标）
-LB.SVC_GET_DINO = LB_API + '/api/services/script/get_dino';        // 单龙实时查询：script → get_dino_request → RCON ArkGetDino → sensor.get_dino_status（v349）
 LB.WILD_COOLDOWN = 60000; // 搜野生冷却（ms，与服务端 TTL 60s 同步；冷却中点击忽略，不显示文案）
 LB.POLL_MS = 400;        // 触发后轮询 tamed savedAt 间隔（2026-08-28 提速：1000→400ms）
 LB.POLL_TIMEOUT = 30000;  // 轮询确认超时（ms）
 LB.servName = function(abbr){ var s=LB.SERVERS.find(function(x){return x.abbr===abbr;}); return s?s.name:abbr; };
 // 服务器 TAB 图标（ASA 后台附件同款 MDI）
+/* v7176：服务器台数（供文案动态展示）—— 与 LB.SERVERS 同一事实源，
+   后端不可达时回退 11（当前已知基线），不会拿到 0 导致文案变成「0 台」。 */
+function lbSrvCount(){
+  try{
+    var n = (LB.SERVERS && LB.SERVERS.length) || 0;
+    return n > 0 ? n : 11;
+  }catch(e){ return 11; }
+}
 var LB_SERVER_MDI = { Isl:'mdi-island', Sco:'mdi-volcano', Cen:'mdi-orbit', Abe:'mdi-radioactive', Ast:'mdi-star-four-points', Ext:'mdi-meteor', Rag:'mdi-lighthouse-on', Val:'mdi-forest', Los:'mdi-castle', Gen:'mdi-dna', Bob:'mdi-party-popper' };
+/* v7177（根因 · 用户报障「前端的地图图标全不见了」）：LB_SERVER_MDI 的**唯一用途**是拼 CSS class
+   （`'<i class="mdi ' + mdi + '"></i>'`），所以值必须是带 `mdi-` 前缀的类名。
+   后端 `/api/servers` 下发的 `mdi` 是裸图标名（`island`，由 `mdi:island` 剥前缀得来），
+   直接赋值会把 `mdi-island` 覆盖成 `island` ⇒ 图标字体匹配不到 ⇒ `::before content = none`（图标空白）。
+   统一用本函数规范化：`island` / `mdi:island` / `mdi-island` 三种写法都 → `mdi-island`。 */
+function lbMdiClass(v){
+  var s = String(v || '').trim();
+  if (!s) return '';
+  if (s.indexOf('mdi:') === 0) s = s.slice(4);
+  s = s.replace(/^mdi-/, '');
+  return s ? ('mdi-' + s) : '';
+}
 // ===== 聚落地图标注（2026-08-11）=====
 // 坐标换算：lat = y/multLat + shiftLat（y=UE Y），lon = x/multLon + shiftLon；px = lat/lon/100*256，图像素 (0,0)=左上
 // 参数：8 老图 = ARK wiki 官方换算表（实测验证适用 ASA）；Ast = 官方 264 sq km 反推 mult 16250；Los = 实测反推 mult 3200（待校准）；Bob 无地图
@@ -1865,8 +1885,8 @@ var LB_MAP_INFO = {
   Ast:{img:'ast_s', shiftLat:49.40, shiftLon:49.63, multLat:16432, multLon:15879}, // 2026-08-12 Wikily 洞穴校准
   Bob:null
 };
-var LB_MAP_BASE = (LB_ARCH === 'new') ? 'https://dino.whiterober.ccwu.cc/maps/' : 'https://img.whiterober.ccwu.cc/ASA/misc/'; // 新架构：地图 WebP 随 CF Pages 打包（maps/）；旧架构：img 域 JPG
-var LB_MAP_EXT = (LB_ARCH === 'new') ? '.webp' : '.jpg'; // 地图扩展名（新架构 WebP 已压 30% 省流）
+var LB_MAP_BASE = 'https://dino.whiterober.ccwu.cc/maps/'; // 地图底图根目录（CF Pages 打包，maps/）
+var LB_MAP_EXT = '.webp'; // 地图扩展名（WebP 已压 30% 省流）
 // ===== 资源包预取缓存（2026-08-27 v311）：地图+图标 Cache Storage 提前下载；初始化/换客户端首次打开自动预取 =====
 var LB_ASSET_CACHE = 'dino-assets-v1'; //  v1029 标注：遗留未启用 —— 全文件无 cache.put 写入该缓存，实测恒为 0 条；真实缓存由 SW 的 dino-import-assets（cache-first）+ 浏览器 HTTP 缓存承担，勿据此误判「缓存失效」
 function lbAssetCache(){
@@ -3621,7 +3641,7 @@ function lbOpenServerAdminModal(){
     /* v6218（用户口径「系统配置里加入 切换演练 模块」）：IP 切换演练 —— 状态 + 三开关 + 立即演练 */
     + '<div style="margin-top:18px;padding-top:14px;border-top:1px solid #2a2a3a">'
     + '<div style="font-size:13px;font-weight:bold;color:#ddd;margin-bottom:6px">🔄 IP 切换演练</div>'
-    + '<div style="font-size:11px;color:#666;margin-bottom:8px">公网 IP 变化时自动逐台存档重启（11 台串行，约 45~60 分钟）。<b style="color:#f59e0b">演练模式只走流程，不停服</b>。</div>'
+    + '<div style="font-size:11px;color:#666;margin-bottom:8px">公网 IP 变化时自动逐台存档重启（' + lbSrvCount() + ' 台串行，约 45~60 分钟）。<b style="color:#f59e0b">演练模式只走流程，不停服</b>。</div>'
     + '<div id="lbIpDrillInfo" style="margin-bottom:10px;padding:8px 10px;background:#12121a;border:1px solid #2a2a3a;border-radius:6px;font-size:11px;color:#6b7280">读取中…</div>'
     + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">'
     + '<button id="lbIpDrillBtnEnable" onclick="lbIpDrillToggle(\'enable\')" style="padding:6px 12px;border-radius:6px;border:1px solid #333;background:transparent;color:#6b7280;cursor:pointer;font-size:12px">自动重启：—</button>'
@@ -3638,13 +3658,13 @@ function lbOpenServerAdminModal(){
        —— 状态行 + 默认预演开关 + 一键预演（全 11 台），预演只出清单不动服务器 */
     + '<div style="margin-top:18px;padding-top:14px;border-top:1px solid #2a2a3a">'
     + '<div style="font-size:13px;font-weight:bold;color:#ddd;margin-bottom:6px">📦 服务器更新预演</div>'
-    + '<div style="font-size:11px;color:#666;margin-bottom:8px">从 Steam 缓存向各台分发更新。<b style="color:#f59e0b">预演只出清单：不复制文件、不改 acf、不停服</b>。<span style="color:#4b5563">（全 11 台实测约 2~3 分钟）</span></div>'
+    + '<div style="font-size:11px;color:#666;margin-bottom:8px">从 Steam 缓存向各台分发更新。<b style="color:#f59e0b">预演只出清单：不复制文件、不改 acf、不停服</b>。<span style="color:#4b5563">（全 ' + lbSrvCount() + ' 台实测约 2~3 分钟）</span></div>'
     + '<div id="lbUpdDryInfo" style="margin-bottom:10px;padding:8px 10px;background:#12121a;border:1px solid #2a2a3a;border-radius:6px;font-size:11px;color:#6b7280">读取中…</div>'
     + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">'
     + '<button id="lbUpdDryBtnDefault" onclick="lbUpdDryToggle(this)" style="padding:6px 12px;border-radius:6px;border:1px solid #333;background:transparent;color:#6b7280;cursor:pointer;font-size:12px">默认预演：—</button>'
     + '</div>'
     + '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
-    + '<button id="lbUpdDryRunBtn" onclick="lbUpdDryRun(this)" style="' + btn + '"><i class="mdi mdi-playlist-check"></i> 立即预演一次（全部 11 台）</button>'
+    + '<button id="lbUpdDryRunBtn" onclick="lbUpdDryRun(this)" style="' + btn + '"><i class="mdi mdi-playlist-check"></i> 立即预演一次（全部 ' + lbSrvCount() + ' 台）</button>'
     + '<button onclick="lbUpdDryLoad()" style="padding:5px 12px;border-radius:6px;border:1px solid #333;background:transparent;color:#bbb;cursor:pointer;font-size:12px">刷新状态</button>'
     + '<span id="lbUpdDryMsg" style="font-size:11px;color:#888"></span>'
     + '</div>'
@@ -6952,7 +6972,7 @@ function lbArkBkDryPaint(){
   box.innerHTML =
       row('模式', on ? dot('默认预演（点「执行回档」也只跑到闸门）', '#f59e0b')
                      : dot('真跑（停服 → 备份 → 换档 → 启动）', '#f87171'))
-    + row('范围', '全部 11 台共用这一个开关')
+    + row('范围', '全部 ' + lbSrvCount() + ' 台共用这一个开关')
     + row('预演做什么', '先 saveworld 一次 → 强制重解析当前档 → 跑风险闸门；之后<b style="color:#f59e0b">停下</b>');
 }
 function lbArkBkDryLoad(force){
@@ -7153,7 +7173,7 @@ function lbUpdDryRun(btn){
   }
   var _tgTxt = ((_tgz.indexOf('server') >= 0 && _tgz.indexOf('zh') >= 0) ? '本体+汉化'
               : (_tgz.indexOf('zh') >= 0 ? '仅汉化' : '仅本体'));
-  if (btn){ btn.disabled = true; btn.style.opacity = '.5'; btn.innerHTML = '⏳ 预演中…（' + _tgTxt + ' · 11 台，约 1~3 分钟）'; }
+  if (btn){ btn.disabled = true; btn.style.opacity = '.5'; btn.innerHTML = '⏳ 预演中…（' + _tgTxt + ' · ' + lbSrvCount() + ' 台，约 1~3 分钟）'; }
   if (msg){ msg.style.color = '#888'; msg.textContent = ''; }
   lbUpdDryPaint();
   lbSrvCtlFetchW(lbSrvCtlApi() + '/api/update/apply?t=' + Date.now(), {
@@ -9133,6 +9153,7 @@ function lbPwRowRepaint(){
   var h = (typeof lbPwRowBuild === 'function') ? lbPwRowBuild(lbRoleLevel()) : '';
   if (el){
     if (h) el.outerHTML = h; else el.parentNode.removeChild(el);
+    if (h) { try{ lbPwRowLines(); }catch(e){} }
     return;
   }
   if (h && document.querySelector('.lb-picker-overlay')){
@@ -11426,7 +11447,7 @@ function lbArkBkTraceLoad(force){
 }
 /* 服配色（v6554）：跨服路径用颜色区分服；与服器图标 LB_SERVER_MDI 同源。 */
 var ARKBK_SRV_COLOR = {
-  /* v6645（用户口径）：基础取 HA apps.yaml `server_themes` 的 light_color（深底可读）
+  /* v6645（用户口径）：基础取内置 SERVER_THEMES 的 light_color（深底可读）
      v6646（用户口径「有几个地图的配色过于接近」）：只微调 4 台，把色相/明度拉开 ——
        原表 5 对冲突：Ast vs Bob ΔH=10/ΔL=0、Isl vs Val ΔH=15/ΔL=4、Ext vs Los ΔH=13/ΔL=3、
                      Cen vs Ext ΔH=13/ΔL=8、Sco vs Ast ΔH=22/ΔL=5
@@ -14003,6 +14024,10 @@ function lbTaskSync(){
         LB_TASKS.items = Array.isArray(o.tasks) ? o.tasks : [];
         LB_LOCKS = (o.locks && typeof o.locks === 'object') ? o.locks : {};   /* v6135：服务器锁表 */
         LB_TASKS.seq = LB_TASKS.items.reduce(function(m,t){ return Math.max(m, Number(t.id)||0); }, 0);
+        /* v7203（用户报障「强制终止后服务器状态没有自动刷新」）：
+           任务从 run/queue → ok/fail 的那一刻 = 后端已确认该动作为最终结果 = 该服事实已变
+           ⇒ 立刻只拉这一台的状态并重绘。这是**唯一可靠**的刷新时机（详见 lbTaskDetectDone 注释）。 */
+        try { lbTaskDetectDone(); } catch(e_dd){}
         try { lbTaskRender(); } catch(e){}
         /* v6219（P0-3）：编排/队列在跑 ⇒ 提速服务器状态与演练面板刷新（原来只有任务条在动） */
         try {
@@ -14196,7 +14221,11 @@ function lbTaskHtml(t){
   var barColor = (ph === 'fail' ? (_aborted ? LB_PROG_C.queue : LB_PROG_C.fail) : ph === 'ok' ? LB_PROG_C.ok : ph === 'skip' ? LB_PROG_C.skipG : ph === 'queue' ? LB_PROG_C.queue : LB_PROG_C.run);
   /* v6186：排队中右侧改显示**排队序号**（#N），而非无意义的「等待中」 */
   /* v6219（P1-1）：pct=0 时不显示「0%」（宽限期/等待态会被误读成卡住） */
-  var right = (ph === 'run' ? (pct > 0 ? (pct + '%') : '等待中') : ph === 'ok' ? '完成' : ph === 'skip' ? '跳过'
+  /* v7199（用户报障「进度条没进度」）：运行中 pct=0 原来显示「等待中」，语义与排队混淆 ——
+     实测新服首启会在等 AsaApi 偏移表（下载 0 字节→重试，静默 14 分钟），此时确实没有
+     里程碑可算百分比，但它在**跑**。改为「启动中」+ 不确定进度动画条，并在副文里讲清楚在等什么。 */
+  var _indet = (ph === 'run' && pct <= 0);
+  var right = (ph === 'run' ? (pct > 0 ? (pct + '%') : '启动中') : ph === 'ok' ? '完成' : ph === 'skip' ? '跳过'
              : ph === 'queue' ? (_qp ? ('#' + _qp) : '等待中') : (_aborted ? '已中止' : '失败'));
   var sub = (ph === 'run' ? (t.msg || '执行中…') : ph === 'ok' ? (t.msg || '完成') : ph === 'skip' ? (t.msg || '已跳过') : ph === 'queue' ? (t.msg || '等待中…') : (t.err || '失败'));
   /* v6335（用户口径「进度条里的最后日志每次都被截断」）：
@@ -14206,7 +14235,7 @@ function lbTaskHtml(t){
   /* v5988（用户口径）：只保留一条进度条，图标/名称/状态文字/百分比全部叠在条内 */
   return '<div class="lb-task ' + cls + '">'
     + '<div class="lb-task-pg">'
-    +   '<i class="lb-task-fill" style="width:' + pct + '%;background:' + barColor + '"></i>'
+    +   '<i class="lb-task-fill' + (_indet ? ' lb-task-fill-indet' : '') + '" style="width:' + (_indet ? 35 : pct) + '%;background:' + barColor + '"></i>'
     +   '<i class="mdi ' + icon + '" style="color:' + color + '"></i>'
     +   '<span class="lb-task-main">' + lbMdEsc(t.srvName || t.server || ((t.meta && t.meta.batch) ? '全服' : '')) + ' · ' + lbMdEsc(t.label || t.action) + '</span>'
     +   lbTaskStepsHtml(t)
@@ -14718,6 +14747,40 @@ function lbTaskGet(id){
   var t = null;
   LB_TASKS.items.forEach(function(x){ if (Number(x.id) === Number(id)) t = x; });
   return t;
+}
+/* ===== v7203（用户报障「强制终止后服务器状态没有自动刷新」·第三次报同一问题）=====
+   为什么前两次都没修好：
+     v7050/v7051 把兜底押在「lbActivePoll 每轮评估 + 2s 状态签名轮询」上，但更底层的问题是
+     **刷新时机错了** —— `lbSrvCtlDo` 的 done() 在 HTTP 下发返回瞬间就调了一次 lbSrvCtlFetch，
+     那时 kill 刚下达、进程还在 ⇒ 拉回 Running；等进程真正退出、任务条变绿，再没有任何一次刷新。
+   本次根治：**任务从「进行中」变为终态 = 后端已确认该动作结束 = 该服事实已变**，
+   就在这一刻只拉那一台服的状态并重绘。不依赖前端 poll（它们自 v6122 起就是死代码），
+   也不依赖签名轮询兜底。
+   ⚠️ 已知遗留（未在本版修）：`lbTaskPut` 返回 id 恒为 0、`lbTaskUpdate` 是空壳 ⇒
+   `lbTaskPollKill/Boot/Save` 的 `alive()` 恒 false，整段 poll 从未执行过。
+   进度条能正常推进是因为**后端** `_utask_put` 在推 + `lbTaskSync` 每 1.5s 拉取。 */
+var LB_TASK_PREV_PHASE = {};
+function lbTaskDetectDone(){
+  var _now = {}, _chg = [], _i, _t, _ph, _pv, _sv;
+  var _its = LB_TASKS.items || [];
+  for (_i = 0; _i < _its.length; _i++){
+    _t = _its[_i];
+    if (!_t || !_t.key) continue;
+    _ph = String(_t.phase || '');
+    _now[_t.key] = _ph;
+    _pv = LB_TASK_PREV_PHASE[_t.key];
+    if ((_pv === 'run' || _pv === 'queue') && (_ph === 'ok' || _ph === 'fail')){
+      _sv = String(_t.server || '');
+      if (_sv && _chg.indexOf(_sv) < 0) _chg.push(_sv);
+    }
+  }
+  LB_TASK_PREV_PHASE = _now;
+  if (!_chg.length) return;
+  /* 只在「服务器控制」浮窗开着时才拉 —— `lbSrvCtlFetch` 未登录/无数据时会调 lbSrvCtlRender()，
+     在浮窗关闭状态下调用会把浮窗意外弹出来。 */
+  if (!document.getElementById('lbSrvCtl')) return;
+  if (typeof lbSrvCtlFetch !== 'function') return;
+  try { lbSrvCtlFetch({ servers: _chg }); } catch(e){}
 }
 function lbTaskUpdate(id, patch){
   /* v6122：进度由后端推进；前端仅触发一次同步，让点击后尽快看到任务 */
@@ -16225,7 +16288,8 @@ function lbUserAdminCfgEdit(){
 }
 function lbPwRowBuild(_rlLv) {
   var _pwBtn = 'display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1;cursor:pointer;padding:3px 4px;user-select:none';
-  var _pwSep = '<span style="width:1px;height:11px;background:#2a2a3a;margin:0 1px;flex:none"></span>';
+  /* v7186：加 class lb-pw-sep —— 供 lbPwRowLines() 在换行后隐藏「行首/行尾」的孤立竖线 */
+  var _pwSep = '<span class="lb-pw-sep" style="width:1px;height:11px;background:#2a2a3a;margin:0 1px;flex:none"></span>';
   var _pwItems = [];
   if (lbIsAdmin()) _pwItems.push('<span class="lb-pw-btn" style="' + _pwBtn + '" onclick="lbOpenServerAdminModal()" aria-label="系统管理"><i class="mdi mdi-shield-crown-outline" style="font-size:13px"></i>系统</span>');
   /* v6853（用户口径）：用户管理 **独立入口**（不放进系统管理浮窗），仅主宰者可见 */
@@ -16236,6 +16300,14 @@ function lbPwRowBuild(_rlLv) {
   /* v7041（用户口径 2026-11-28「span.lb-pw-btn 和附件功能同构，在旁边再做一个"规则"功能；用于配置各个服务器的 启动参数以及2个ini」）：
      紧贴「插件」右侧，同款胶囊 + MDI（禁用 ✓/✗，禁用原生 checkbox）。 */
   if (_rlLv >= 3) _pwItems.push('<span class="lb-pw-btn" style="' + _pwBtn + '" onclick="lbRuleCfgOpen()" aria-label="规则"><i class="mdi mdi-file-cog-outline" style="font-size:13px"></i>规则</span>');
+  /* v7151（S4）：新建服务器向导入口 —— 与「规则」同款胶囊，仅主宰者
+     v7153（用户口径「改叫建服」）：文案缩短为「建服」—— 加入第 7 个入口后浮条内容宽约 397px、
+     容器 399px（max-width 400 已吃满），差 2~3px 导致 flex-wrap 把本项甩到第二行。
+     少一个字收回 11px（58→47px）后总宽约 386px，7 项重新排成一行。
+     aria-label 保留完整语义「新建服务器」，不占视觉宽度，只给读屏/提示用。 */
+  /* v7179（用户口径「建服改叫管服；建服入口放到管服内」）：浮条只留一个「管服」，
+     「新建服务器」入口移进管理浮窗头部 —— 建服/编辑/归档/恢复都属于「管服务器」，不该拆成两个按钮。 */
+  if (_rlLv >= 3) _pwItems.push('<span class="lb-pw-btn" style="' + _pwBtn + '" onclick="lbSrvMgrOpen()" aria-label="管服（新建/编辑/归档/恢复）"><i class="mdi mdi-server-network" style="font-size:13px"></i>管服</span>');
   /* v6745（用户口径）：临时监督入口已改为**头部固定入口「回档授权」**（lbArkBkGrantOpen），
      不再挂在本行。下方为原实现留档说明：当年这里按「被授权 + 管理者」才显示。 */
   if (!_pwItems.length) return '';
@@ -16246,6 +16318,76 @@ function lbPwRowBuild(_rlLv) {
   return '<div id="lbPwRow" style="width:90%;max-width:400px;box-sizing:border-box;flex:none;display:flex;align-items:center;gap:2px;padding:6px 12px;border:1px solid #2f2f40;border-radius:8px;background:#1c1c26;box-shadow:0 4px 16px rgba(0,0,0,.5);flex-wrap:wrap">'
     + _pwItems.join(_pwSep) + '</div>';
 }
+/* v7154（用户口径 2026-11-30「就算是换行，行距要拉大，并且要有低可视虚线分隔」）：
+   flex-wrap 折出来的「行」在 DOM 里**没有对应节点**，CSS 也没有 :first-of-line ⇒ 纯 CSS 无法
+   只给行与行之间画线（会给每行都画，含第一行上方）。故渲染后按 offsetTop 分行，每行包进
+   .lb-pw-line（width:100%，行内仍走原 gap:2px），非末行加 padding-bottom + 低可视虚线。
+   · 只有一行 ⇒ 直接返回，DOM 与改造前完全一致（宽屏零回归）
+   · 谁渲染谁复原：重绘时先拆回扁平再重新分行，不产生嵌套累积
+   · appendChild 只搬节点，onclick / aria-label / mdi 图标全部原样保留 */
+function lbPwRowLines(){
+  var row = document.getElementById('lbPwRow');
+  if (!row) return;
+  /* 1) 已分过组 ⇒ 先摊平（重绘 / 重入都安全） */
+  var flat = [];
+  Array.prototype.slice.call(row.childNodes).forEach(function(n){
+    if (n.nodeType === 1 && n.className === 'lb-pw-line'){
+      Array.prototype.slice.call(n.childNodes).forEach(function(c){ flat.push(c); });
+    } else { flat.push(n); }
+  });
+  if (flat.length !== row.childNodes.length){
+    row.innerHTML = '';
+    flat.forEach(function(c){ row.appendChild(c); });
+  }
+  /* 1.5) v7186：**必须先恢复分隔线可见**再做分行判定 —— 上一轮把行首/行尾的分隔线设了
+        display:none，若沿用隐藏状态，它们的 getBoundingClientRect 全为 0，垂直中心判行会
+        把这些 0 高度节点判成独立行（整条浮条会碎成十几行）。 */
+  flat.forEach(function(c){
+    if (c.nodeType === 1 && c.classList && c.classList.contains('lb-pw-sep')) c.style.display = '';
+  });
+  /* 2) 按**垂直中心**分行 —— 不能用 offsetTop 直接比：分隔线只有 11px 高，在 align-items:center
+        下它比同行的按钮低 4px（(20-11)/2），用 top 比会把每条分隔线都当成新行
+        （v7154 首版实测：13 个元素被拆成 13 行、浮条高 331px）。
+        改用 top+height/2：同行中心一致（差 <1px），真换行中心差 ≥ 20px，阈值 8px 安全。 */
+  var kids = Array.prototype.slice.call(row.children);
+  if (kids.length < 2) return;
+  var rows = [], cur = [], lastMid = null;
+  kids.forEach(function(el){
+    var b = el.getBoundingClientRect();
+    var mid = b.top + b.height / 2;
+    if (lastMid !== null && Math.abs(mid - lastMid) > 8){ rows.push(cur); cur = []; }
+    lastMid = mid; cur.push(el);
+  });
+  rows.push(cur);
+  /* 3) 只有一行 ⇒ 不分组，保持改造前结构 */
+  if (rows.length <= 1) return;
+  /* 4) 包行；末行不加虚线（避免浮条底部多一条线） */
+  var frag = document.createDocumentFragment();
+  rows.forEach(function(list, i){
+    /* v7186（用户口径「移动端入口换行时，第一行末尾和第二行起头的分隔线都应该自动隐藏」）：
+       `_pwItems.join(_pwSep)` 让分隔线成为**独立节点** ⇒ flex 换行后它会滞留在上一行末尾
+       （实测 220px：`系统 │ 用户 │ 回档 │` / `更新 │ 插件 │ 规则 │` / `管服`，每行末尾都多一条孤立竖线）。
+       这里把每行的**首、末**分隔线隐藏，只保留「同一行内相邻按钮之间」的线。
+       注意：**必须在分行之后**再做（见 1.5 的恢复逻辑，反过来会让 rect 全 0 而误判行数）。 */
+    if (list.length && list[0].classList && list[0].classList.contains('lb-pw-sep')) list[0].style.display = 'none';
+    if (list.length > 1 && list[list.length - 1].classList && list[list.length - 1].classList.contains('lb-pw-sep')) list[list.length - 1].style.display = 'none';
+    var d = document.createElement('div');
+    d.className = 'lb-pw-line';
+    d.style.cssText = 'display:flex;align-items:center;gap:2px;flex:none;width:100%;box-sizing:border-box'
+      + (i < rows.length - 1 ? ';padding-bottom:7px;border-bottom:1px dashed #2f2f40' : '');
+    list.forEach(function(el){ d.appendChild(el); });
+    frag.appendChild(d);
+  });
+  row.innerHTML = '';
+  row.appendChild(frag);
+}
+/* v7155：窗口尺寸变化时重新分行（手机横竖屏切换 / 拉窗口都要正确）。
+   防抖 150ms；无浮条时 lbPwRowLines 内部立即返回，成本可忽略。 */
+var _lbPwLinesTmr = null;
+window.addEventListener('resize', function(){
+  if (_lbPwLinesTmr) clearTimeout(_lbPwLinesTmr);
+  _lbPwLinesTmr = setTimeout(function(){ try{ lbPwRowLines(); }catch(e){} }, 150);
+});
 function lbOpenRolePicker(){
   var old=document.querySelector('.lb-picker-overlay'); if(old) old.remove();
   var overlay=document.createElement('div'); overlay.className='lb-picker-overlay';
@@ -16260,7 +16402,7 @@ function lbOpenRolePicker(){
   /* v6082（用户口径「附件2个透明度怎么不一样」→「全部全亮」）：本行各入口原先手写了 .4/.55/.6/.8 四档 opacity ⇒ 移除全部 opacity，统一全亮；
      同时加专属 class .lb-rp-head（v6082「该行的入口图标间隔减1」），仅这一行 gap 8→7px，不动共享的 .lb-picker-header。 */
   /* v6757（用户口径）：除「关闭」外的功能入口统一装进一个按钮组框（按钮间短分割线） */
-  var _rpGrp=''+(lbCanServerCtl()?'<button class="lb-tipb lb-picker-close" style="font-size:14px;color:#a78bfa" onclick="lbSrvCtlOpen()" title="服务器控制"><i class="mdi mdi-server-security"></i></button>':'')+(lbRoleLevel()>=2/* v6747（用户口径）：回档授权入口 = **管理者权限**（≥2），并按权限着色：颜色与【服务器控制】同为主题紫 #a78bfa（两者都是管理者权限） */?'<button class="lb-tipb lb-picker-close" style="font-size:14px;color:#a78bfa" onclick="lbArkBkGrantOpen()" title="回档授权"><i class="mdi mdi-account-eye"></i></button>':'')+(lbRoleLevel()>=1?'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbTombHistOpen()" title="墓碑记录"><i class="mdi mdi-grave-stone"></i></button><button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbBorrowHistOpen()" title="租借记录"><i class="mdi mdi-swap-horizontal"></i></button>':'')+'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbNewsEntry()" title="资讯广场"><i class="mdi mdi-newspaper-variant-outline"></i></button>'+'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbOpenAlliancePos()" title="联盟成员位置"><i class="mdi mdi-account-group-outline"></i></button><button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbRoleView(\'keys\')" title="键位配置"><i class="mdi mdi-gamepad-variant"></i></button><button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbOpenConfigModal()" title="自助配置"><i class="mdi mdi-cog"></i></button>'+'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbCfgOpenRules()" title="服务器规则"><i class="mdi mdi-clipboard-text-outline"></i></button>'+'';
+  var _rpGrp=''+(lbCanServerCtl()?'<button class="lb-tipb lb-picker-close" style="font-size:14px;color:#a78bfa" onclick="lbSrvCtlOpen()" title="服务器控制"><i class="mdi mdi-server-security"></i></button>':'')+(lbRoleLevel() >= 3 /* v7156：网络体检（全服巡检 L1~L4）—— 与「服务器控制」同为主题紫的运维类工具；放头部图标组，不占浮条宽度 */ ? '<button class="lb-tipb lb-picker-close" style="font-size:14px;color:#a78bfa" onclick="lbNetChkOpen()" title="网络体检"><i class="mdi mdi-lan-check"></i></button>' : '')+(lbRoleLevel()>=2/* v6747（用户口径）：回档授权入口 = **管理者权限**（≥2），并按权限着色：颜色与【服务器控制】同为主题紫 #a78bfa（两者都是管理者权限） */?'<button class="lb-tipb lb-picker-close" style="font-size:14px;color:#a78bfa" onclick="lbArkBkGrantOpen()" title="回档授权"><i class="mdi mdi-account-eye"></i></button>':'')+(lbRoleLevel()>=1?'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbTombHistOpen()" title="墓碑记录"><i class="mdi mdi-grave-stone"></i></button><button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbBorrowHistOpen()" title="租借记录"><i class="mdi mdi-swap-horizontal"></i></button>':'')+'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbNewsEntry()" title="资讯广场"><i class="mdi mdi-newspaper-variant-outline"></i></button>'+'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbOpenAlliancePos()" title="联盟成员位置"><i class="mdi mdi-account-group-outline"></i></button><button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbRoleView(\'keys\')" title="键位配置"><i class="mdi mdi-gamepad-variant"></i></button><button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbOpenConfigModal()" title="自助配置"><i class="mdi mdi-cog"></i></button>'+'<button class="lb-tipb lb-picker-close" style="font-size:14px" onclick="lbCfgOpenRules()" title="服务器规则"><i class="mdi mdi-clipboard-text-outline"></i></button>'+'';
   html+='<div class="lb-picker-header lb-rp-head"><span class="lb-rp-grp">'+_rpGrp+'</span><span style="flex:1"></span><button class="lb-tipb lb-picker-close" onclick="this.closest(\'.lb-picker-overlay\').remove()" title="关闭"><i class="mdi mdi-close"></i></button></div>';
   html+='<div class="lb-picker-grid" id="lbRoleGrid">';
   var huIcon=(LB_ICON_BY_NAME && LB_ICON_BY_NAME['Human_icon']) || '';
@@ -16334,6 +16476,8 @@ function lbOpenRolePicker(){
   html += _pwRow;
   overlay.innerHTML=html;
   document.body.appendChild(overlay);
+  /* v7154：折行时分行 + 行间低可视虚线（只有一行时函数内部直接返回，不改 DOM） */
+  try{ lbPwRowLines(); }catch(e){}
   try{ lbBeVerLoad(); }catch(e){}
 }
 function lbRolePick(el){
@@ -16357,15 +16501,15 @@ function lbSetCurPid(pid){
 }
 
 // 数据定位（复用 ini 模式）
-var DINO_JSON = (LB_ARCH === 'new') ? (LB_API + '/dino-data/') : 'https://whiterober:%401219Wu1219%40@wiim.whiterober.com/dino-data/';  // 最新生物(JSON) 走 NPM /dino-data/
+var DINO_JSON = LB_API + '/dino-data/';  // 最新生物(JSON) 走后端 /dino-data/（v7100：旧 NAS 带凭据地址已移除）
 
 function switchTab(name){
   var imp=document.getElementById('mainUI'), lat=document.getElementById('latestUI'), set=document.getElementById('settingsUI');
   if(!imp||!lat||!set) return;
   LB._curPage = name;
   var on=(name==='latest'), onSet=(name==='settings');
-  // 2026-08-28：新架构已切割 NAS —— import（ini 导入）Tab 在新架构下始终隐藏（旧架构保留）
-  if(LB_ARCH === 'new' && name === 'import'){ on=true; name='latest'; }
+  // v7100：import（ini 导入）Tab 已随 HA 架构移除，始终不显示
+  if(name==='import'){ on=true; name='latest'; }
   imp.style.display = (name==='import')?'flex':'none';
   lat.style.display = on?'flex':'none';
   set.style.display = onSet?'flex':'none';
@@ -16552,55 +16696,20 @@ function lbResolveIdentity(){
   lbRenderRoleSel();
   return true;
 }
-// 启动时异步获取当前登录 HA 账号的显示名（作为 player），存入 LB.autoPlayer；失败/未登录则留空
+// 启动时异步获取当前登录账号的显示名（作为 player），存入 LB.autoPlayer；未登录则标记需登录
 function lbInitPlayer(){
   return new Promise(function(resolve){
-    // 双架构：新架构（dino.whiterober.ccwu.cc 独立后端）→ 用独立登录（localStorage.dinoAuth），不再连 HA websocket
-    if(LB_ARCH === 'new'){
-      var auth = null;
-      try{ auth = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
-      if(auth && auth.nick){
-        LB.autoPlayer = auth.nick;   // 昵称（匹配 players[].name → eosId）
-        resolve(); return;
-      }
-      LB._needLogin = true;
+    var auth = null;
+    try{ auth = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); }catch(e){}
+    if(auth && auth.nick){
+      LB.autoPlayer = auth.nick;   // 昵称（匹配 players[].name → eosId）
       resolve(); return;
     }
-    try{
-      lbHaTokenRefresh().then(function(token){
-        if(!token){
-          // 无 token（无法自动识别账号）：标记需要登录，显示登录引导
-          LB._needLogin = true;
-          resolve(); return;
-        }
-        LB._tok = token; // 缓存 token 供 lbLoadThemes 等复用（避免重复 lbHaTokenRefresh 再次卡 6s）
-        var proto = (location.protocol === 'https:') ? 'wss://' : 'ws://';
-        var ws;
-        try{ ws = new WebSocket(proto + location.host + '/api/websocket'); }
-        catch(e){ LB._needLogin = true; resolve(); return; }
-        var done = false;
-        var tm = setTimeout(function(){ if(!done){ done = true; try{ ws.close(); }catch(e){} resolve(); } }, 6000);
-        ws.onmessage = function(ev){
-          try{
-            var msg = JSON.parse(ev.data);
-            if(msg.type === 'auth_required'){ ws.send(JSON.stringify({type:'auth', access_token: token})); }
-            else if(msg.type === 'auth_ok'){ ws.send(JSON.stringify({id: 1, type: 'auth/current_user'})); }
-            else if(msg.id === 1 && msg.result && msg.result.name){
-              done = true; clearTimeout(tm);
-              LB.autoPlayer = msg.result.name;
-              try{ ws.close(); }catch(e){}
-              resolve();
-            }
-          }catch(e){}
-        };
-        ws.onerror = function(){ if(!done){ done = true; clearTimeout(tm); try{ ws.close(); }catch(e){} resolve(); } };
-        ws.onclose = function(){ if(!done){ done = true; clearTimeout(tm); resolve(); } };
-      }).catch(function(){ LB._needLogin = true; resolve(); });
-    }catch(e){ LB._needLogin = true; resolve(); }
+    LB._needLogin = true;
+    resolve();
   });
 }
-// 显示登录引导条：无 token 无法自动识别账号时提示用户去 HA 登录（storeToken=true 使 HA 写 localStorage.hassTokens）
-// 未登录时以「游客」身份浏览（忽略 URL ?player= 参数，防止他人数据暴露）
+// 显示登录引导条：未登录时以「游客」身份浏览（忽略 URL ?player= 参数，防止他人数据暴露）
 function lbShowLoginPrompt(){
   var bar = document.getElementById('lbLoginBar');
   if(!bar || !LB._needLogin) return;
@@ -16608,23 +16717,9 @@ function lbShowLoginPrompt(){
   bar.innerHTML = '<span>未检测到登录，以游客身份浏览</span>'
     + '<button onclick="lbGoLogin()" style="margin-left:10px;padding:4px 12px;border-radius:6px;border:none;background:#7c3aed;color:#fff;cursor:pointer;font-size:12px">去登录</button>';
 }
-// 登录：统一走 lbHaTokenRefresh（内部已含 App externalAuth bridge + 浏览器 localStorage + 过期换新）
-// 拿到 token → 刷新页面自动识别账号；拿不到 → App 内轻提示（跳转被禁）/ 浏览器跳转登录页写 token
-// 双架构：新架构 → 弹独立登录表单（/api/login → localStorage.dinoAuth）
-async function lbGoLogin(){
-  if(LB_ARCH === 'new'){ lbOpenLoginModal(); return; }
-  try{
-    var token = await lbHaTokenRefresh();
-    if(token){ location.reload(); return; }
-  }catch(e){}
-  var isApp = (window.externalApp && typeof window.externalApp.getExternalAuth === 'function')
-    || (window.externalAppV2 && typeof window.externalAppV2.postMessage === 'function');
-  if(isApp){ lbToast('请先在 HA App 中登录账号'); return; }
-  try{
-    window.open('/?storeToken=true', '_blank');
-  }catch(e){
-    location.href = '/?storeToken=true';
-  }
+// 登录：弹独立登录表单（/api/login → localStorage.dinoAuth）
+function lbGoLogin(){
+  lbOpenLoginModal();
 }
 // 独立登录表单（新架构）——复用 .lb-picker-overlay 浮窗样式
 function lbOpenLoginModal(){
@@ -17111,7 +17206,7 @@ async function lbRefreshTamedEggs(abbr){
   var bar=document.getElementById('lbProgBar'), txt=document.getElementById('lbProgText');
   function segCol(c){ if(bar && bar.firstChild) bar.firstChild.style.background=c; }
   try{
-    var noToken = (LB_ARCH !== 'new') && !(await lbHaTokenRefresh());
+    var noToken = false;   // v7100：恒走直连后端，webhook 模式已随 HA 架构移除
     if(bar) bar.innerHTML = '<div style="flex:1;border-radius:2px;background:' + LB_PROG_C.idle + ';transition:background .3s"></div>'; // 单段进度
     segCol(LB_PROG_C.tamed);   /* v6147：刷新已放出（洋红） */
     if(txt) txt.textContent = '正在刷新 '+LB.servName(abbr)+'（已放出）…'+(noToken?' [webhook]':'');
@@ -17267,7 +17362,7 @@ function lbSelectedServers(){
   document.querySelectorAll('#lbServers .server-tab.active').forEach(function(el){ arr.push(el.getAttribute('data-abbr')); });
   return arr;
 }
-// 设置页调试信息：诊断 token 获取链路（App bridge → App token → localStorage → 最终 token → 数据源）
+// 设置页调试信息：诊断登录态与数据源（v7100：HA token 链路已删除）
 async function lbShowDebug(){
   var out=document.getElementById('lbDebugOut');
   if(!out) return;
@@ -17278,37 +17373,12 @@ async function lbShowDebug(){
   add('版本', LB_VERSION||'未知');
   // 1. 环境
   var ua=navigator.userAgent||'';
-  var isApp=!!(window.externalApp||window.externalAppV2);
-  add('环境', (ua.indexOf('Android')>=0?'Android':(ua.indexOf('iPhone')>=0||ua.indexOf('iPad')>=0?'iOS':'桌面')) + (isApp?' / HA App webview':' / 非 App（浏览器）'));
-  // 2. App bridge
-  add('externalApp(V1)', window.externalApp?' 存在':' 无');
-  if(window.externalApp){
-    var v1ms=[];
-    try{ for(var k1 in window.externalApp) v1ms.push(k1); }catch(e){}
-    add('  V1方法', v1ms.length?v1ms.join(', '):'(空)');
-  }
-  add('externalAppV2', window.externalAppV2?' 存在':' 无');
-  // 3. App token（回调协议，最长等 6s）
-  var at='', atErr='';
-  try{ at=await lbAppToken(); }catch(e){ atErr=String(e); }
-  if(at) add('App token', ' 已获取 '+at.slice(0,10)+'...');
-  else add('App token', ' '+(atErr||(isApp?'bridge 存在但未返回（原生未回调/超时）':'无 bridge，跳过')));
-  // 4. localStorage
-  var raw=null;
-  try{ raw=localStorage.getItem('hassTokens'); }catch(e){}
-  if(raw){
-    try{
-      var t=JSON.parse(raw); if(Array.isArray(t)) t=t[0]||{};
-      var exp=t.expires?('剩 '+Math.round((Number(t.expires)-Date.now())/1000)+'s'):'无过期字段';
-      add('hassTokens', ' 存在（'+exp+'）');
-    }catch(e){ add('hassTokens', ' 存在但解析失败'); }
-  } else add('hassTokens', ' 无（未在 HA 登录环境打开）');
-  // 5. 最终 token
-  var ft='', ftErr='';
-  try{ ft=await lbHaTokenRefresh(); }catch(e){ ftErr=String(e); }
-  if(ft) add('最终 token', ' '+ft.slice(0,10)+'...');
-  else add('最终 token', ' '+(ftErr||'获取失败'));
-  // 6. 数据源/主题
+  add('环境', (ua.indexOf('Android')>=0?'Android':(ua.indexOf('iPhone')>=0||ua.indexOf('iPad')>=0?'iOS':'桌面')));
+  // 2. 登录态（独立登录，localStorage.dinoAuth）
+  var auth=null;
+  try{ auth=JSON.parse(localStorage.getItem('dinoAuth')||'null'); }catch(e){}
+  add('登录账号', (auth&&auth.user)?(' '+auth.user+(auth.nick?'（'+auth.nick+'）':'')):' 未登录');
+  // 3. 数据源/主题
   add('LB.SERVERS', LB.SERVERS.length+' 台'+(LB.SERVERS.length?'（'+LB.SERVERS.map(function(s){return s.abbr;}).join('/')+'）':''));
   add('缓存', (LB._cache && LB._cache.data && LB._cache.data.recs)?LB._cache.data.recs.length+' 条生物':'无');
   out.textContent=L.join('\n');
@@ -31528,7 +31598,7 @@ async function lbRefreshTamed(btn){
        真正写 DOM 的只有 lbProgRender() 一处（顺序/内容与原实现逐字一致） */
     var txt = { get textContent(){ return LB_PROG.text; }, set textContent(v){ lbProgSay(v); } };
     LB_PROG.sel = sel.slice(); LB_PROG.ac = ''; LB_PROG.t0 = Date.now();
-    var noToken = (LB_ARCH !== 'new') && !(await lbHaTokenRefresh()); // 新架构直连后端，无需 webhook 标记
+    var noToken = false;   // v7100：恒走直连后端，webhook 模式已随 HA 架构移除
     btn.disabled=true;
     /* v6145（用户口径）：刷新期间冻结浮窗内所有操作 —— 刷新按钮置灰、服务器多选区不可点（长按同样失效）。
        注：清单一律在 finally 统一恢复（含蛋阶段），避免中途提前解冻。 */
@@ -31550,7 +31620,6 @@ async function lbRefreshTamed(btn){
     var _ddList = [];
     var _ddPush = function(o){ try{ _ddList.push(o); }catch(e0){} };
     // ===== v629：阶段0 SaveWorld → 等 cryo 落盘 → 先到先加载（仅新架构；旧架构跳过直接原流程）=====
-    if(LB_ARCH === 'new'){
       txt.textContent = '正在保存世界（SaveWorld）…';
       // 0a. 读基线（触发前）：cryo Last-Modified（轻量 HEAD，自带 8s 超时）
       // ④ v1072 修正：savedAt 预读**改为后台不阻塞**——lbGetSavedAt 是「下载完整 tamed.json（数 MB）再取 savedAt 字段」，
@@ -31635,7 +31704,6 @@ async function lbRefreshTamed(btn){
         clearInterval(_hb);
       }
       if(_svDone) txt.textContent = ' 存档完成（'+_svDone+'/'+sel.length+'），开始刷新已放出…';
-    }
     // 2026-08-28 优化：恢复并行刷新——后端已改为每台写独立状态文件 refresh_status_{abbr}.json，
     // 彻底解决单文件 refresh_status.json 并发覆盖根因（之前并行全失败）。并行触发所有服务器
     // （后端线程池 6 并发 RCON），各自等待独立状态文件 + tamed savedAt，总耗时 ≈ 单台而非 4×。
@@ -31688,8 +31756,8 @@ async function lbRefreshTamed(btn){
     //   改为保留浮窗，蛋阶段结束后在下方给出终态摘要（用户可随时点 ✕ 手动关闭）。
     //   （v602 原注释：不再依赖蛋刷新 finally，避免后端 EggProbe 卡住导致浮窗残留——现已由 ✕ 手动关闭兜底）
     // v1071③：阶段0 已完成"本次选中各服"的增量加载并渲染 ⇒ 此处不再做重复的全量增量重载
-    //   （原实现会再跑一次全服 HEAD + 可能二次聚落重建，纯冗余）；未走新架构或未选服时才保留原行为
-    if(LB_ARCH !== 'new' || !sel.length) lbReloadIncremental(); // 增量重载（并行 + 未变化文件复用）
+    //   （原实现会再跑一次全服 HEAD + 可能二次聚落重建，纯冗余）；未选服时才保留原行为
+    if(!sel.length) lbReloadIncremental(); // 增量重载（并行 + 未变化文件复用）
     // v525：选中服务器同步刷新蛋信息（后端 EggProbe 实时刷全图蛋 → 重拉 egg 数据）
     // v542：EggProbe 必须延迟——同服 ArkTamedDinos 导出 tamed.json 期间并发 EggProbe RCON 会竞争游戏存档，
     // 打断导出导致 tamed.json 只生成部分数据（Ext 实测 150/557）→ 前端重载后放出生物骤减 → 小聚落消失
@@ -31787,7 +31855,7 @@ function lbUpdateDataTime(){
 var LB_STALE_DAYS = 7;
 var LB_STALE_INFO = null;
 /* v6769（用户实测「刷新所有数据后右上角刷新图标还是紫色，直到刷新页面才恢复」）：
-   根因 —— 新架构（LB_ARCH==='new'）下 lbRefreshTamed 不再调 lbReloadIncremental()，
+   根因 —— lbRefreshTamed 阶段0 已做增量加载，不再调 lbReloadIncremental()，
    数据只在刷新**前**（阶段0）加载过 ⇒ data._lm[服].tamed 还是旧的 Last-Modified；
    而 lbDataStaleCheck 的判据正是它 ⇒ 刚刷完仍判「超 7 天」⇒ 图标继续紫。
    这里在刷新收尾对本次选中各服重取一次 tamed 的 Last-Modified 写回内存，再复查陈旧状态。 */
@@ -31994,11 +32062,10 @@ function lbIconFilterStyle(url, cat){
   var c = (LB_ICON_CAT && LB_ICON_CAT[url]) || cat || 'biology';
   return (lbAntiPreset(url,c)==='dark') ? ' style="filter:invert(1)"' : '';
 }
-// WebP 缩略图映射（新架构省流：icons2 URL → 96px WebP 缩略图，30KB→4KB；旧架构保持源图）
+// WebP 缩略图映射（省流：icons2 URL → 96px WebP 缩略图，30KB→4KB）
 // 映射与缩略图随 CF Pages 部署（本地增量脚本生成后打包部署）
 function lbLoadThumbMap(){
   if(window.__thumbMap) return Promise.resolve(window.__thumbMap);
-  if(LB_ARCH !== 'new'){ window.__thumbMap = {}; return Promise.resolve(window.__thumbMap); }
   // v1251（用户要求）：弱网/504 下 webp_map.json 单次失败即静默降级为空 → 全部图标回退 img 域原图
   //   ⇒ 图标 URL 与资源包索引（thumbs/…）完全不匹配 ⇒ 预取打出 ~706 条无效逐张请求（实测 3-5 分钟）
   //   现改为：失败重试 2 次（600/1200ms 递增退避）；仍失败则置空 + 打标 LB._thumbMapFail（预取链路据此跳过图标逐张下载）
@@ -33981,6 +34048,21 @@ function lbPubFacAdd(abbr, f){
 //   · 查询参数：'t:<type>' 走 /api/worldprobe_scan；'c:<全类名>'（可 'A|B' 多类）走 /api/worldprobe_class
 var LB_WP_MS = 10000;   // 刷新 CD（用户约束 2026-09-30）
 var LB_WP_SRV = ['Isl','Sco','Cen','Abe','Ext','Ast','Rag','Val','Los','Gen'];   // 候选图（10 图，插件已全量部署）
+/* v7176（根因）：上面那个常量是硬编码的 10 台，新建服不会自动进来。
+   改成**从 LB.SERVERS 动态派生**（取有 map 且非 Bob 的服）—— 与注册表同一事实源；
+   拿不到数据时回到上面的常量兜底。所有使用处改调本函数。 */
+function lbWpSrvList(){
+  try{
+    var out = [];
+    (LB.SERVERS || []).forEach(function(x){
+      if (!x || !x.abbr || !x.map) return;
+      if (x.abbr === 'Bob') return;          /* Club ARK 无地图点位数据 */
+      if (out.indexOf(x.abbr) < 0) out.push(x.abbr);
+    });
+    if (out.length) return out;
+  }catch(e){}
+  return LB_WP_SRV.slice();
+}
 var LB_WP_LAST = 0;     // 上次刷新时刻（全局 CD）
 var LB_WP_RT = [
   ['方尖碑', "Obelisk", '302896517dc4', 't:obelisk', 5],
@@ -34058,8 +34140,8 @@ function lbWpQuery(q, el){
   if(String(q).indexOf('x:') === 0){ setSub('待支持'); el.title = nm + ' | 数据源待插件支持（WorldProbe 插件尚未提供该类型）'; return; }   // v4716（用户口径）：温泉占位行（保险分支）
   setSub('查询中…');
   var url, payload;
-  if(q.indexOf('c:') === 0){ url = base + '/api/worldprobe_class'; payload = {cls: q.slice(2), servers: LB_WP_SRV.join(',')}; }
-  else { url = base + '/api/worldprobe_scan'; payload = {type: q.slice(2), servers: LB_WP_SRV.join(','), limit: 20}; }
+  if(q.indexOf('c:') === 0){ url = base + '/api/worldprobe_class'; payload = {cls: q.slice(2), servers: lbWpSrvList().join(',')}; }
+  else { url = base + '/api/worldprobe_scan'; payload = {type: q.slice(2), servers: lbWpSrvList().join(','), limit: 20}; }
   fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)})
     .then(function(r){ return r.json(); })
     .then(function(j){
@@ -34291,7 +34373,7 @@ function lbNoteApplyNow(){
 function lbNotesLoad(abbrs){
   if(LB_NOTES_LOADING) return LB_NOTES_LOADING;
   LB_NOTES = LB_NOTES || {};
-  var list = (abbrs && abbrs.length) ? abbrs : LB_WP_SRV.slice();
+  var list = (abbrs && abbrs.length) ? abbrs : lbWpSrvList();
   LB_NOTES_LOADING = Promise.all(list.map(function(ab){
     var base = DINO_JSON + ab + '_notes.json';
     return lbFetchDataJson(base, base + '.gz?cb=' + Date.now()).then(function(j){
@@ -34633,7 +34715,7 @@ function lbFacPosOpen(kind, key, cell){
   }
   var plan = lbFacPosPlan(key);
   var fail0 = (!live && cache && cache.fail) ? cache.fail.slice() : [];
-  var targets = fail0.length ? fail0 : LB_WP_SRV.slice();
+  var targets = fail0.length ? fail0 : lbWpSrvList();
   var dots = (!live && cache) ? cache.dots : {}; var trunc = (!live && cache) ? cache.trunc : {};
   var skip = (!live && cache) ? (cache.skip || {}) : {};
   var fail = []; var doneN = 0;
@@ -34680,7 +34762,7 @@ function lbFacPosRender(name, dots, trunc, fail, skip, kind, totals){
   skip = skip || {}; totals = totals || {};
   if(kind === 'obelisk'){ try{ dots = lbObsTermMerge(dots); }catch(eOT){} }   // v4852（用户口径）：方尖碑地图叠加静态「召唤台」点位
   var meta = [], pages = [];
-  LB_WP_SRV.forEach(function(ab){
+  lbWpSrvList().forEach(function(ab){
     var arr = dots[ab]; if(!arr || !arr.length) return;
     if(kind === 'outpost'){ arr = arr.filter(function(d){ return String(d[4] || '').indexOf('MissionType_LC_Outpost') >= 0; }); if(!arr.length) return; }
     var _mi0 = LB_MAP_INFO[ab];   // v4865（用户口径）：海/陆分页——Gen 有海图时同服点位跨 z=oceanZ 必须拆两页（否则整页共用 arr[0].z 的底图，海点会被画到陆图）
@@ -35949,116 +36031,6 @@ function lbRecordRecent(cls){
   }catch(e){}
 }
 
-// 读取 HA 前端 token（页面部署在 HA /local/ 同域时可用；HA 前端登录后存于 localStorage.hassTokens）
-function lbHaToken(){
-  try{
-    var t = localStorage.getItem('hassTokens');
-    if(!t) return null;
-    var parsed = JSON.parse(t);
-    // 兼容两种格式：数组 [{access_token}]（旧）与对象 {access_token}（新）
-    if(Array.isArray(parsed) && parsed.length && parsed[0] && parsed[0].access_token) return parsed[0].access_token;
-    if(parsed && parsed.access_token) return parsed.access_token;
-    return null;
-  }catch(e){ return null; }
-}
-// 手机 HA Companion App：通过官方 externalAuth bridge 获取 token（回调协议，非 Promise）
-// V1: window.externalApp.getExternalAuth('{"callback":"externalAuthSetToken","force":false}') → 原生调 window.externalAuthSetToken(true, authJson)
-// V2: window.externalAppV2.postMessage({type:'getExternalAuth', payload:{callback,force}}) → 同上回调
-function lbAppToken(){
-  return new Promise(function(resolve){
-    // 关键：iframe 内（self!==top）bridge 消息必然被 V2 origin 校验丢弃（!isMainFrame），
-    // 直接返回 null 跳过，避免白等 6s 超时（App 内 Lovelace iframe 场景 12s 无提示空窗的根因）
-    try{ if(window.self !== window.top) return resolve(null); }catch(e){}
-    try{
-      var hasV1 = window.externalApp && typeof window.externalApp.getExternalAuth === 'function';
-      var hasV2 = window.externalAppV2 && typeof window.externalAppV2.postMessage === 'function';
-      if(!hasV1 && !hasV2) return resolve(null);
-      // 安装回调：原生通过它返回 token（auth 可能是 JSON 字符串或对象）
-      window.externalAuthSetToken = function(ok, auth){
-        var t = null;
-        if(ok && auth){
-          if(typeof auth === 'string'){ try{ t = JSON.parse(auth); }catch(e){ t = null; } }
-          else t = auth;
-          resolve((t && t.access_token) || null);
-        } else {
-          resolve(null);
-        }
-        clearTimeout(lbAppToken._tm);
-      };
-      var cb = 'externalAuthSetToken';
-      if(hasV2){
-        window.externalAppV2.postMessage(JSON.stringify({ type:'getExternalAuth', payload:{ callback:cb, force:false } }));
-      } else {
-        window.externalApp.getExternalAuth(JSON.stringify({ callback:cb, force:false }));
-      }
-      // 超时兜底（原生无响应 → 继续 fallback）
-      lbAppToken._tm = setTimeout(function(){ resolve(null); }, 6000);
-    }catch(e){ resolve(null); }
-  });
-}
-// 同源 iframe 读取父框架 token：页面若嵌入 Lovelace iframe（与顶层同源），
-// 顶层 HA 前端在 App 内能通过 externalAuth 拿到 token（存在 window.hassConnection → {auth, conn}），
-// 同源 iframe 可直接访问 window.parent.hassConnection 读取 auth.accessToken
-// 作用域：仅本页被 iframe 嵌入时尝试；直接顶层打开时 window.parent===window 自动跳过
-function lbParentToken(){
-  return new Promise(function(resolve){
-    try{
-      var p = window.parent;
-      if(!p || p === window || !p.hassConnection || typeof p.hassConnection.then !== 'function'){
-        return resolve(null);
-      }
-      var done = false;
-      var tm = setTimeout(function(){ if(!done){ done = true; resolve(null); } }, 5000);
-      p.hassConnection.then(function(conn){
-        if(done) return;
-        done = true; clearTimeout(tm);
-        var auth = conn && conn.auth;
-        var t = (auth && auth.accessToken) || (auth && auth.data && auth.data.access_token) || null;
-        resolve(t || null);
-      }).catch(function(){
-        if(done) return;
-        done = true; clearTimeout(tm);
-        resolve(null);
-      });
-    }catch(e){ resolve(null); }
-  });
-}
-// 获取有效 HA token：手机 App 走 externalAuth bridge；iframe 嵌入读父框架 token；浏览器读 localStorage（access_token 过期则用 refresh_token 换新并写回）
-async function lbHaTokenRefresh(){
-  try{
-    var appTok = await lbAppToken();
-    if(appTok) return appTok;
-  }catch(e){}
-  try{
-    var parentTok = await lbParentToken();
-    if(parentTok) return parentTok;
-  }catch(e){}
-  try{
-    var raw = localStorage.getItem('hassTokens');
-    if(!raw) return null;
-    var t = JSON.parse(raw);
-    if(Array.isArray(t)){ t = t[0] || null; }
-    if(!t || !t.access_token) return null;
-    // 未过期直接返回（提前 60s 刷新）
-    if(!t.expires || Date.now() < (Number(t.expires) - 60000)) return t.access_token;
-    if(!t.refresh_token) return null;
-    var form = new URLSearchParams();
-    form.set('grant_type', 'refresh_token');
-    form.set('refresh_token', t.refresh_token);
-    if(t.clientId) form.set('client_id', t.clientId);
-    var res = await fetch('/auth/token', { method: 'POST', body: form });
-    if(!res.ok) return null;
-    var nt = await res.json();
-    if(!nt.access_token) return null;
-    t.access_token = nt.access_token;
-    t.token_type = nt.token_type || 'Bearer';
-    if(nt.refresh_token) t.refresh_token = nt.refresh_token;
-    t.expires_in = nt.expires_in || 1800;
-    t.expires = Date.now() + (nt.expires_in || 1800) * 1000;
-    localStorage.setItem('hassTokens', JSON.stringify(t));
-    return t.access_token;
-  }catch(e){ return null; }
-}
 // 读取 tamed.json 当前 savedAt（触发前基线 / 轮询确认用）
 async function lbGetSavedAt(abbr){
   try{
@@ -36101,10 +36073,8 @@ function lbParseStatusFile(text){
 // 独立文件保证多台并行时互不覆盖——单文件并发覆盖是之前并行全失败的根因）
 async function lbWaitStatusFile(abbr, oldTs){
   var deadline = Date.now() + 15000;
-  // 新架构：独立文件路径；旧架构：单文件（兼容）
-  var sfPath = (LB_ARCH === 'new')
-    ? (LB_STATUS + '/refresh_status_' + abbr + '.json?cb=' + Date.now())
-    : (LB_STATUS + '/refresh_status.json?cb=' + Date.now());
+  // v7100：统一走独立文件路径
+  var sfPath = LB_STATUS + '/refresh_status_' + abbr + '.json?cb=' + Date.now();
   while(Date.now() < deadline){
     await new Promise(function(r){ setTimeout(r, 300); }); // 2026-08-28 提速：800ms→300ms，后端 RCON 已修复快返回，减少前端等待
     try{
@@ -36126,10 +36096,8 @@ async function lbWaitStatusFile(abbr, oldTs){
 // 读取静态状态文件当前值（触发前基线 ts 用）
 async function lbGetStatusFile(abbr){
   try{
-    // 新架构：独立文件路径；旧架构：单文件（兼容）
-    var sfPath = (LB_ARCH === 'new')
-      ? (LB_STATUS + '/refresh_status_' + abbr + '.json?cb=' + Date.now())
-      : (LB_STATUS + '/refresh_status.json?cb=' + Date.now());
+    // v7100：统一走独立文件路径
+    var sfPath = LB_STATUS + '/refresh_status_' + abbr + '.json?cb=' + Date.now();
     var sf = await fetch(sfPath, { cache: 'no-store' });
     if(sf.ok){
       var obj = lbParseStatusFile(await sf.text());
@@ -36139,10 +36107,8 @@ async function lbGetStatusFile(abbr){
   }catch(e){}
   return null;
 }
-// 触发：优先调 HA script.refresh_tamed（发事件）→ AppDaemon RCON；无 token（手机 App）走免认证 webhook
-// 2026-08-28 修复：新架构（LB_ARCH==='new'）完全脱离 HA，无 HA token → 直接走 webhook 接口（后端无需认证）；fetch 加 AbortController 超时防永久卡
+// v7100：直连后端免认证 webhook（无需 token）；HA script/AppDaemon 链路已删除
 async function lbTrigger(abbr){
-  if(LB_ARCH === 'new'){
     // 新架构：直接走免认证 webhook（data.whiterober.ccwu.cc/api/webhook/refresh_tamed，无需 token）
     try{
       var baseTs = await lbGetStatusFile(abbr);
@@ -36159,94 +36125,90 @@ async function lbTrigger(abbr){
       // 静态文件超时/无结果 → 仍按触发成功返回，交给 savedAt 兜底确认
       return {ok:true, server:abbr, webhook:true};
     }catch(e){ return {ok:false, server:abbr, error:String(e)}; }
-  }
-  var token = await lbHaTokenRefresh();
-  if(!token){
-    // 无 token（手机 App / 未登录浏览器）：走免认证 webhook → 事件 refresh_tamed_request → AppDaemon RCON
-    try{
-      // 触发前记录静态状态文件基线 ts（时效判断：只接受本次触发后的新结果）
-      var baseTs = await lbGetStatusFile(abbr);
-      var hw = await fetch(LB_API + '/api/webhook/refresh_tamed?server=' + encodeURIComponent(abbr) + '&username=' + encodeURIComponent((typeof lbSrvCtlUser === 'function' ? lbSrvCtlUser() : '')), { method: 'POST' });
-      if(!hw.ok) return {ok:false, server:abbr, error:'webhook HTTP '+hw.status};
-      // 轮询免认证静态状态文件（AppDaemon 写入）：精确判断 ok/cooldown/error
-      var st = await lbWaitStatusFile(abbr, baseTs);
-      if(st.cooldown) return {ok:true, server:abbr, cooldown:true, webhook:true};
-      if(st.ok) return {ok:true, server:abbr, webhook:true};
-      // 静态文件超时/无结果 → 仍按触发成功返回，交给 savedAt 兜底确认
-      return {ok:true, server:abbr, webhook:true};
-    }catch(e){ return {ok:false, server:abbr, error:String(e)}; }
-  }
-  try{
-    // 触发前记录 sensor 基线 ts（时效判断：只接受本次触发后的新结果）
-    var baseTs = null;
-    try{
-      var b = await fetch(LB_API + '/api/states/sensor.refresh_tamed_status', { headers: { 'Authorization': 'Bearer ' + token } });
-      if(b.ok){
-        var bj = await b.json();
-        var ba = bj.attributes || {};
-        if(ba.server === abbr) baseTs = ba.ts;
-      }
-    }catch(e){}
-    var res = await fetch(LB.SVC_REFRESH, {
-      method:'POST',
-      headers:{'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
-      body: JSON.stringify({server: abbr})
-    });
-    if(!res.ok) return {ok:false, server:abbr, error:'HTTP '+res.status};
-    // 轮询 AppDaemon 写入的 RCON 结果（含 cooldown），最长 15s；只接受 ts 变化的本次结果
-    var deadline = Date.now() + 15000;
-    while(Date.now() < deadline){
-      await new Promise(function(r){ setTimeout(r, 800); });
-      var st;
-      try{
-        st = await fetch(LB_API + '/api/states/sensor.refresh_tamed_status', { headers: { 'Authorization': 'Bearer ' + token } });
-        if(st.ok){
-          var obj = await st.json();
-          var attrs = obj.attributes || {};
-          if(attrs.server === abbr && attrs.ts !== baseTs){
-            if(attrs.cooldown) return {ok:true, server:abbr, cooldown:true};
-            if(attrs.ok) return {ok:true, server:abbr};
-            return {ok:false, server:abbr, error: attrs.error || 'RCON failed'};
-          }
-        }
-      }catch(e){}
-    }
-    // 超时未获取到本次状态 → 按成功让 savedAt 轮询确认兜底
-    return {ok:true, server:abbr};
-  }catch(e){
-    return {ok:false, server:abbr, error:String(e)};
-  }
 }
-// 从 HA API 读取服务器主题（名称/图标直接用 apps.yaml server_themes → sensor.asa_server_themes 属性），失败回退硬编码
-// 2026-08-28 修复：新架构（LB_ARCH==='new'）直连后端免认证 /api/themes（data.whiterober.ccwu.cc，无需 token）；旧架构保留 HA sensor API
+// v7100：服务器主题直连后端 /api/themes（内置 SERVER_THEMES，无需 token）
+// v7100：服务器清单统一从后端 /api/servers 取（唯一事实源 = srv_registry.json）；失败回落 /api/themes
 function lbLoadThemes(){
   return new Promise(function(resolve){
-    var fetchUrl = (LB_ARCH === 'new')
-      ? fetch(LB_API + '/api/themes', { method: 'GET' })
-      : new Promise(function(res){
-          var tokenPromise = LB._tok ? Promise.resolve(LB._tok) : lbHaTokenRefresh();
-          tokenPromise.then(function(token){
-            if(!token){ res(Promise.resolve({ok:false})); return; }
-            res(fetch(LB_API + '/api/states/sensor.asa_server_themes', { headers: { 'Authorization': 'Bearer ' + token } }));
-          }, function(){ res(Promise.resolve({ok:false})); });
+    function fromServers(){
+      return fetch(LB_API + '/api/servers', { method: 'GET' })
+        .then(function(r){ if(!r.ok) throw 0; return r.json(); })
+        .then(function(s){
+          if(!s || !s.ok || !((s.servers || []).length)) throw 0;
+          return s.servers.map(function(x){
+            /* v7165：保留 `map` —— 新建向导的地图 TAB 靠它从真实注册表
+               反查「这个地图已有哪台服在用」⇒ 复用那台的 MDI 图标，
+               新建第 12 台后它的地图也会自动带上专属图标，不用改常量。 */
+            /* v7176：再保留 `mdi`（主题里的 MDI 图标名）—— 下方会合并进 LB_SERVER_MDI，
+               解掉「新建服图标降级成通用 mdi-map」的问题。 */
+            /* v7177：再保留 `color` —— 客户端要把它合并进 ARKBK_SRV_COLOR（跨服路径/在线色），
+               否则新建服配色恒回落 #c4b5fd。 */
+            return { abbr: x.abbr, name: x.name || x.abbr, icon: x.icon || '',
+                     map: x.map || '', mdi: x.mdi || '', color: x.color || '' };
+          });
         });
-    fetchUrl.then(function(r){ if(!r.ok) throw 0; return r.json(); })
-    .then(function(s){
-      // 新架构 /api/themes 返回 {ok, server_themes:{}}；旧架构 sensor 返回 {attributes:{server_themes:{}}}
-      var th = (s && s.server_themes) ? s.server_themes : ((s && s.attributes && s.attributes.server_themes) ? s.attributes.server_themes : null);
-      if(!th) throw 0;
-      var arr = [];
-      Object.keys(th).forEach(function(k){
-        var v = th[k] || {};
-        arr.push({ abbr: k, name: v.name || k, icon: v.emoji || '' });
-      });
-      if(arr.length){
-        LB.SERVERS = arr;
-        // 链上 API 成功 → 自动更新内置兑底缓存（下次无 HA 环境时用最新数据）
-        try{ localStorage.setItem('lbServerCache', JSON.stringify(arr)); }catch(e){}
-        resolve(true);
-      }
-      else resolve(false);
+    }
+    function fromThemes(){
+      return fetch(LB_API + '/api/themes', { method: 'GET' })
+        .then(function(r){ if(!r.ok) throw 0; return r.json(); })
+        .then(function(s){
+          var th = (s && s.server_themes) ? s.server_themes : null;
+          if(!th) throw 0;
+          var arr = [];
+          Object.keys(th).forEach(function(k){
+            var v = th[k] || {};
+            arr.push({ abbr: k, name: v.name || k, icon: v.emoji || '' });
+          });
+          return arr;
+        });
+    }
+    fromServers().catch(fromThemes).then(function(arr){
+      if(!arr || !arr.length) return resolve(false);
+      /* v7182（用户报障「服务器排列的顺序不对」）：服务器展示顺序**必须**是
+         `LB_FALLBACK_SERVERS` 的定义顺序（= 地图/开服顺序、也是端口递增顺序），
+         不能是后端的字母序 —— 否则会出现「后端可达=字母序、后端不可达=定义序」两套顺序。
+         这里前端再排一次做双保险（后端已修，但后端回滚/换源时也不会退化）。
+         不在兜底常量里的新服（如以后新建的 TEST）按字母序追加到末尾。 */
+      try{
+        if (typeof LB_FALLBACK_SERVERS !== 'undefined' && LB_FALLBACK_SERVERS && LB_FALLBACK_SERVERS.length){
+          var _ord = {}, _oi = 0;
+          LB_FALLBACK_SERVERS.forEach(function(x){ if (x && x.abbr){ _ord[x.abbr] = _oi; _oi++; } });
+          arr.sort(function(a, b){
+            var _a = (a && a.abbr) || '', _b = (b && b.abbr) || '';
+            var _ia = (_a in _ord) ? _ord[_a] : 9999;
+            var _ib = (_b in _ord) ? _ord[_b] : 9999;
+            if (_ia !== _ib) return _ia - _ib;
+            return _a < _b ? -1 : (_a > _b ? 1 : 0);
+          });
+        }
+      }catch(e){}
+      LB.SERVERS = arr;
+      /* v7176：LB_SERVER_MDI 是硬编码 11 台的映射表，新建服查不到就会降级成通用图标。
+         这里把后端下发的 mdi 合并进去 ⇒ 以后新增任何服都自动有图标（与清单同一事实源）。
+         v7177（根因，用户报障「前端的地图图标全不见了」）：后端下发的是**裸图标名**
+         （`mdi:island` 剥掉前缀 → `island`），而这张表的值必须是带 `mdi-` 的 CSS 类名。
+         原来直接赋值把 `mdi-island` 覆盖成 `island` ⇒ `::before content = none`（图标全空白）。
+         统一走 lbMdiClass() 规范化。 */
+      try{
+        if (typeof LB_SERVER_MDI === 'object' && LB_SERVER_MDI){
+          arr.forEach(function(x){
+            if (x && x.abbr && x.mdi) LB_SERVER_MDI[x.abbr] = lbMdiClass(x.mdi);
+          });
+        }
+      }catch(e){}
+      /* v7177：主题色合并（后端 /api/servers 的 color 字段，light 优先）。
+         只**新增**不覆盖 —— 现有 11 台的 ARKBK_SRV_COLOR 是 v6646 手工调过的
+         （把过于接近的配色拉开了），不能被 light_color 盖回去。 */
+      try{
+        if (typeof ARKBK_SRV_COLOR === 'object' && ARKBK_SRV_COLOR){
+          arr.forEach(function(x){
+            if (x && x.abbr && x.color && !ARKBK_SRV_COLOR[x.abbr]) ARKBK_SRV_COLOR[x.abbr] = x.color;
+          });
+        }
+      }catch(e){}
+      // 拉取成功 → 刷新本地快照（后端不可达时用最近快照兜底）
+      try{ localStorage.setItem('lbServerCache', JSON.stringify(arr)); }catch(e){}
+      resolve(true);
     }).catch(function(){ resolve(false); });
   });
 }
@@ -48520,7 +48482,13 @@ function lbKmWrite(aid, col, nn){
   var m = lbKeymapProf().map;
   var empty = !nn || ((!nn.k || !nn.k.length) && !(nn.alt && nn.alt.length) && !nn.mode && !nn.chord);
   var dev = (col === 'pad') ? lbKmPadDevId() : '';
-  if (!empty && dev && lbKmPadHasSpecial(nn)){
+  /* v7144（用户口径「找到同构键位不同手柄可以设定不同功能的方法」）：
+     存储层早有 map[aid].padDev[dev]，但此前**只有「无语义位」的键**（触控板/陀螺仪/握把键）才会创建设备层
+     ⇒ 同构键（如摇杆按下 stick_l_press ↔ l3）永远写共享层，无法按手柄分开。
+     现加入「该动作在本设备**已存在**独立条目」作为写设备层的条件：
+     一旦用户显式开启「仅本手柄」（lbKmToggleDevOnly），后续改动就持续落在设备层，不再被强行并回共享层。 */
+  var _devOwned = !!(dev && m[aid] && m[aid].padDev && m[aid].padDev[dev] !== undefined);
+  if (!empty && dev && (lbKmPadHasSpecial(nn) || _devOwned)){
     if (!m[aid]) m[aid] = {};
     if (!m[aid].padDev) m[aid].padDev = {};
     m[aid].padDev[dev] = lbKmRecNorm(nn);
@@ -48547,6 +48515,37 @@ function lbKmWrite(aid, col, nn){
   }
   // v5388：入库前把设备键名规范成基准键（lbKmStoreKey），使改动能跨设备自动映射
   m[aid][col] = lbKmRecNorm(nn);
+}
+/* ===== v7144（用户口径「找到同构键位不同手柄可以设定不同功能的方法」）：显式「仅本手柄」开关 =====
+   存储复用已有的 map[aid].padDev[dev]，不新增字段：
+     · 开启 ⇒ 把当前生效值复制进 padDev[当前设备]，之后在该页改键只影响本手柄
+     · 关闭 ⇒ 删除 padDev[当前设备]，回到所有手柄共用同一份
+   读取侧 lbKmEffRaw() 本来就优先 padDev，无需改动。 */
+function lbKmDevOnlyOn(aid){
+  var dev = lbKmPadDevId(); if (!dev) return false;
+  var r = lbKeymapProf().map[aid];
+  return !!(r && r.padDev && r.padDev[dev] !== undefined);
+}
+function lbKmToggleDevOnly(aid, ev){
+  if (ev && ev.stopPropagation) { try { ev.stopPropagation(); } catch (e0) {} }
+  var dev = lbKmPadDevId();
+  if (!dev){ try { lbToast('键鼠页不需要「仅本手柄」'); } catch (e1) {} return; }
+  var prof = lbKeymapProf(), m = prof.map;
+  if (lbKmDevOnlyOn(aid)){
+    delete m[aid].padDev[dev];
+    if (!Object.keys(m[aid].padDev).length) delete m[aid].padDev;
+    if (m[aid].pad === undefined && m[aid].kbm === undefined && m[aid].padDev === undefined) delete m[aid];
+    try { lbToast('已改回「所有手柄共用」'); } catch (e2) {}
+  } else {
+    var cur = lbKmEffRaw(aid, 'pad');
+    if (!m[aid]) m[aid] = {};
+    if (!m[aid].padDev) m[aid].padDev = {};
+    m[aid].padDev[dev] = cur !== undefined ? lbKmRecNorm(lbKmN(cur)) : { k:[], mode:'', chord:'' };
+    try { lbToast('已设为「仅本手柄」，在此页改键不会影响其他手柄'); } catch (e3) {}
+  }
+  try { lbKeymapSave(); } catch (e4) {}
+  try { lbKeymapRender(); } catch (e5) {}
+  try { lbKmsimRefresh(); } catch (e6) {}
 }
 /* v6829：签名改为**逐组**产出 —— 每组一条「键集合 + 该组方式/组合键」
      （组合键 + 主键算同一个单元；每个备选键各自一个单元） */
@@ -49989,8 +49988,19 @@ function lbKeymapRowHtml(a, conf){
   // v5426（用户口径「未改过的键位 就不应该有删除按钮」）：右侧图标严格只在 e.isCustom 时出现
   var _noteH = e.note ? ('<div class="lb-km-note">' + escapeHtml(e.note) + '</div>') : '';
   var _showDot = _cusRow;
+  /* v7144：pad 列（且非键鼠）显示「仅本手柄」开关 —— 同构键按设备独立配置的入口 */
+  var _devOnlyH = '';
+  try {
+    if (col === 'pad' && lbKmPadDevId()){
+      var _own = lbKmDevOnlyOn(a.id);
+      _devOnlyH = '<button class="lb-km-devon' + (_own ? ' on' : '') + '"'
+        + ' onclick="lbKmToggleDevOnly(\'' + a.id + '\',event)"'
+        + ' title="' + (_own ? '当前：仅本手柄独立。点击改回所有手柄共用' : '当前：所有手柄共用。点击设为仅本手柄独立') + '">'
+        + (_own ? '仅本手柄' : '共用') + '</button>';
+    }
+  } catch (eDO) {}
   return '<tr class="' + cls + '" data-aid="' + a.id + '">'
-    + '<td class="lb-km-act">' + lbKmActName(a) + lbKmToggleIconHtml(a) + (bad ? '<b class="lb-km-bang" title="同键冲突">!</b>' : '') + _noteH + '</td>'
+    + '<td class="lb-km-act">' + lbKmActName(a) + lbKmToggleIconHtml(a) + _devOnlyH + (bad ? '<b class="lb-km-bang" title="同键冲突">!</b>' : '') + _noteH + '</td>'
     + '<td class="lb-km-c">' + lbKeymapCellHtml(a.id, e, conf) + '</td>'
     + '<td class="lb-km-dotc">' + (_showDot ? lbKeymapDot(a.id) : '') + '</td>'
     + '</tr>';
@@ -54232,7 +54242,7 @@ async function lbWildSearch(btn){
     var progEl = document.getElementById('lbWildProgWrap');
     if(progEl) progEl.style.display='block';
     var bar=document.getElementById('lbWildProgBar'), txt=document.getElementById('lbWildProgText'), legend=document.getElementById('lbWildProgLegend');
-    var noToken = (LB_ARCH !== 'new') && !(await lbHaTokenRefresh()); // 新架构直连后端，无需 webhook 标记
+    var noToken = false;   // v7100：恒走直连后端，webhook 模式已随 HA 架构移除
     btn.disabled = true;
     // v325：执行期隐藏确认按钮（只留进度条，不再置灰显示）；v418：分布地图按钮同步隐藏（进度条出现时不干扰）
     btn.style.display = 'none';
@@ -54329,9 +54339,8 @@ async function lbWildSearch(btn){
   }
 }
 // 触发（对齐 lbTrigger）：优先 HA script.search_wild_dinos → AppDaemon RCON WildDinos；无 token 走免认证 webhook
-// 2026-08-28 修复：新架构（LB_ARCH==='new'）完全脱离 HA，无 HA token → 直接走 webhook 接口（后端无需认证）；fetch 加 AbortController 超时防永久卡
+// v7100：直连后端免认证 webhook，fetch 加 AbortController 超时防永久挂起
 async function lbWildTrigger(abbr, species){
-  if(LB_ARCH === 'new'){
     // 新架构：直接走免认证 webhook（data.whiterober.ccwu.cc/api/webhook/search_wild，无需 token）
     try{
       var baseTs = await lbGetWildStatusFile(abbr);
@@ -54348,55 +54357,6 @@ async function lbWildTrigger(abbr, species){
       // 状态超时/无结果：直接跳过该服（不再乐观等文件 30s；2026-08-12 用户确认，服务器重启时快速跳过）
       return {ok:false, server:abbr, error: st.error || 'timeout', webhook:true};
     }catch(e){ return {ok:false, server:abbr, error:String(e)}; }
-  }
-  var token = await lbHaTokenRefresh();
-  if(!token){
-    try{
-      var baseTs = await lbGetWildStatusFile(abbr);
-      var hw = await fetch(LB_API + '/api/webhook/search_wild?server=' + encodeURIComponent(abbr) + '&species=' + encodeURIComponent(species), { method: 'POST' });
-      if(!hw.ok) return {ok:false, server:abbr, error:'webhook HTTP '+hw.status};
-      var st = await lbWaitWildStatusFile(abbr, baseTs);
-      if(st.cooldown) return {ok:true, server:abbr, cooldown:true, webhook:true};
-      if(st.ok) return {ok:true, server:abbr, webhook:true};
-      // 状态超时/无结果：直接跳过该服（不再乐观等文件 30s；2026-08-12 用户确认，服务器重启时快速跳过）
-      return {ok:false, server:abbr, error: st.error || 'timeout', webhook:true};
-    }catch(e){ return {ok:false, server:abbr, error:String(e)}; }
-  }
-  try{
-    var baseTs = null;
-    try{
-      var b = await fetch(LB_API + '/api/states/sensor.search_wild_status', { headers: { 'Authorization': 'Bearer ' + token } });
-      if(b.ok){
-        var bj = await b.json();
-        var ba = bj.attributes || {};
-        if(ba.server === abbr) baseTs = ba.ts;
-      }
-    }catch(e){}
-    var res = await fetch(LB.SVC_WILD, {
-      method:'POST',
-      headers:{'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
-      body: JSON.stringify({server: abbr, species: species})
-    });
-    if(!res.ok) return {ok:false, server:abbr, error:'HTTP '+res.status};
-    var deadline = Date.now() + 15000;
-    while(Date.now() < deadline){
-      await new Promise(function(r){ setTimeout(r, 300); }); // 2026-08-28 提速：800ms→300ms（对齐 tamed）
-      var st;
-      try{
-        st = await fetch(LB_API + '/api/states/sensor.search_wild_status', { headers: { 'Authorization': 'Bearer ' + token } });
-        if(st.ok){
-          var obj = await st.json();
-          var attrs = obj.attributes || {};
-          if(attrs.server === abbr && attrs.ts !== baseTs){
-            if(attrs.cooldown) return {ok:true, server:abbr, cooldown:true};
-            if(attrs.ok) return {ok:true, server:abbr};
-            return {ok:false, server:abbr, error: attrs.error || 'RCON failed'};
-          }
-        }
-      }catch(e){}
-    }
-    return {ok:false, server:abbr, error:'timeout'};
-  }catch(e){ return {ok:false, server:abbr, error:String(e)}; }
 }
 // 读野生文件当前 savedAt（触发前基线 / 轮询确认用）
 async function lbGetWildSavedAt(abbr, species){
@@ -54416,13 +54376,11 @@ async function lbWaitWild(abbr, species, oldMarker){
   }
   return false;
 }
-// 免认证模式：读野生状态文件基线（/local/asa-data/wild_status.json；新架构读独立文件 wild_status_{abbr}.json）
+// 免认证模式：读野生状态文件基线（后端写独立文件 wild_status_{abbr}.json）
 // 2026-08-28 优化：独立文件（对齐 refresh_status_{abbr}）——并行搜索时单文件会被并发覆盖，各自轮询自己文件才安全
 async function lbGetWildStatusFile(abbr){
   try{
-    var sfPath = (LB_ARCH === 'new')
-      ? (LB_STATUS + '/wild_status_' + abbr + '.json?cb=' + Date.now())
-      : (LB_STATUS + '/wild_status.json?cb=' + Date.now());
+    var sfPath = LB_STATUS + '/wild_status_' + abbr + '.json?cb=' + Date.now();  // v7100：统一走独立文件路径
     var sf = await fetch(sfPath, { cache: 'no-store' });
     if(sf.ok){
       var obj = lbParseStatusFile(await sf.text());
@@ -54436,10 +54394,8 @@ async function lbGetWildStatusFile(abbr){
 // v498：等待放宽到 60s（对齐后端 search_wild 60s 超时）
 async function lbWaitWildStatusFile(abbr, oldTs){
   var deadline = Date.now() + 60000;
-  // 新架构：独立文件路径；旧架构：单文件（兼容）
-  var sfPath = (LB_ARCH === 'new')
-    ? (LB_STATUS + '/wild_status_' + abbr + '.json?cb=' + Date.now())
-    : (LB_STATUS + '/wild_status.json?cb=' + Date.now());
+  // v7100：统一走独立文件路径
+  var sfPath = LB_STATUS + '/wild_status_' + abbr + '.json?cb=' + Date.now();
   while(Date.now() < deadline){
     await new Promise(function(r){ setTimeout(r, 300); }); // 2026-08-28 提速：800ms→300ms（对齐 tamed）
     try{
@@ -54535,11 +54491,22 @@ async function lbTrackClick(){
     if(tbtn){ tbtn.disabled = false; tbtn.style.opacity = ''; }
   }
 }
-// v349：单龙实时查询（被驯服检测用）——script.get_dino → RCON ArkGetDino → sensor.get_dino_status 轮询回读
+// v7100：状态缓存轮询（新路径 /api/mem_status/* 优先；后端未升级时自动回落旧路径，保证任一部署顺序都不破功能）
+var LB_MEM_STATUS_NEW = true;
+async function lbFetchMemStatus(name){
+  if(LB_MEM_STATUS_NEW){
+    try{
+      var r = await fetch(LB_API + '/api/mem_status/' + name, { cache: 'no-store' });
+      if(r.status !== 404) return r;
+    }catch(e){ /* 网络异常也走回落，交由调用方处理 */ }
+    LB_MEM_STATUS_NEW = false;   // 只探测一次，之后直接走旧路径
+  }
+  return fetch(LB_API + '/api/states/sensor.' + name, { cache: 'no-store' });
+}
+// v349：单龙实时查询（被驯服检测用）——直接 POST /api/get_dino 同步取结果（无轮询）
 // 返回 {found, tribeId}；tribeId>0 = 已驯服；found=false = 龙不在（死亡/未加载/被收球）
-// 2026-08-28 修复：新架构（LB_ARCH==='new'）直连后端免认证 /api/get_dino + sensor.get_dino_status（无需 token）；旧架构保留 HA token 链路
+// v7100：直连后端免认证 /api/get_dino + /api/mem_status/get_dino_status（无需 token）
 async function lbQueryDinoStatus(server, dinoId, timeoutMs){
-  if(LB_ARCH === 'new'){
     var parts = String(dinoId).split('_');
     var d1 = parts[0] || '', d2 = parts[1] || '';
     if(!d1 || !d2) return null;
@@ -54558,40 +54525,6 @@ async function lbQueryDinoStatus(server, dinoId, timeoutMs){
       }
       return null;
     }catch(e){ return null; }
-  }
-  var token = await lbHaTokenRefresh();
-  if(!token) return null;
-  var parts = String(dinoId).split('_');
-  var d1 = parts[0] || '', d2 = parts[1] || '';
-  if(!d1 || !d2) return null;
-  try{
-    var baseTs = null;
-    try{
-      var b = await fetch(LB_API + '/api/states/sensor.get_dino_status', { headers: { 'Authorization': 'Bearer ' + token } });
-      if(b.ok){ var bj = await b.json(); var ba = bj.attributes || {}; if(ba.server === server) baseTs = ba.ts; }
-    }catch(e){}
-    var res = await fetch(LB.SVC_GET_DINO, {
-      method:'POST',
-      headers:{'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
-      body: JSON.stringify({server: server, dino1: d1, dino2: d2})
-    });
-    if(!res.ok) return null;
-    var deadline = Date.now() + (timeoutMs || 4000);
-    while(Date.now() < deadline){
-      await new Promise(function(r){ setTimeout(r, 700); });
-      try{
-        var st = await fetch(LB_API + '/api/states/sensor.get_dino_status', { headers: { 'Authorization': 'Bearer ' + token } });
-        if(st.ok){
-          var obj = await st.json();
-          var attrs = obj.attributes || {};
-          if(attrs.server === server && attrs.ts !== baseTs){
-            return { found: !!attrs.found, tribeId: (attrs.tribeId!==undefined && attrs.tribeId!==null) ? Number(attrs.tribeId) : null, ok: !!attrs.ok };
-          }
-        }
-      }catch(e){}
-    }
-    return null;
-  }catch(e){ return null; }
 }
 // 逐服查玩家位置：用 script.player_pos（EOSID），返回 {server,x,y,z} 或 null
 // v339：单服玩家位置查询（供 lbFindPlayerPos 复用：先查上次服 → 并行查其余）
@@ -54599,11 +54532,9 @@ async function lbQueryDinoStatus(server, dinoId, timeoutMs){
 // 并行查多服时互不覆盖（单 sensor/单文件并发覆盖曾导致误判"找不到玩家"）
 async function lbQueryPlayerPos(abbr, token, eos){
   // 2026-08-28 修复：新架构直连免认证 /api/player_pos（token='new' 占位）+ 免认证独立状态文件轮询；旧架构保留 HA token 链路
-  var isNew = (LB_ARCH === 'new');
   try{
     var baseTs = null;
     try{
-      if(isNew){
         // 新架构：读独立状态文件基线（后端写 player_pos_status_{abbr}.json）
         var sf = await fetch(LB_STATUS + '/player_pos_status_' + abbr + '.json?cb=' + Date.now(), { cache: 'no-store' });
         if(sf.ok){
@@ -54611,18 +54542,14 @@ async function lbQueryPlayerPos(abbr, token, eos){
           var _a = (_o && _o.attributes) || {};
           if(_a.server === abbr) baseTs = _a.ts || null;
         }
-      } else {
-        var b = await fetch(LB_API + '/api/states/sensor.player_pos_status', { headers: { 'Authorization': 'Bearer ' + token } });
-        if(b.ok){ var bj = await b.json(); var ba = bj.attributes || {}; if(ba.server === abbr) baseTs = ba.ts; }
-      }
     }catch(e){}
     var ac = new AbortController();
     var _t = setTimeout(function(){ try{ ac.abort(); }catch(e){} }, 15000);
     var res;
     try{
-      res = await fetch(LB_API + (isNew ? '/api/player_pos' : LB.SVC_PLAYER_POS), {
+      res = await fetch(LB_API + '/api/player_pos', {
         method:'POST', signal: ac.signal,
-        headers: isNew ? {'Content-Type':'application/json'} : {'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
+        headers: {'Content-Type':'application/json'},
         body: JSON.stringify({server: abbr, player: eos || LB.playerEos})
       });
     }catch(e){ return null; }
@@ -54632,9 +54559,7 @@ async function lbQueryPlayerPos(abbr, token, eos){
     // 玩家下线时串行查 10 服不再拖到 30s（原 700ms×3s/服 → 150ms×1.2s/服），快速判定"不在线"停止追踪
     var deadline = Date.now() + 4000; // v322+fix 原 1.2s；v531 后端 player_pos 异步化（RCON 后台线程执行），轮询窗口加长到 4s 等 RCON 写完状态文件
     var _sawFound = false;   // v6861：本服见过 found=true（玩家确实在该服，只是坐标暂不可用）
-    var sfPath = isNew
-      ? (LB_STATUS + '/player_pos_status_' + abbr + '.json?cb=' + Date.now())
-      : (LB_API + '/api/states/sensor.player_pos_status');
+    var sfPath = (LB_STATUS + '/player_pos_status_' + abbr + '.json?cb=' + Date.now())
     while(Date.now() < deadline){
       await new Promise(function(r){ setTimeout(r, 150); });
       try{
@@ -54681,7 +54606,7 @@ async function lbFindPlayerPos(){
 }
 async function lbFindPlayerPosInner(){
   // 2026-08-28 修复：新架构直连免认证 /api/player_pos（无需 token）；旧架构保留 HA token
-  var token = (LB_ARCH === 'new') ? 'new' : await lbHaTokenRefresh();
+  var token = 'new';   // v7100：恒走直连后端
   if(!token) return null;
   var total = 0;
   for(var i=0;i<LB.SERVERS.length;i++){ if(LB.SERVERS[i].abbr!=='Bob') total++; }
@@ -54746,8 +54671,7 @@ async function lbNearestWild(pos, excludeId){
 // 调用 script.track_dino 并轮询 sensor.track_dino_status 确认成功
 // 2026-08-28 修复：新架构直连免认证 /api/track_dino + sensor.track_dino_status（无需 token）；旧架构保留 HA token 链路
 async function lbTrackDino(server, dino, requireFound, timeoutMs, wantDetail){ // v335：timeoutMs 可选——死亡检测轮询用 3s，主动操作默认 12s；v780：wantDetail=true → 返回 {ok,found} 原始位（轮询区分未加载/死亡）
-  var isNew = (LB_ARCH === 'new');
-  var token = isNew ? 'new' : await lbHaTokenRefresh();
+  var token = 'new';  // v7100：恒走直连后端
   if(!token) return false;
   // v304：兼容 dinoId1/dinoId2（_breedCands 包装的 rec）与 id1/id2（_wildCache 原始）
   var _id1 = (dino.dinoId1 !== undefined && dino.dinoId1 !== null) ? dino.dinoId1 : dino.id1;
@@ -54762,16 +54686,16 @@ async function lbTrackDino(server, dino, requireFound, timeoutMs, wantDetail){ /
   try{
     var baseTs = null;
     try{
-      var b = await fetch(LB_API + '/api/states/sensor.track_dino_status', { headers: isNew ? {} : { 'Authorization': 'Bearer ' + token } });
+      var b = await lbFetchMemStatus('track_dino_status');
       if(b.ok){ var bj = await b.json(); var ba = bj.attributes || {}; if(ba.server === server) baseTs = ba.ts; }
     }catch(e){}
     var ac = new AbortController();
     var _t = setTimeout(function(){ try{ ac.abort(); }catch(e){} }, 20000);
     var res;
     try{
-      res = await fetch(LB_API + (isNew ? '/api/track_dino' : LB.SVC_TRACK), {
+      res = await fetch(LB_API + '/api/track_dino', {
         method:'POST', signal: ac.signal,
-        headers: isNew ? {'Content-Type':'application/json'} : {'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
+        headers: {'Content-Type':'application/json'},
         body: JSON.stringify({server: server, player: LB.playerEos, dino1: String(_id1), dino2: String(_id2)})
       });
     }catch(e){ return wantDetail ? null : false; }
@@ -54781,7 +54705,7 @@ async function lbTrackDino(server, dino, requireFound, timeoutMs, wantDetail){ /
     while(Date.now() < deadline){
       await new Promise(function(r){ setTimeout(r, 300); }); // 2026-08-28 提速：700ms→300ms（对齐 tamed/wild，追踪确认更快，死亡检测 3s 内多查几次）
       try{
-        var st = await fetch(LB_API + '/api/states/sensor.track_dino_status', { headers: isNew ? {} : { 'Authorization': 'Bearer ' + token } });
+        var st = await lbFetchMemStatus('track_dino_status');
         if(st.ok){
           var obj = await st.json();
           var attrs = obj.attributes || {};
@@ -54820,30 +54744,17 @@ async function lbTrackStop(silent){
     // v774：停止后若分布地图开着 → 整体重渲染（移除线路 SVG/序号；恢复普通点位可点，默认最高点选中）
     if(LB._wildDistOpen){ try{ lbWildDistMap(); }catch(e){} }
     if(st.tracking && st.server && st.player){
-      // 2026-08-28 修复：新架构直连免认证 /api/stop_track_dino（无需 token）；旧架构保留 HA token
-      if(LB_ARCH === 'new'){
-        try{
-          var ac = new AbortController();
-          var _t = setTimeout(function(){ try{ ac.abort(); }catch(e){} }, 10000);
-          await fetch(LB_API + '/api/stop_track_dino', {
-            method:'POST', signal: ac.signal,
-            headers:{'Content-Type':'application/json'},
-            body: JSON.stringify({server: st.server, player: st.player})
-          }).catch(function(){});
-          clearTimeout(_t);
-        }catch(e){}
-      } else {
-        var token = await lbHaTokenRefresh();
-        if(token){
-          try{
-            await fetch(LB.SVC_STOP_TRACK, {
-              method:'POST',
-              headers:{'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
-              body: JSON.stringify({server: st.server, player: st.player})
-            });
-          }catch(e){}
-        }
-      }
+      // v7100：直连后端免认证 /api/stop_track_dino（无需 token）
+      try{
+        var ac = new AbortController();
+        var _t = setTimeout(function(){ try{ ac.abort(); }catch(e){} }, 10000);
+        await fetch(LB_API + '/api/stop_track_dino', {
+          method:'POST', signal: ac.signal,
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({server: st.server, player: st.player})
+        }).catch(function(){});
+        clearTimeout(_t);
+      }catch(e){}
     }
     if(!silent) lbToast('已停止追踪');
     lbRenderBreedBar();
@@ -54918,13 +54829,12 @@ async function lbTrackWildFrom(server, idx, ev, dinoData){
 // v809：蛋/静态坐标目标打点——POST /api/track_location → 后端 RCON TrackLocation <player> <x> <y> <z>
 // 蛋非龙（TrackDino 查不到 found=0）但有静态坐标 → 直接按坐标打点；清除复用 /api/stop_track_dino（StopTrackDino 同命令）
 async function lbTrackLoc(server, x, y, z){
-  var isNew = (LB_ARCH === 'new');
-  var token = isNew ? 'new' : await lbHaTokenRefresh();
+  var token = 'new';  // v7100：恒走直连后端
   if(!token) return false;
   try{
     var baseTs = null;
     try{
-      var b = await fetch(LB_API + '/api/states/sensor.track_dino_status', { headers: isNew ? {} : { 'Authorization': 'Bearer ' + token } });
+      var b = await lbFetchMemStatus('track_dino_status');
       if(b.ok){ var bj = await b.json(); var ba = bj.attributes || {}; if(ba.server === server) baseTs = ba.ts; }
     }catch(e){}
     var ac = new AbortController();
@@ -54933,7 +54843,7 @@ async function lbTrackLoc(server, x, y, z){
     try{
       res = await fetch(LB_API + '/api/track_location', {
         method:'POST', signal: ac.signal,
-        headers: isNew ? {'Content-Type':'application/json'} : {'Authorization':'Bearer '+token, 'Content-Type':'application/json'},
+        headers: {'Content-Type':'application/json'},
         body: JSON.stringify({server: server, player: LB.playerEos, x: String(Math.round(Number(x)||0)), y: String(Math.round(Number(y)||0)), z: String(Math.round(Number(z)||0))})
       });
     }catch(e){ return false; }
@@ -54943,7 +54853,7 @@ async function lbTrackLoc(server, x, y, z){
     while(Date.now() < deadline){
       await new Promise(function(r){ setTimeout(r, 300); });
       try{
-        var st = await fetch(LB_API + '/api/states/sensor.track_dino_status', { headers: isNew ? {} : { 'Authorization': 'Bearer ' + token } });
+        var st = await lbFetchMemStatus('track_dino_status');
         if(st.ok){
           var obj = await st.json();
           var attrs = obj.attributes || {};
@@ -55037,7 +54947,7 @@ async function lbHandleTrackLost(st, reason){
   // 单服（st.server）快速查优先（玩家追踪中应在该服），查不到（下线/传服）再全服兜底+重试
   var pos = null;
   if(st.server){
-    try{ pos = await lbQueryPlayerPos(st.server, (LB_ARCH==='new') ? 'new' : null, LB.playerEos || st.player); }catch(e){ pos = null; }
+    try{ pos = await lbQueryPlayerPos(st.server, 'new', LB.playerEos || st.player); }catch(e){ pos = null; }
     if(pos){ lbDiag('LOST pos 单服查到 srv='+pos.server); LB._posTs = Date.now(); } // v781 埋点
   }
   if(!pos){
@@ -57894,7 +57804,7 @@ async function lbAllianceServerMap(abbr, alliId, alliName){
   var ov = document.getElementById('lbBreedOverlay');
   var body = document.getElementById('lbBreedOverlayBody');
   if(!ov || !body) return;
-  var token = (LB_ARCH === 'new') ? 'new' : await lbHaTokenRefresh();
+  var token = 'new';   // v7100：恒走直连后端
   if(!token){ lbToast('未登录'); return; }
   LB._alliCancel = false;
   var online = LB._onlineByServer || {};
@@ -58073,7 +57983,7 @@ async function lbAllianceGo(alliId, alliName){
   var ov = document.getElementById('lbBreedOverlay');
   var body = document.getElementById('lbBreedOverlayBody');
   if(!ov || !body) return;
-  var token = (LB_ARCH === 'new') ? 'new' : await lbHaTokenRefresh();
+  var token = 'new';   // v7100：恒走直连后端
   if(!token){ lbToast('未登录'); return; }
   // v532：复用在线列表，只查在线成员（lbOpenAlliancePos 已拉取）
   var online = await lbLoadOnline(false);
@@ -58095,7 +58005,7 @@ async function lbAllianceMemberPos(abbr, pid, name){
   var ov = document.getElementById('lbBreedOverlay');
   var body = document.getElementById('lbBreedOverlayBody');
   if(!ov || !body) return;
-  var token = (LB_ARCH === 'new') ? 'new' : await lbHaTokenRefresh();
+  var token = 'new';   // v7100：恒走直连后端
   if(!token){ lbToast('未登录'); return; }
   body.innerHTML = '<div onclick="event.stopPropagation()" style="display:flex;align-items:center;justify-content:center;min-height:52vh;text-align:center" id="lbAlliProg"><span class="lb-spin"></span></div>';
   ov.style.display = 'block';
@@ -68677,7 +68587,12 @@ function lbKmsimDraw(){
 }
 function lbKmsimPanelHide(){
   var p = document.getElementById('lbKmsimPanel');
-  if (p) { p.className = 'lb-kmsim-panel'; p.innerHTML = ''; }
+  if (p) {
+    p.className = 'lb-kmsim-panel';
+    p.innerHTML = '';
+    // v7144：清掉避让定位的内联样式，避免下次显示沿用旧位置
+    p.style.left = ''; p.style.right = ''; p.style.top = ''; p.style.bottom = ''; p.style.visibility = '';
+  }
 }
 /* ===== v7101（用户口径「标签不要互相遮挡 也不允许挡住实体键」）=====
    三处保障：
@@ -68883,6 +68798,46 @@ function lbKmsimPanelShow(key){
   });
   p.innerHTML = h;
   p.className = 'lb-kmsim-panel show';
+  /* v7144（用户口径「模拟视图的列表弹出位置要动态避开实体键位置」）：
+     原先 CSS 写死 right:10px;top:10px ⇒ 恒停右上角，会盖住右侧热区（右摇杆/触控板/背键）。
+     改为按**该热区的实际矩形**换边停靠：
+       · 热区在容器右半 ⇒ 面板停左侧；热区在左半 ⇒ 面板停右侧
+       · 垂直方向对齐热区中心，并 clamp 在容器可视范围内
+     只写内联样式，CSS 的默认值作为兜底保留。 */
+  try {
+    var _stage = p.parentNode;
+    var _host = document.getElementById('lbKmsimCanvas');
+    var _hs = null;
+    if (_host){
+      var _sem = ph ? ph.sem : '';
+      if (_sem) _hs = _host.querySelector('.lb-kmsim-hs[data-sem="' + _sem + '"]');
+      if (!_hs) _hs = _host.querySelector('.lb-kmsim-hs[data-k="' + key + '"]');
+    }
+    if (_hs && _stage){
+      var _hr = _hs.getBoundingClientRect(), _br = _stage.getBoundingClientRect();
+      if (_br.width > 60 && _br.height > 60){
+        p.style.visibility = 'hidden';      // 先量真实尺寸再定位置，避免闪动
+        p.style.left = 'auto'; p.style.right = 'auto'; p.style.top = '10px'; p.style.bottom = 'auto';
+        var _pw = p.getBoundingClientRect().width || Math.min(300, _br.width * 0.36);
+        var _ph = p.getBoundingClientRect().height || 180;
+        var _hx = (_hr.left + _hr.width / 2) - _br.left;
+        var _hy = (_hr.top + _hr.height / 2) - _br.top;
+        var _gap = 12;
+        if (_hx >= _br.width / 2){
+          p.style.left = _gap + 'px'; p.style.right = 'auto';           // 热区偏右 ⇒ 停左
+        } else {
+          p.style.right = _gap + 'px'; p.style.left = 'auto';           // 热区偏左 ⇒ 停右
+        }
+        var _top = _hy - _ph / 2;
+        var _max = _br.height - _ph - _gap;
+        if (_max < _gap) _max = _gap;
+        if (_top < _gap) _top = _gap;
+        if (_top > _max) _top = _max;
+        p.style.top = Math.round(_top) + 'px';
+        p.style.visibility = '';
+      }
+    }
+  } catch (ePos) { try { p.style.visibility = ''; } catch (ePos2) {} }
   Array.prototype.slice.call(p.querySelectorAll('.lb-kmsim-row[data-i]')).forEach(function(r){
     r.onclick = function(ev){
       ev.stopPropagation();
@@ -68905,3 +68860,1898 @@ function lbKmsimClose(){
 document.addEventListener('keydown', function(e){
   if (e.key === 'Escape') { try { lbKmsimClose(); } catch (e2) {} }
 });
+
+/* ===== v7151（S4）：新建服务器向导 =====
+   入口：工具行「新建服」（仅主宰者）。
+   4 步：① 基本信息 → ② 端口与参数 → ③ 来源 + 预演 → ④ 执行结果。
+   后端：POST /api/servers/plan（预演，不写盘）、POST /api/servers/create（confirm='CREATE'）。
+   安全：本轮仅 register 模式（copy/cache 属 S3）；写操作走后端权限 + confirm 双重校验。 */
+var LB_SRVADD = null;
+var LB_SRVADD_MAPS = [
+  ['TheIsland_WP', '孤岛'], ['ScorchedEarth_WP', '焦土'], ['TheCenter_WP', '核心岛'],
+  ['Aberration_WP', '畸变'], ['Extinction_WP', '灭绝'], ['Astraeos_WP', '星耀'],
+  ['Ragnarok_WP', '仙境'], ['Valguero_WP', '瓦尔盖罗'], ['BobsMissions_WP', '俱乐部'],
+  ['LostColony_WP', '失落之地'], ['Genesis_WP', '创世']
+];
+var LB_SRVADD_FLAGS = ['-usestore', '-BackupTransferPlayerDatas', '-noundermeshchecking',
+  '-noundermeshkilling', '-ignoredupeditems', '-NoBattlEye', '-NoTransferFromFiltering'];
+var LB_SRVADD_SA_FLAGS = ['-NoBattlEye', '-RCONEnabled', '-NoTransferFromFiltering'];
+/* v7165：基座固定注入的 flag（后端 `_SRV_ARGV_BASE_FLAGS` 同款）—— 前端选了也会被忽略，
+   所以单独灰显标注「始终生效」，不再伪装成可切换的胶囊。 */
+var LB_SRVADD_BASE_FLAGS = ['-NoBattlEye', '-RCONEnabled', '-NoTransferFromFiltering'];
+/* v7165：`GET /api/servers/flag_stats` 的结果缓存（{total, base, flags:{}, suggested:[]}） */
+var LB_SRVADD_FLAGSTATS = null;
+
+/* ===== v7177（用户口径「换成用内置的 AI 直接推出 mdi 图标和主题色」）=====
+   复用项目**现成**的 AI 设施（配置里填的 DeepSeek token），不新建连接：
+     `lbAiCfgGet()` / `lbAiNormModel()` / `lbAiParseJson()` / `lbAiErrText()` / `LB_AI_BASE`
+   参考实现见「粑粑笔记」的 `lbBbNotesAiGen()`。
+   为什么要给 AI 一份候选清单：LLM 会编出不存在的 MDI 名（如 mdi:volcano-eruption），
+   而图标字体匹配不到时 `::before content` 就是 `none`（等于空白）。
+   清单里的名字在 `lbSrvAddStyleSanitize()` 里再用 `lbMdiExists()` 实测一遍，双保险。 */
+var LB_SRVADD_MDI_POOL = [
+  'mdi:island', 'mdi:volcano', 'mdi:orbit', 'mdi:radioactive', 'mdi:meteor',
+  'mdi:star-four-points', 'mdi:lighthouse-on', 'mdi:forest', 'mdi:castle', 'mdi:dna',
+  'mdi:party-popper', 'mdi:map', 'mdi:water', 'mdi:waves', 'mdi:snowflake',
+  'mdi:fire', 'mdi:leaf', 'mdi:pine-tree', 'mdi:terrain', 'mdi:cactus',
+  'mdi:weather-sunny', 'mdi:weather-night', 'mdi:skull', 'mdi:sword',
+  'mdi:paw', 'mdi:earth', 'mdi:rocket-launch', 'mdi:space-station',
+  'mdi:city', 'mdi:home-group', 'mdi:tent', 'mdi:treasure-chest',
+  'mdi:diamond-stone', 'mdi:cube-outline', 'mdi:flask', 'mdi:beach', 'mdi:palm-tree',
+  'mdi:flower', 'mdi:bug', 'mdi:fish', 'mdi:bird', 'mdi:horse',
+  'mdi:turtle', 'mdi:spider', 'mdi:ghost', 'mdi:alien', 'mdi:robot',
+  'mdi:crown', 'mdi:shield', 'mdi:map-marker', 'mdi:compass', 'mdi:image-filter-hdr',
+  'mdi:lightning-bolt', 'mdi:crystal-ball', 'mdi:snowman'
+];
+var LB_SRVADD_STYLE_SYS = '你是 ARK: Survival Ascended（方舟生存进化）服务器外观设计师。'
+  + '玩家会给出一个游戏地图代号（形如 Xxx_WP），你要为它挑选一个贴切的 MDI 图标、'
+  + '一个 emoji、以及一套协调的主题色。只输出 JSON，不解释、不加代码块标记。'
+  + '颜色必须是标准 #RRGGBB 十六进制；light_color 必须比 primary_color 亮（深色背景上可读），'
+  + 'dark_color 必须比 primary_color 暗，三者同一色系。';
+/* 当前 AI 请求状态（busy 用于防重入；err 用于把失败原因显示在界面上） */
+var LB_SRVADD_AI = { busy: false, err: '', reason: '', at: 0, forMap: '' };
+var LB_SRVADD_AI_TM = null;
+
+function lbHexOk(s){ return /^#[0-9A-Fa-f]{6}$/.test(String(s || '').trim()); }
+
+/* ratio > 0 混白（变亮），< 0 混黑（变暗）。后端 `_srv_hex_mix` 同一算法，两边结果一致。 */
+function lbHexMix(h, ratio){
+  h = String(h || '').trim();
+  if (!lbHexOk(h)) return '#607D8B';
+  var r = Math.abs(Number(ratio) || 0);
+  var t = (Number(ratio) || 0) >= 0 ? 255 : 0;
+  var o = [];
+  for (var i = 1; i <= 5; i += 2){
+    var x = parseInt(h.substr(i, 2), 16);
+    o.push(('0' + Math.round(x + (t - x) * r).toString(16)).slice(-2).toUpperCase());
+  }
+  return '#' + o.join('');
+}
+
+/* 运行时验证「这个 MDI 图标真的存在」——挂一个隐藏 <i>，读 ::before 的 content。
+   不存在时 content 为 "none"（这就是 v7177 图标全空白的同一判据）。 */
+function lbMdiExists(cls){
+  var c = lbMdiClass(cls);
+  if (!c) return false;
+  try{
+    var i = document.createElement('i');
+    i.className = 'mdi ' + c;
+    i.style.cssText = 'position:absolute;left:-9999px;top:0;font-size:16px';
+    document.body.appendChild(i);
+    var cs = getComputedStyle(i, '::before');
+    var ok = !!(cs && cs.content && cs.content !== 'none' && cs.content !== 'normal' && cs.content !== '""');
+    if (i.parentNode) i.parentNode.removeChild(i);
+    return ok;
+  }catch(e){ return false; }
+}
+
+/* AI 返回 → 可信的 style（图标实测存在、颜色格式合法、缺色按主色派生） */
+function lbSrvAddStyleSanitize(d){
+  if (!d || typeof d !== 'object') return null;
+  var mdi = lbMdiClass(d.mdi || d.icon || '');
+  if (!mdi || !lbMdiExists(mdi)) mdi = 'mdi-map';   // AI 编了不存在的名字 → 兜底
+  var pc0 = String(d.primary_color || d.primaryColor || '').trim().toUpperCase();
+  var pc = lbHexOk(pc0) ? pc0 : '#607D8B';
+  var lc0 = String(d.light_color || d.lightColor || '').trim().toUpperCase();
+  var dc0 = String(d.dark_color || d.darkColor || '').trim().toUpperCase();
+  return {
+    mdi: 'mdi:' + mdi.slice(4),
+    emoji: String(d.emoji || '').trim().slice(0, 8),
+    primary_color: pc,
+    light_color: lbHexOk(lc0) ? lc0 : lbHexMix(pc, 0.30),
+    dark_color: lbHexOk(dc0) ? dc0 : lbHexMix(pc, -0.20),
+    reason: String(d.reason || '').slice(0, 40)
+  };
+}
+
+function lbSrvAddAiStyleSoon(){
+  if (!LB_SRVADD) return;
+  if (LB_SRVADD_AI_TM){ clearTimeout(LB_SRVADD_AI_TM); LB_SRVADD_AI_TM = null; }
+  LB_SRVADD_AI_TM = setTimeout(function(){
+    LB_SRVADD_AI_TM = null;
+    lbSrvAddAiStyle(0);
+  }, 700);
+}
+
+/* force=1 强制重推（点「重推」）；force=0 时同地图已有结果就不再调（省 token） */
+function lbSrvAddAiStyle(force){
+  if (!LB_SRVADD) return;
+  var f = LB_SRVADD.form;
+  var map = String(f.map || '').trim();
+  if (!map || !LB_SRVADD_MAP_RE.test(map)) return;     // 地图代号没填完整不推
+  if (LB_SRVADD_AI.busy) return;
+  if (!force && f.style && LB_SRVADD_AI.forMap === map) return;
+  var cfg = null;
+  try { cfg = lbAiCfgGet(); } catch(e0){}
+  if (!cfg || !cfg.token){
+    LB_SRVADD_AI.err = '未配置 AI token';
+    lbSrvAddStyleRefresh();
+    try { if (typeof lbToast === 'function') lbToast('请先在「⚙ 配置」里填大肥鱼 token'); } catch(e1){}
+    return;
+  }
+  LB_SRVADD_AI.busy = true;
+  LB_SRVADD_AI.err = '';
+  LB_SRVADD_AI.forMap = map;
+  lbSrvAddStyleRefresh();
+  var usr = '地图代号：' + map + '\n'
+    + '服务器缩写：' + String(f.abbr || '') + '\n'
+    + '中文名：' + String(f.name || '') + '\n\n'
+    + '请为这台服务器设计外观。\n'
+    + '【输出要求】严格输出 JSON：\n'
+    + '{"mdi":"mdi:xxx","emoji":"X","primary_color":"#RRGGBB","light_color":"#RRGGBB","dark_color":"#RRGGBB","reason":"一句话理由"}\n'
+    + '1) mdi 必须从下面清单里选**一个**，必须带 mdi: 前缀，不许自创：'
+    + LB_SRVADD_MDI_POOL.join(' / ') + '\n'
+    + '2) emoji 选一个最贴合地图的（1 个字符）\n'
+    + '3) light_color 比主色亮、dark_color 比主色暗，三者同色系\n'
+    + '4) reason 用中文，不超过 20 字\n'
+    + '5) 不要输出代码块标记，不要输出任何解释';
+  fetch(String(cfg.base || LB_AI_BASE).replace(/\/+$/, '') + '/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + cfg.token },
+    body: JSON.stringify({
+      model: lbAiNormModel(cfg.model),
+      messages: [{ role: 'system', content: LB_SRVADD_STYLE_SYS },
+                 { role: 'user', content: usr }],
+      temperature: 0.6, max_tokens: 500,
+      thinking: { type: 'disabled' },
+      response_format: { type: 'json_object' }
+    })
+  }).then(function(r){ return r.text().then(function(t){ return { s: r.status, t: t }; }); })
+    .then(function(x){
+      LB_SRVADD_AI.busy = false;
+      if (x.s !== 200){
+        LB_SRVADD_AI.err = 'AI 接口失败：' + (lbAiErrText(x.s) || x.s);
+        lbSrvAddStyleRefresh();
+        return;
+      }
+      var j = null; try { j = JSON.parse(x.t); } catch(eJ){}
+      var ch = (j && j.choices && j.choices[0]) ? j.choices[0] : null;
+      var m = (ch && ch.message) ? ch.message : null;
+      var content = (m && m.content) ? String(m.content) : '';
+      var d = null; try { d = lbAiParseJson(content); } catch(eP){}
+      if (!d && m && m.reasoning_content){ try { d = lbAiParseJson(String(m.reasoning_content)); } catch(eR){} }
+      var st = lbSrvAddStyleSanitize(d);
+      if (!st){
+        LB_SRVADD_AI.err = 'AI 返回无法解析';
+        lbSrvAddStyleRefresh();
+        return;
+      }
+      LB_SRVADD.form.style = st;
+      LB_SRVADD_AI.reason = st.reason;
+      LB_SRVADD_AI.at = Date.now();
+      lbSrvAddStyleRefresh();
+    })
+    .catch(function(e){
+      LB_SRVADD_AI.busy = false;
+      LB_SRVADD_AI.err = '网络错误：' + String((e && e.message) || e).slice(0, 60);
+      lbSrvAddStyleRefresh();
+    });
+}
+
+function lbSrvAddStyleHtml(){
+  var st = (LB_SRVADD && LB_SRVADD.form && LB_SRVADD.form.style) || null;
+  var ai = LB_SRVADD_AI;
+  var esc = function(s){ return (typeof escapeHtml === 'function') ? escapeHtml(String(s == null ? '' : s)) : String(s == null ? '' : s); };
+  var h = '<div style="font-size:12px;color:#999;margin-bottom:4px">外观'
+    + '<span style="color:#5a5a6a">（AI 按地图自动生成，不另存可重推）</span></div>';
+  h += '<div id="srvAddStyleBox" style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;'
+    + 'padding:8px 10px;border-radius:8px;background:#16161f;border:1px solid #2a2a38;margin-bottom:9px">';
+  if (ai.busy){
+    h += '<span style="font-size:12px;color:#a78bfa"><i class="mdi mdi-progress-download"></i> AI 正在按地图推图标与配色…</span>';
+  } else if (ai.err){
+    h += '<span style="font-size:12px;color:#fbbf24"><i class="mdi mdi-alert-outline"></i> ' + esc(ai.err) + '</span>';
+    if (ai.err.indexOf('token') >= 0){
+      h += '<span class="lb-tipb" onclick="try{lbOpenConfigModal()}catch(e){}" style="cursor:pointer;font-size:11.5px;'
+        + 'padding:3px 9px;border-radius:9px;border:1px solid #7c3aed;color:#c9bcff">去配置 token</span>';
+    }
+  } else if (st){
+    h += '<span style="font-size:19px;line-height:1">' + esc(st.emoji || '') + '</span>';
+    h += '<i class="mdi ' + lbMdiClass(st.mdi) + '" style="font-size:20px;color:' + esc(st.light_color) + '"></i>';
+    h += '<span style="font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#8b8b9e">' + esc(st.mdi) + '</span>';
+    h += '<span style="display:inline-flex;border-radius:5px;overflow:hidden;border:1px solid #2a2a38">'
+      + '<span title="暗色 ' + esc(st.dark_color) + '" style="width:15px;height:15px;background:' + esc(st.dark_color) + '"></span>'
+      + '<span title="主色 ' + esc(st.primary_color) + '" style="width:15px;height:15px;background:' + esc(st.primary_color) + '"></span>'
+      + '<span title="亮色 ' + esc(st.light_color) + '" style="width:15px;height:15px;background:' + esc(st.light_color) + '"></span>'
+      + '</span>';
+    if (st.reason) h += '<span style="font-size:11px;color:#6b6f80">' + esc(st.reason) + '</span>';
+  } else {
+    h += '<span style="font-size:12px;color:#5a5a6a">填完地图代号后自动生成</span>';
+  }
+  h += '<span class="lb-tipb" onclick="lbSrvAddAiStyle(1)" style="margin-left:auto;cursor:pointer;font-size:11.5px;'
+    + 'padding:3px 9px;border-radius:9px;border:1px solid #333;color:#bbb">'
+    + '<i class="mdi mdi-refresh"></i> 重推</span>';
+  return h + '</div>';
+}
+
+/* 只换外观块的内容，避免整框重绘导致输入框失焦 */
+function lbSrvAddStyleRefresh(){
+  var box = document.getElementById('srvAddStyleBox');
+  if (!box) return;
+  var tmp = document.createElement('div');
+  tmp.innerHTML = lbSrvAddStyleHtml();
+  var nb = tmp.querySelector('#srvAddStyleBox');
+  if (nb) box.innerHTML = nb.innerHTML;
+}
+
+/* ===== v7178（用户口径「新建/现有服务器错了怎么编辑或删除」）=====
+   归档口径：标记停用 + 删掉「缓存能补回来的」主体文件省空间（后端只删 _srv_cache_files 白名单，
+   存档 / ArkApi / MOD / AsaApiLoader 天然不在清单里，绝不会被误删）；
+   恢复 = 从 D:\Cache 重新分发。 */
+var LB_SRVMGR = null;
+
+function lbSrvMgrFmt(b){
+  b = Number(b) || 0;
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  if (b >= 1024) return (b / 1024).toFixed(0) + ' KB';
+  return b + ' B';
+}
+
+function lbSrvMgrOpen(){
+  if (typeof lbRoleLevel === 'function' && lbRoleLevel() < 3){ lbToast('仅主宰者可用'); return; }
+  var old = document.getElementById('lbSrvMgrOv'); if (old) old.remove();
+  LB_SRVMGR = { data: null, busy: false, msg: '', sub: null, subData: null, orphans: null };
+  var ov = document.createElement('div');
+  ov.className = 'lb-picker-overlay lb-fs';
+  ov.id = 'lbSrvMgrOv';
+  ov.onclick = function(e){ if (e.target === ov) ov.remove(); };
+  ov.innerHTML = '<div class="lb-modal-scroll" style="background:#1a1a24;border:1px solid #7c3aed55;border-radius:12px;width:780px;max-width:96vw;box-shadow:0 10px 40px rgba(0,0,0,.6);max-height:88vh;overflow:hidden;display:flex;flex-direction:column">'
+    + '<div class="lw-head"><span class="lw-title"><i class="mdi mdi-server-network"></i> 管理服务器</span>'
+    /* v7179（用户口径）：建服入口并进本浮窗 —— 位置放标题栏右侧，与关闭键同排 */
+    + '<span class="lb-tipb" onclick="lbSrvMgrAddNew()" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;'
+    + 'font-size:11.5px;padding:4px 11px;border-radius:7px;border:1px solid #7c3aed;background:#7c3aed22;color:#c9bcff;margin-left:auto;margin-right:8px">'
+    + '<i class="mdi mdi-server-plus" style="font-size:13px"></i> 新建服务器</span>'
+    + '<button class="lw-x" onclick="document.getElementById(\'lbSrvMgrOv\').remove()" title="关闭" aria-label="关闭"><i class="mdi mdi-close"></i></button></div>'
+    + '<div class="lw-body" style="padding:12px 14px 14px;overflow:auto">'
+    + '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">'
+    + '<span class="lb-tipb" onclick="lbSrvMgrLoad(1)" style="cursor:pointer;padding:5px 11px;border-radius:6px;border:1px solid #333;color:#bbb;font-size:12px"><i class="mdi mdi-refresh"></i> 刷新</span>'
+    + '<span class="lb-tipb" onclick="lbSrvMgrOrphans()" style="cursor:pointer;padding:5px 11px;border-radius:6px;border:1px solid #333;color:#bbb;font-size:12px"><i class="mdi mdi-folder-search-outline"></i> 扫描残留目录</span>'
+    + '</div>'
+    + '<div id="lbSrvMgrMsg" style="font-size:12px;color:#9aa0b5;min-height:15px;margin-bottom:6px"></div>'
+    + '<div id="lbSrvMgrList"><div style="font-size:12px;color:#888;padding:10px 0">读取中…</div></div>'
+    + '<div id="lbSrvMgrSub"></div>'
+    + '</div></div>';
+  document.body.appendChild(ov);
+  lbSrvMgrLoad(1);
+}
+
+/* v7179：从「管服」进「新建服务器」—— 先关本浮窗，避免两个 overlay 叠加（向导 600px / 管理 780px）。 */
+function lbSrvMgrAddNew(){
+  var ov = document.getElementById('lbSrvMgrOv');
+  if (ov) ov.remove();
+  LB_SRVMGR = null;
+  try { lbSrvAddOpen(); } catch(e){}
+}
+
+function lbSrvMgrLoad(force){
+  if (!LB_SRVMGR) return;
+  var box = document.getElementById('lbSrvMgrList');
+  if (box && !LB_SRVMGR.data) box.innerHTML = '<div style="font-size:12px;color:#888;padding:10px 0">读取中（约 5 秒）…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/mgr' + lbSrvAddAuthQs() + '&t=' + Date.now(), { cache: 'no-store' })
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      LB_SRVMGR.data = j || {};
+      lbSrvMgrRender();
+    })
+    .catch(function(e){
+      if (box) box.innerHTML = '<div style="font-size:12px;color:#f87171;padding:10px 0">读取失败：' + escapeHtml(String(e).slice(0, 120)) + '</div>';
+    });
+}
+
+function lbSrvMgrRender(){
+  var box = document.getElementById('lbSrvMgrList');
+  if (!box || !LB_SRVMGR) return;
+  var j = LB_SRVMGR.data || {};
+  var sv = j.servers || [];
+  if (!sv.length){ box.innerHTML = '<div style="font-size:12px;color:#888;padding:10px 0">没有服务器</div>'; return; }
+  var active = [], arch = [];
+  sv.forEach(function(x){ (x.enabled ? active : arch).push(x); });
+  var H = function(list, dim){
+    var h = '';
+    list.forEach(function(x){
+      var mdi = lbMdiClass(x.icon) || 'mdi-server';
+      /* v7181（用户报障「div.lw-body 移动端界面崩了」）：
+         原来 9 个直接子级挤在 flex 单行里（nowrap）⇒ 手机 361px 被压成竖排。
+         现按语义分组，窄屏由 .lb-srvrow 的媒体查询降级为三行。 */
+      var st = x.running
+        ? '<span class="srv-st is-on"><i class="mdi mdi-play-circle"></i> 运行中</span>'
+        : '<span class="srv-st is-off"><i class="mdi mdi-stop-circle-outline"></i> 已停止</span>';
+      var badge = '';
+      if (!x.enabled) badge = '<span class="srv-badge">已归档</span>';
+      if (x.prunedBytes > 0) badge += '<span class="srv-meta">已瘦身 ' + lbSrvMgrFmt(x.prunedBytes) + '</span>';
+      if (!x.dirExists) badge += '<span class="srv-badge" style="color:#f87171;border-color:#f8717155">目录缺失</span>';
+      h += '<div class="lb-srvrow' + (dim ? ' is-dim' : '') + '">'
+        + '<span class="srv-emoji">' + escapeHtml(x.emoji || '') + '</span>'
+        + '<i class="mdi ' + mdi + ' srv-mdi" style="color:' + escapeHtml(x.color || '#94a3b8') + '"></i>'
+        + '<span class="srv-name">' + escapeHtml(x.name || x.abbr) + '</span>'
+        + '<span class="srv-abbr">' + escapeHtml(x.abbr) + '</span>'
+        /* v7182：DOM 顺序恢复 v7177 之前的原样（地图/端口/人数 → 状态），
+           手机端靠 CSS `order` 把 meta/acts 推到第 2/3 行，见 app.css 的 @media(max-width:640px)。 */
+        + '<span class="srv-meta">'
+        +   '<span>' + escapeHtml(x.map || '') + '</span>'
+        +   '<span>端口 ' + escapeHtml(x.port || '?') + ' / RCON ' + escapeHtml(x.rconPort || '?') + '</span>'
+        +   '<span>' + escapeHtml(x.maxPlayers || '?') + ' 人</span>'
+        +   badge
+        + '</span>'
+        + st
+        + '<span class="srv-acts">'
+        + (x.enabled
+            ? '<span class="lb-tipb" onclick="lbSrvMgrEdit(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #7c3aed;color:#c9bcff"><i class="mdi mdi-pencil"></i> 编辑</span>'
+              + '<span class="lb-tipb" onclick="lbSrvMgrArchive(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #444;color:#f59e0b"' + (x.running ? ' title="需先停服"' : '') + '><i class="mdi mdi-archive-arrow-down"></i> 归档</span>'
+            : '<span class="lb-tipb" onclick="lbSrvMgrRestore(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #22c55e;color:#86efac"><i class="mdi mdi-restore"></i> 恢复</span>')
+        + '</span></div>';
+    });
+    return h;
+  };
+  var body = '';
+  body += '<div style="font-size:11.5px;color:#a78bfa;margin:2px 0 6px">在用 · ' + active.length + ' 台</div>' + H(active, false);
+  if (arch.length) body += '<div style="font-size:11.5px;color:#f59e0b;margin:12px 0 6px">已归档 · ' + arch.length + ' 台</div>' + H(arch, true);
+  box.innerHTML = body;
+  if (LB_SRVMGR.msg){
+    var m = document.getElementById('lbSrvMgrMsg');
+    if (m) m.innerHTML = LB_SRVMGR.msg;
+  }
+}
+
+function lbSrvMgrEdit(abbr){
+  if (!LB_SRVMGR || !LB_SRVMGR.data) return;
+  var list = LB_SRVMGR.data.servers || [];
+  var sv = null;
+  for (var i = 0; i < list.length; i++){ if (list[i].abbr === abbr){ sv = list[i]; break; } }
+  if (!sv) return;
+  var box = document.getElementById('lbSrvMgrSub');
+  if (!box) return;
+  var inp = 'width:100%;box-sizing:border-box;padding:6px 9px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;font-size:12.5px';
+  var lbl = 'font-size:11.5px;color:#999;margin:8px 0 4px';
+  /* v7183（用户口径「最大人数、会话名 都是可以在ini里改的啊？这里放出来没有意义」）：
+     管服只管**外观**（中文名/emoji/主色/MDI）。会话名、最大人数、端口、地图、集群
+     在「规则」浮窗里本来就能改（`LB_RULE_ARGV` 的 sessionName/maxPlayers/port… + GUS/GAME 两个 ini TAB）
+     ⇒ 这里只读展示 + 一个跳转，避免两处都能改、口径分裂。
+     顺带修掉原来「只读（…）」文案歧义 —— 它只修饰下面那三个 code，却让人以为整个表单只读。 */
+  var ro = 'font-size:11.5px;color:#7a7a8e;line-height:1.9';
+  var code = 'color:#a78bfa';
+  /* v7187（用户口径「我记得不是有3个色么？」+「input#srvMgrMdi 这里要实时把填的 mdi 渲染出来」）：
+     ① 三色补齐：`_SRV_MGR_META_KEYS` 本来就有 primary/light/dark，这里只放了 1 个 ⇒ 改主色后
+        light/dark 仍是旧值（后端是逐字段 merge），三色不同色系。
+     ② 修颜色漂白 bug：原来主色初值取 `sv.color`，而后端 `color` 语义是 **light 优先**
+        （列表行 MDI 图标靠它在深底显色）⇒ 打开面板看到的"主色"其实是亮色，一保存就把它写进
+        primary_color，每存一次主色被漂白一档。现在各自取准确字段（v7187 后端 /api/servers/mgr 已补返）。
+     ③ MDI 输入框加实时预览：输入即渲染，并用 lbMdiExists() 实测该图标是否真在字体里。
+        （mdi-server-cog / mdi:dragon / mdi:planet 这类名字都不存在，落码前必须先实测。） */
+  var hexOr = function(v, d){
+    var s = String(v == null ? '' : v).trim();
+    return /^#[0-9A-Fa-f]{6}$/.test(s) ? s.toUpperCase() : d;
+  };
+  var colP = hexOr(sv.primary_color, hexOr(sv.color, '#607D8B'));
+  var colL = hexOr(sv.light_color, hexOr(sv.color, '#90A4AE'));
+  var colD = hexOr(sv.dark_color, '#455A64');
+  var h = '<div style="margin-top:12px;padding:11px 12px;border-radius:9px;background:#1d1d29;border:1px solid #7c3aed44">'
+    + '<div style="font-size:12.5px;color:#c9bcff;font-weight:600;margin-bottom:2px"><i class="mdi mdi-pencil"></i> 编辑外观 · ' + escapeHtml(sv.name || sv.abbr) + '（' + escapeHtml(sv.abbr) + '）</div>'
+    + '<div style="font-size:11px;color:#6b6f80;margin-bottom:6px">改的是前端显示，随时可改，不需要停服</div>'
+    + '<div class="lb-srvform-grid3">'
+    + '<div><div style="' + lbl + '">中文名</div><input id="srvMgrName" type="text" value="' + String(sv.name || '').replace(/"/g, '&quot;') + '" style="' + inp + '"></div>'
+    + '<div><div style="' + lbl + '">emoji</div><input id="srvMgrEmoji" type="text" value="' + String(sv.emoji || '').replace(/"/g, '&quot;') + '" style="' + inp + '" maxlength="8"></div>'
+    + '<div><div style="' + lbl + '">MDI 图标</div>'
+    +   '<div style="position:relative">'
+    +     '<input id="srvMgrMdi" type="text" value="' + String(sv.icon || '').replace(/"/g, '&quot;') + '" placeholder="mdi:island"'
+    +     ' style="' + inp + ';padding-right:32px" oninput="lbSrvMgrMdiPrev()">'
+    +     '<i id="srvMgrMdiPrev" class="mdi mdi-help" style="position:absolute;right:9px;top:50%;transform:translateY(-50%);'
+    +     'font-size:18px;line-height:1;color:#6b7280;pointer-events:none"></i>'
+    +   '</div></div>'
+    + '</div>'
+    + '<div style="margin-top:8px">'
+    +   '<div style="' + lbl + ';margin:0 0 4px">主题色<span style="color:#5a5a6a">（点哪段改哪个，顺序与 AI 推色一致）</span></div>'
+    +   '<div class="lb-srvcol-pill">'
+    +     '<span class="lb-srvcol-seg"><input id="srvMgrDark" type="color" value="' + colD + '"'
+    +       ' title="暗色 ' + colD + '" oninput="lbSrvMgrColorChanged()"><span class="lb-srvcol-lab">暗色</span></span>'
+    +     '<span class="lb-srvcol-seg"><input id="srvMgrColor" type="color" value="' + colP + '"'
+    +       ' title="主色 ' + colP + '" oninput="lbSrvMgrColorChanged()"><span class="lb-srvcol-lab">主色</span></span>'
+    +     '<span class="lb-srvcol-seg"><input id="srvMgrLight" type="color" value="' + colL + '"'
+    +       ' title="亮色 ' + colL + '" oninput="lbSrvMgrColorChanged()"><span class="lb-srvcol-lab">亮色</span></span>'
+    +   '</div>'
+    + '</div>'
+    + '<div style="border-top:1px dashed #2f2f40;margin:11px 0 0"></div>'
+    + '<div style="' + lbl + '">技术参数（<span style="color:#f59e0b">不在这里改</span>）</div>'
+    + '<div style="' + ro + '">'
+    +   '缩写 <code style="' + code + '">' + escapeHtml(sv.abbr) + '</code>'
+    +   ' · 地图 <code style="' + code + '">' + escapeHtml(sv.map || '') + '</code>'
+    +   ' · 端口 <code style="' + code + '">' + escapeHtml(sv.port || '') + '/' + escapeHtml(sv.queryPort || '') + '/' + escapeHtml(sv.rconPort || '') + '</code>'
+    +   '<br>会话名 <code style="' + code + '">' + escapeHtml(sv.sessionName || '') + '</code>'
+    +   ' · 最大 <code style="' + code + '">' + escapeHtml(sv.maxPlayers || '?') + '</code> 人'
+    + '</div>'
+    + '<div style="' + ro + 'margin-top:2px">'
+    +   '<i class="mdi mdi-information-outline" style="color:#5a5a6a"></i> '
+    +   '这些要改请用「规则」浮窗（启动参数 / GameUserSettings.ini / Game.ini）'
+    +   '<span class="lb-tipb" onclick="document.getElementById(\'lbSrvMgrSub\').innerHTML=\'\';try{lbSrvMgrClose();}catch(e){};try{lbRuleCfgOpen();}catch(e){}"'
+    +   ' style="margin-left:6px;cursor:pointer;font-size:11px;padding:2px 8px;border-radius:7px;border:1px solid #444;color:#bbb">去规则浮窗</span>'
+    + '</div>'
+    + '<div style="display:flex;gap:8px;margin-top:10px">'
+    + '<span class="lb-tipb" onclick="lbSrvMgrEditSave()" style="cursor:pointer;padding:6px 13px;border-radius:6px;background:#7c3aed;color:#fff;font-size:12px"><i class="mdi mdi-content-save"></i> 保存外观</span>'
+    + '<span class="lb-tipb" onclick="document.getElementById(\'lbSrvMgrSub\').innerHTML=\'\'" style="cursor:pointer;padding:6px 13px;border-radius:6px;border:1px solid #333;color:#bbb;font-size:12px">取消</span>'
+    + '</div></div>';
+  box.innerHTML = h;
+  LB_SRVMGR.editing = abbr;
+  try { lbSrvMgrColorChanged(); } catch(e){}
+  try { lbSrvMgrMdiPrev(); } catch(e){}
+  try { box.scrollIntoView({ block: 'nearest' }); } catch(e){}
+}
+
+/* v7188（三段式胶囊）：三个色段任一变动 ⇒ 刷新各段 title 里的实际 hex，并让 MDI 预览跟上亮色。 */
+function lbSrvMgrColorChanged(){
+  var segs = [['srvMgrDark', '暗色'], ['srvMgrColor', '主色'], ['srvMgrLight', '亮色']];
+  for (var i = 0; i < segs.length; i++){
+    var e = document.getElementById(segs[i][0]);
+    if (e) e.title = segs[i][1] + ' ' + String(e.value || '').toUpperCase();
+  }
+  try { lbSrvMgrMdiPrev(); } catch(e0){}
+}
+
+/* v7187（用户口径「input#srvMgrMdi 这里要实时把填的 mdi 渲染出来」）：
+   输入即渲染 + 用 lbMdiExists() 实测该名字是否真的在 MDI 字体里 ——
+   `mdi-server-cog` / `mdi:dragon` / `mdi:planet` / `mdi:hurricane` 这些名字都不存在，
+   不实测就会存进一个空白图标（已踩过多次）。
+   预览色跟随「亮色」输入（深底可读），改色时也同步刷新。 */
+function lbSrvMgrMdiPrev(){
+  var el = document.getElementById('srvMgrMdiPrev');
+  if (!el) return;
+  var ip = document.getElementById('srvMgrMdi');
+  var raw = ip ? String(ip.value || '').trim() : '';
+  var lc = document.getElementById('srvMgrLight');
+  var col = (lc && /^#[0-9A-Fa-f]{6}$/.test(String(lc.value || '').trim()))
+    ? String(lc.value).trim() : '#90A4AE';
+  var cls = '';
+  try { cls = lbMdiClass(raw); } catch(e0){ cls = ''; }
+  if (!cls){
+    el.className = 'mdi mdi-help';
+    el.style.color = '#6b7280';
+    el.title = '填 mdi:xxx 后实时预览';
+    return;
+  }
+  var ok = false;
+  try { ok = lbMdiExists(cls); } catch(e1){ ok = false; }
+  el.className = 'mdi ' + (ok ? cls : 'mdi-alert-circle-outline');
+  el.style.color = ok ? col : '#f87171';
+  el.title = ok ? raw : ('图标不存在：' + raw);
+}
+
+/* 从编辑面板跳规则浮窗：先关管服（两个 780/660px 浮窗叠一起会互相遮挡） */
+function lbSrvMgrClose(){
+  var o = document.getElementById('lbSrvMgrOv');
+  if (o) o.remove();
+  LB_SRVMGR = null;
+}
+
+function lbSrvMgrEditSave(){
+  if (!LB_SRVMGR || !LB_SRVMGR.editing) return;
+  var ab = LB_SRVMGR.editing;
+  var gv = function(id){ var e = document.getElementById(id); return e ? String(e.value || '').trim() : ''; };
+  var meta = { name: gv('srvMgrName'), emoji: gv('srvMgrEmoji'),
+               icon: gv('srvMgrMdi'),
+               /* v7187：三色全提交（后端逐字段 merge，漏提交的会保留旧值 ⇒ 三色不同色系） */
+               primary_color: gv('srvMgrColor'),
+               light_color: gv('srvMgrLight'),
+               dark_color: gv('srvMgrDark') };
+  /* v7183：只提交 meta —— 人数/会话名归「规则」浮窗管，这里不再传 */
+  var body = { server: ab, meta: meta };
+  fetch(lbSrvCtlApi() + '/api/servers/update' + lbSrvAddAuthQs(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j || !j.ok){
+      LB_SRVMGR.msg = '<span style="color:#f87171"><i class="mdi mdi-alert-circle-outline"></i> 保存失败：' + escapeHtml((j && (j.error || j.code)) || '未知') + '</span>';
+      lbSrvMgrRender(); return;
+    }
+    LB_SRVMGR.msg = '<span style="color:#4ade80"><i class="mdi mdi-check-circle"></i> 外观已保存</span>';
+    LB_SRVMGR.editing = null;
+    var sub = document.getElementById('lbSrvMgrSub'); if (sub) sub.innerHTML = '';
+    lbSrvMgrLoad(1);
+    try { if (typeof lbLoadThemes === 'function') lbLoadThemes(); } catch(e){}
+  }).catch(function(e){
+    LB_SRVMGR.msg = '<span style="color:#f87171">网络错误：' + escapeHtml(String(e).slice(0, 100)) + '</span>';
+    lbSrvMgrRender();
+  });
+}
+
+function lbSrvMgrArchive(abbr){
+  var box = document.getElementById('lbSrvMgrSub');
+  if (!box) return;
+  box.innerHTML = '<div style="margin-top:12px;padding:11px 12px;border-radius:9px;background:#1d1d29;border:1px solid #f59e0b44;font-size:12px;color:#9aa0b5">正在预演清理量…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/prune_plan' + lbSrvAddAuthQs() + '&server=' + encodeURIComponent(abbr) + '&t=' + Date.now(), { cache: 'no-store' })
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (!j || !j.ok){
+        box.innerHTML = '<div style="margin-top:12px;padding:11px;border-radius:9px;background:#1d1d29;border:1px solid #f8717155;font-size:12px;color:#f87171">预演失败：' + escapeHtml((j && (j.error || j.code)) || '未知') + '</div>';
+        return;
+      }
+      LB_SRVMGR.plan = j;
+      var _mb = function(x){ return lbSrvMgrFmt(x); };
+      var h = '<div style="margin-top:12px;padding:11px 12px;border-radius:9px;background:#1d1d29;border:1px solid #f59e0b44">'
+        + '<div style="font-size:12.5px;color:#f59e0b;font-weight:600;margin-bottom:6px"><i class="mdi mdi-archive-arrow-down"></i> 归档 ' + escapeHtml(abbr) + '</div>'
+        + '<div style="font-size:12px;color:#cbd5e1;line-height:1.9">'
+        + '当前占用 <b>' + _mb(j.totalBytes) + '</b>（' + (j.totalFiles || 0) + ' 文件）<br>'
+        + '删除 <b style="color:#f59e0b">' + _mb(j.delBytes) + '</b>（' + (j.delFiles || 0) + ' 个，<b>全部可从缓存/现役服/depot 重建</b>）：<br>'
+        + '<span style="display:inline-block;margin-left:10px;color:#9aa0b5">'
+        + '本体 ' + _mb(j.bodyBytes) + '（' + (j.bodyFiles || 0) + '）'
+        + ' · 偏移表 ' + _mb(j.arkcacheBytes) + '（' + (j.arkcacheFiles || 0) + '）'
+        + ' · API插件 ' + _mb(j.arkapiBytes) + '（' + (j.arkapiFiles || 0) + '）<br>'
+        + '<span style="display:inline-block;margin-left:10px">'
+        + '汉化包 ' + _mb(j.zhBytes) + '（' + (j.zhFiles || 0) + '）'
+        + ' · MOD ' + _mb(j.modBytes) + '（' + (j.modFiles || 0) + '）'
+        + ' · pdb ' + _mb(j.pdbBytes) + '（' + (j.pdbFiles || 0) + '）</span>'
+        + '</span><br>'
+        + '保留 <b style="color:#4ade80">' + _mb(j.keepBytes) + '</b>（' + (j.keepFiles || 0) + ' 个）：'
+        + '<span style="color:#7dd3fc">存档 SavedArks · 配置 Config · 插件数据 Profile · acf</span>'
+        + '</div>'
+        + '<div style="font-size:11px;color:#7a7a8e;margin-top:6px;line-height:1.7">'
+        + '恢复时：本体从 <code style="color:#a78bfa">D:\\Cache</code> 分发 · 汉化从 <code style="color:#a78bfa">D:\\Cache-zh</code> · '
+        + 'MOD/API 从 <code style="color:#a78bfa">_upd_cache</code> · 偏移表从现役服按 exe 哈希复制；存档与配置不动。</div>'
+        + '<div style="display:flex;gap:8px;margin-top:10px">'
+        + '<span class="lb-tipb" onclick="lbSrvMgrArchiveGo(\'' + abbr + '\')" style="cursor:pointer;padding:6px 13px;border-radius:6px;background:#f59e0b;color:#1a1a24;font-weight:600;font-size:12px"><i class="mdi mdi-archive-arrow-down"></i> 确认归档并瘦身</span>'
+        + '<span class="lb-tipb" onclick="lbSrvMgrArchiveGo(\'' + abbr + '\',1)" style="cursor:pointer;padding:6px 13px;border-radius:6px;border:1px solid #444;color:#bbb;font-size:12px">仅停用，不删文件</span>'
+        + '<span class="lb-tipb" onclick="document.getElementById(\'lbSrvMgrSub\').innerHTML=\'\'" style="cursor:pointer;padding:6px 13px;border-radius:6px;border:1px solid #333;color:#bbb;font-size:12px">取消</span>'
+        + '</div></div>';
+      box.innerHTML = h;
+    })
+    .catch(function(e){
+      box.innerHTML = '<div style="margin-top:12px;padding:11px;border-radius:9px;background:#1d1d29;border:1px solid #f8717155;font-size:12px;color:#f87171">预演网络错误：' + escapeHtml(String(e).slice(0, 100)) + '</div>';
+    });
+}
+
+function lbSrvMgrArchiveGo(abbr, noPrune){
+  var box = document.getElementById('lbSrvMgrSub');
+  if (box) box.innerHTML = '<div style="margin-top:12px;font-size:12px;color:#a78bfa">处理中（删除大文件约需 10~30 秒）…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/archive' + lbSrvAddAuthQs(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ server: abbr, confirm: 'ARCHIVE', prune: !noPrune,
+                           delJunk: true })
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j || !j.ok){
+      LB_SRVMGR.msg = '<span style="color:#f87171"><i class="mdi mdi-alert-circle-outline"></i> 归档失败：' + escapeHtml((j && (j.error || j.code)) || '未知') + '</span>';
+      var b2 = document.getElementById('lbSrvMgrSub'); if (b2) b2.innerHTML = '';
+      lbSrvMgrRender(); return;
+    }
+    var pr = j.prune || {};
+    LB_SRVMGR.msg = '<span style="color:#4ade80"><i class="mdi mdi-check-circle"></i> 已归档</span> 释放 '
+      + lbSrvMgrFmt(pr.bytes) + '（' + (pr.files || 0) + ' 个文件），存档完好';
+    var b3 = document.getElementById('lbSrvMgrSub'); if (b3) b3.innerHTML = '';
+    lbSrvMgrLoad(1);
+    try { if (typeof lbLoadThemes === 'function') lbLoadThemes(); } catch(e){}
+  }).catch(function(e){
+    LB_SRVMGR.msg = '<span style="color:#f87171">网络错误：' + escapeHtml(String(e).slice(0, 100)) + '</span>';
+    lbSrvMgrRender();
+  });
+}
+
+function lbSrvMgrRestore(abbr){
+  var box = document.getElementById('lbSrvMgrSub');
+  if (box) box.innerHTML = '<div style="margin-top:12px;font-size:12px;color:#a78bfa">启动恢复任务…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/restore' + lbSrvAddAuthQs(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ server: abbr, confirm: 'RESTORE' })
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j || !j.ok || !j.jobId){
+      LB_SRVMGR.msg = '<span style="color:#f87171"><i class="mdi mdi-alert-circle-outline"></i> 恢复失败：' + escapeHtml((j && (j.error || j.code)) || '未知') + '</span>';
+      lbSrvMgrRender(); return;
+    }
+    lbSrvMgrPoll(j.jobId, abbr);
+  }).catch(function(e){
+    LB_SRVMGR.msg = '<span style="color:#f87171">网络错误：' + escapeHtml(String(e).slice(0, 100)) + '</span>';
+    lbSrvMgrRender();
+  });
+}
+
+function lbSrvMgrPoll(jobId, abbr){
+  var tries = 0;
+  var tick = function(){
+    if (!LB_SRVMGR) return;
+    tries++;
+    fetch(lbSrvCtlApi() + '/api/servers/restore/status?jobId=' + encodeURIComponent(jobId) + lbSrvAddAuthQs('&'), { cache: 'no-store' })
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        j = j || {};
+        var st = String(j.state || '');
+        var box = document.getElementById('lbSrvMgrSub');
+        if (box){
+          box.innerHTML = '<div style="margin-top:12px;padding:10px 12px;border-radius:9px;background:#1d1d29;border:1px solid #22c55e44;font-size:12px;color:#cbd5e1">'
+            + '<i class="mdi mdi-restore"></i> 恢复 ' + escapeHtml(abbr) + ' · ' + escapeHtml(j.stage || '') + ' · ' + (j.pct || 0) + '%'
+            + '<div style="height:5px;border-radius:3px;background:#2a2a3a;margin-top:7px;overflow:hidden">'
+            + '<div style="height:100%;width:' + (j.pct || 0) + '%;background:#22c55e;transition:width .3s"></div></div>'
+            + (j.error ? ('<div style="color:#f87171;margin-top:5px">' + escapeHtml(j.error) + '</div>') : '')
+            + '</div>';
+        }
+        if (st === 'done'){
+          LB_SRVMGR.msg = '<span style="color:#4ade80"><i class="mdi mdi-check-circle"></i> 已恢复</span> 补 ' + (j.copied || 0) + ' 个文件 / ' + lbSrvMgrFmt(j.bytes);
+          setTimeout(function(){ var b = document.getElementById('lbSrvMgrSub'); if (b) b.innerHTML = ''; }, 2500);
+          lbSrvMgrLoad(1);
+          try { if (typeof lbLoadThemes === 'function') lbLoadThemes(); } catch(e){}
+          return;
+        }
+        if (st === 'fail' || st === 'cancelled'){
+          LB_SRVMGR.msg = '<span style="color:#f87171">恢复失败：' + escapeHtml(j.error || st) + '</span>';
+          lbSrvMgrLoad(1);
+          return;
+        }
+        if (tries > 200) return;
+        setTimeout(tick, 2500);
+      })
+      .catch(function(){ if (tries < 200) setTimeout(tick, 3500); });
+  };
+  setTimeout(tick, 1200);
+}
+
+function lbSrvMgrOrphans(){
+  var box = document.getElementById('lbSrvMgrSub');
+  if (box) box.innerHTML = '<div style="margin-top:12px;font-size:12px;color:#a78bfa">扫描中…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/orphans' + lbSrvAddAuthQs() + '&t=' + Date.now(), { cache: 'no-store' })
+    .then(function(r){ return r.json(); }).then(function(j){
+      if (!j || !j.ok){
+        if (box) box.innerHTML = '<div style="margin-top:12px;font-size:12px;color:#f87171">扫描失败</div>';
+        return;
+      }
+      var arr = j.orphans || [];
+      var h = '<div style="margin-top:12px;padding:11px 12px;border-radius:9px;background:#1d1d29;border:1px solid #333">'
+        + '<div style="font-size:12.5px;color:#c9bcff;font-weight:600;margin-bottom:6px"><i class="mdi mdi-folder-search-outline"></i> 未注册目录 · ' + arr.length + ' 个</div>';
+      if (!arr.length){
+        h += '<div style="font-size:12px;color:#6b7280">没有残留目录（所有带 ShooterGame 的目录都已在注册表里）</div>';
+      } else {
+        h += '<div style="font-size:11px;color:#7a7a8e;margin-bottom:7px">这些目录不在注册表里（建服中断残留等）。可以「瘦身」保留存档删掉本体，' 
+          + '或手工删除整个目录。</div>';
+        arr.forEach(function(o){
+          h += '<div style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;background:#12121a;border:1px solid #262633;margin-bottom:5px">'
+            + '<i class="mdi mdi-folder-alert-outline" style="font-size:16px;color:#f59e0b"></i>'
+            + '<span style="font-size:12.5px;color:#e2e8f0;font-family:ui-monospace,Consolas,monospace">' + escapeHtml(o.abbr) + '</span>'
+            + '<span style="font-size:11px;color:#7a7a8e">' + (o.hasSaved ? '有存档' : '无存档') + (o.hasArkApi ? ' · 有 ArkApi' : '') + '</span>'
+            + '<span class="lb-tipb" onclick="lbSrvMgrOrphanPrune(\'' + String(o.abbr).replace(/'/g, '') + '\')" style="margin-left:auto;cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #f59e0b;color:#f59e0b"><i class="mdi mdi-broom"></i> 瘦身</span>'
+            + '</div>';
+        });
+      }
+      h += '</div>';
+      if (box) box.innerHTML = h;
+    })
+    .catch(function(e){
+      if (box) box.innerHTML = '<div style="margin-top:12px;font-size:12px;color:#f87171">扫描网络错误</div>';
+    });
+}
+
+function lbSrvMgrOrphanPrune(abbr){
+  var box = document.getElementById('lbSrvMgrSub');
+  if (box) box.innerHTML = '<div style="margin-top:12px;font-size:12px;color:#a78bfa">清理中…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/archive' + lbSrvAddAuthQs(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ server: abbr, confirm: 'ARCHIVE', prune: true, delJunk: true })
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j || !j.ok){
+      LB_SRVMGR.msg = '<span style="color:#f87171">瘦身失败：' + escapeHtml((j && (j.error || j.code)) || '未知') + '</span>';
+      lbSrvMgrRender(); return;
+    }
+    var pr = j.prune || {};
+    LB_SRVMGR.msg = '<span style="color:#4ade80"><i class="mdi mdi-check-circle"></i> ' + escapeHtml(abbr) + ' 已瘦身</span> 释放 ' + lbSrvMgrFmt(pr.bytes);
+    lbSrvMgrOrphans();
+  }).catch(function(e){
+    LB_SRVMGR.msg = '<span style="color:#f87171">网络错误</span>';
+    lbSrvMgrRender();
+  });
+}
+
+function lbSrvAddOpen(){
+  if (typeof lbRoleLevel === 'function' && lbRoleLevel() < 3) { lbToast('仅主宰者可用'); return; }
+  var old = document.getElementById('lbSrvAddOv'); if (old) old.remove();
+  LB_SRVADD = { step: 1, busy: false, plan: null, result: null,
+    form: { abbr: '', name: '', map: 'TheIsland_WP',
+            sessionName: 'Chishibaba9102-Pocalypse(Never Resets)-',
+            port: '', queryPort: '', rconPort: '',
+            clusterId: '9102', clusterDir: 'D:\\ARK Server', culture: 'zh',
+            maxPlayers: '70', platform: 'PC',
+            /* v7165：先用静态兜底，随后 lbSrvAddFlagStatsLoad() 用真实统计覆盖 */
+            flags: ['-usestore', '-BackupTransferPlayerDatas',
+                    '-noundermeshchecking', '-noundermeshkilling'],
+            useDll: false, mode: 'cache',
+            /* v7192（用户口径）：默认走「从更新缓存分发」—— 官方最新、断点续跑、逐文件自检 */
+            /* v7177：内置 AI 按地图推出的外观（{mdi,emoji,primary_color,light_color,dark_color}） */
+            style: null,
+            /* v7192：进服公告（按地图预填，用户手改后 motdEdited=true 不再自动覆盖） */
+            motd: 'The Island', motdEdited: false,
+            /* v7192：配置文件来源（按地图自动选同地图现有服；cfgEdited=true 表示用户手改过） */
+            cfgFrom: '', cfgAuto: '', cfgEdited: false } };
+  LB_SRVADD_AI.busy = false; LB_SRVADD_AI.err = ''; LB_SRVADD_AI.reason = '';
+  LB_SRVADD_AI.at = 0; LB_SRVADD_AI.forMap = '';
+  var ov = document.createElement('div');
+  ov.className = 'lb-picker-overlay lb-fs';
+  ov.id = 'lbSrvAddOv';
+  ov.onclick = function(e){ if (e.target === ov) ov.remove(); };
+  document.body.appendChild(ov);
+  lbSrvAddRender();
+  /* v7192：默认地图的配置文件来源先自动选好（TheIsland_WP → Isl），用户可再改 */
+  try { lbSrvAddCfgAuto(LB_SRVADD.form.map); } catch(e0){}
+  /* v7165：动态计算「大部分服都开了哪些 flag」作为默认值（不硬编码） */
+  lbSrvAddFlagStatsLoad();
+  /* v7177：默认地图已定（TheIsland_WP）⇒ 打开向导就让内置 AI 先推一版外观 */
+  lbSrvAddAiStyleSoon();
+}
+
+/* v7165：拉真实统计并覆盖默认 flags。
+   口径：出现率 ≥ 50% 且不在基座固定列表里 ⇒ 默认勾选。
+   每次打开向导都拉一次（后端只遍历注册表内存，几十毫秒），保证新增/改动服后立即跟上。 */
+function lbSrvAddFlagStatsLoad(){
+  var base = (typeof lbSrvCtlApi === 'function' && lbSrvCtlApi()) || LB_API;
+  fetch(base + '/api/servers/flag_stats?t=' + Date.now(), { cache: 'no-store' })
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (!j || !j.ok) return;
+      LB_SRVADD_FLAGSTATS = j;
+      if (j.base && j.base.length) LB_SRVADD_BASE_FLAGS = j.base;
+      if (LB_SRVADD && j.suggested && j.suggested.length){
+        LB_SRVADD.form.flags = j.suggested.slice();
+        if (LB_SRVADD.step === 2) lbSrvAddRender();
+      }
+    })
+    .catch(function(){ /* 拿不到统计就沿用静态兜底，不阻断向导 */ });
+}
+
+function lbSrvAddClose(){
+  var o = document.getElementById('lbSrvAddOv'); if (o) o.remove();
+  LB_SRVADD = null;
+}
+
+function lbSrvAddInp(id, val, ph, type){
+  return '<input id="' + id + '" type="' + (type || 'text') + '" value="' + String(val == null ? '' : val).replace(/"/g, '&quot;') + '"'
+    + ' placeholder="' + (ph || '') + '"'
+    + ' style="width:100%;box-sizing:border-box;padding:7px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;font-size:13px;margin-bottom:9px">';
+}
+
+function lbSrvAddSel(id, opts, val){
+  var h = '<select id="' + id + '" style="width:100%;box-sizing:border-box;padding:7px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;font-size:13px;margin-bottom:9px">';
+  for (var i = 0; i < opts.length; i++){
+    var v = opts[i][0], t = opts[i][1];
+    h += '<option value="' + v + '"' + (v === val ? ' selected' : '') + '>' + t + '</option>';
+  }
+  return h + '</select>';
+}
+
+/* ===== v7165：新建向导的地图 TAB / 平台胶囊 =====
+   用户口径：「下拉应该改用 TAB 式」「平台可以改成项目里已经有的胶囊」。
+   样式全部复用现有类，**不新建 CSS**：
+     · 地图 → .server-tab / .active（与服务器控制、编辑浮窗的地图 TAB 同款）
+     · 平台 → .lb-srvctl-chip / .on（与服务器控制浮窗的胶囊同款） */
+
+/* 地图 ⇒ MDI 图标。优先从真实注册表反查（哪台服的 map 等于这个地图 → 用那台的图标），
+   次选静态兼容表（旧浏览器缓存里 LB.SERVERS 还没 map 字段时兜底），
+   最后兜底 mdi-map。 */
+var LB_SRVADD_MAP_MDI_FALLBACK = {
+  'TheIsland_WP': 'mdi-island', 'ScorchedEarth_WP': 'mdi-volcano',
+  'TheCenter_WP': 'mdi-orbit', 'Aberration_WP': 'mdi-radioactive',
+  'Extinction_WP': 'mdi-meteor', 'Astraeos_WP': 'mdi-star-four-points',
+  'Ragnarok_WP': 'mdi-lighthouse-on', 'Valguero_WP': 'mdi-forest',
+  'BobsMissions_WP': 'mdi-party-popper', 'LostColony_WP': 'mdi-castle',
+  'Genesis_WP': 'mdi-dna'
+};
+function lbSrvAddMapMdi(code){
+  try {
+    var arr = LB.SERVERS || [];
+    for (var i = 0; i < arr.length; i++){
+      if (arr[i] && arr[i].map === code && LB_SERVER_MDI[arr[i].abbr]){
+        return LB_SERVER_MDI[arr[i].abbr];
+      }
+    }
+  } catch (e) {}
+  return LB_SRVADD_MAP_MDI_FALLBACK[code] || 'mdi-map';
+}
+
+/* v7190（用户口径「进服公告也要在一开始配好」+「按地图预填」）：
+   默认公告按地图给（与现有 3 台真实值同风格：Isl="The Island"、Rag="The Ragnarok"、Bob="Club ARK"），
+   切地图时跟着变；**用户一旦手改过就不再覆盖**（`motdEdited` 标记）。 */
+var LB_SRVADD_MOTD_MAP = {
+  TheIsland_WP: 'The Island',
+  ScorchedEarth_WP: 'Scorched Earth',
+  TheCenter_WP: 'The Center',
+  Aberration_WP: 'Aberration',
+  Extinction_WP: 'Extinction',
+  Astraeos_WP: 'Astraeos',
+  Ragnarok_WP: 'The Ragnarok',
+  Valguero_WP: 'Valguero',
+  BobsMissions_WP: 'Club ARK',
+  LostColony_WP: 'Lost Colony',
+  Genesis_WP: 'Genesis'
+};
+function lbSrvAddMotdAuto(code){
+  if (!LB_SRVADD || !LB_SRVADD.form) return;
+  var f = LB_SRVADD.form;
+  if (f.motdEdited) return;
+  var sug = LB_SRVADD_MOTD_MAP[String(code || '')] || '';
+  f.motd = sug;
+  var el = document.getElementById('srvAddMotd');
+  if (el) el.value = sug;
+}
+function lbSrvAddMotdTyped(){
+  var el = document.getElementById('srvAddMotd');
+  if (!LB_SRVADD || !LB_SRVADD.form) return;
+  LB_SRVADD.form.motd = el ? String(el.value || '') : '';
+  LB_SRVADD.form.motdEdited = true;
+}
+function lbSrvAddMotdInp(){
+  var cur = (LB_SRVADD && LB_SRVADD.form && LB_SRVADD.form.motd) || '';
+  return '<input id="srvAddMotd" type="text" value="' + String(cur).replace(/"/g, '&quot;') + '"'
+    + ' placeholder="玩家进服时屏幕中央显示的一句话"'
+    + ' oninput="lbSrvAddMotdTyped()" maxlength="200"'
+    + ' style="width:100%;box-sizing:border-box;padding:7px 10px;border-radius:6px;border:1px solid #333;'
+    + 'background:#12121a;color:#ddd;font-size:13px;margin-bottom:5px">'
+    + '<div style="font-size:11px;color:#6b6f80;line-height:1.6;margin-bottom:9px">'
+    + '写入 <code style="color:#a78bfa">GameUserSettings.ini</code> 的 '
+    + '<code style="color:#a78bfa">[MessageOfTheDay]</code>，选地图时自动按地图预填，可手改。</div>';
+}
+
+/* v7192（用户口径「如果选的现有地图，配置文件来源 也要自动选对应的」）：
+   地图代号 → 现有服缩写（用于自动选「配置文件来源」）。
+   权威来源是后端 `/api/servers` 的 map 字段；此处静态表是**同地图快速映射**，
+   运行时优先用真实注册表反查（见 lbSrvAddCfgAuto），静态表仅作缓存未就绪时兜底。 */
+var LB_SRVADD_MAP_SRV = {
+  TheIsland_WP: 'Isl', ScorchedEarth_WP: 'Sco', TheCenter_WP: 'Cen',
+  Aberration_WP: 'Abe', Extinction_WP: 'Ext', Astraeos_WP: 'Ast',
+  Ragnarok_WP: 'Rag', Valguero_WP: 'Val', BobsMissions_WP: 'Bob',
+  LostColony_WP: 'Los', Genesis_WP: 'Gen'
+};
+/* 按地图自动选配置文件来源：优先注册表反查（地图真的属于哪台），其次静态表。
+   用户手改过 cfgFrom（cfgEdited）后**同地图不再覆盖**，但换地图仍会跟着换 ——
+   因为换了地图，旧源服的 ini 段（如 [Ragnarok]）与新服不匹配。 */
+function lbSrvAddCfgAuto(code){
+  if (!LB_SRVADD || !LB_SRVADD.form) return;
+  var f = LB_SRVADD.form;
+  var map = String(code || '').trim();
+  if (!map) return;
+  var hit = '';
+  try {
+    var arr = LB.SERVERS || [];
+    for (var i = 0; i < arr.length; i++){
+      if (arr[i] && arr[i].map === map && arr[i].abbr) { hit = String(arr[i].abbr); break; }
+    }
+  } catch (e) {}
+  if (!hit) hit = LB_SRVADD_MAP_SRV[map] || '';
+  if (!hit) return;
+  /* 不能把「新服自己」当源服 */
+  if (hit === String(f.abbr || '')) return;
+  if (f.cfgEdited && f.cfgAuto === hit) return;
+  f.cfgFrom = hit;
+  f.cfgAuto = hit;
+  var grid = document.getElementById('srvAddCfgGrid');
+  if (grid){
+    Array.prototype.forEach.call(grid.querySelectorAll('.server-tab'), function(b){
+      b.classList.toggle('active', (b.getAttribute('data-cfg') || '') === hit);
+    });
+  }
+  LB_SRVADD.plan = null;
+}
+
+function lbSrvAddMapTabs(){
+  var cur = (LB_SRVADD && LB_SRVADD.form && LB_SRVADD.form.map) || '';
+  var h = '<div id="srvAddMapGrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px">';
+  for (var i = 0; i < LB_SRVADD_MAPS.length; i++){
+    var code = LB_SRVADD_MAPS[i][0], nm = LB_SRVADD_MAPS[i][1];
+    h += '<span class="lb-tipb server-tab' + (code === cur ? ' active' : '') + '"'
+      + ' data-map="' + code + '" title="' + nm + ' · ' + code + '"'
+      + ' onclick="lbSrvAddPickMap(this)">'
+      + '<i class="mdi ' + lbSrvAddMapMdi(code) + '"></i></span>';
+  }
+  return h + '</div>';
+}
+function lbSrvAddPickMap(el){
+  if (!LB_SRVADD || !el) return;
+  var code = el.getAttribute('data-map') || '';
+  if (!code) return;
+  LB_SRVADD.form.map = code;
+  /* v7169：TAB 只是快捷填入 —— 点选后同步进输入框 */
+  var inp = document.getElementById('srvAddMapCode');
+  if (inp) inp.value = code;
+  var grid = document.getElementById('srvAddMapGrid');
+  if (grid){
+    Array.prototype.forEach.call(grid.querySelectorAll('.server-tab'), function(b){
+      b.classList.toggle('active', (b.getAttribute('data-map') || '') === code);
+    });
+  }
+  lbSrvAddAiStyleSoon();   /* v7177：选地图 → 让内置 AI 推图标与主题色 */
+  lbSrvAddMotdAuto(code);  /* v7190：公告跟随地图预填（用户手改过则不动） */
+  lbSrvAddCfgAuto(code);   /* v7192：配置文件来源自动选同地图的现有服 */
+}
+
+/* v7169（用户口径「新建地图时大概率是刚发布的地图，一开始选地图时肯定没有，改成填写地图 WP 名」）：
+   枚举式 TAB 只覆盖已知地图，新地图永远选不到 ⇒ 增加**自由输入**「地图代号（WP 名）」。
+   · 提交以输入框为准，TAB 仅作快捷填入
+   · 手填时同步高亮匹配的 TAB（未知地图则全部取消高亮，但**允许提交**）
+   · 代号影响 API 插件存档路径 `Saved\SavedArks\<map>\<map>.ark` ⇒ 必须与游戏实际目录名一致
+   校验：必须 `_WP` 结尾（ARK 官方地图约定；用户口径要求强制） */
+var LB_SRVADD_MAP_RE = /^[A-Za-z0-9]+_WP$/;
+
+function lbSrvAddMapCodeInp(){
+  var cur = (LB_SRVADD && LB_SRVADD.form && LB_SRVADD.form.map) || '';
+  return '<input id="srvAddMapCode" type="text" value="' + String(cur).replace(/"/g, '&quot;') + '"'
+    + ' placeholder="地图代号，须 _WP 结尾" oninput="lbSrvAddMapTyped()"'
+    + ' style="width:100%;box-sizing:border-box;padding:7px 10px;border-radius:6px;border:1px solid #333;'
+    + 'background:#12121a;color:#ddd;font-size:13px;margin-bottom:5px">'
+    + '<div id="srvAddMapWarn" style="font-size:11px;color:#6b6f80;line-height:1.6;margin-bottom:9px">'
+    + '代号必须与游戏实际生成的存档目录名一致（影响 API 插件自动解析路径）；须以 '
+    + '<code style="color:#a78bfa">_WP</code> 结尾。</div>';
+}
+function lbSrvAddMapTyped(){
+  if (!LB_SRVADD) return;
+  var inp = document.getElementById('srvAddMapCode');
+  if (!inp) return;
+  var v = String(inp.value || '').trim();
+  LB_SRVADD.form.map = v;
+  var grid = document.getElementById('srvAddMapGrid');
+  if (grid){
+    Array.prototype.forEach.call(grid.querySelectorAll('.server-tab'), function(b){
+      b.classList.toggle('active', v !== '' && (b.getAttribute('data-map') || '') === v);
+    });
+  }
+  var wn = document.getElementById('srvAddMapWarn');
+  if (wn){
+    var bad = (v !== '' && !LB_SRVADD_MAP_RE.test(v));
+    wn.style.color = bad ? '#fbbf24' : '#6b6f80';
+    if (bad){
+      wn.innerHTML = '<i class="mdi mdi-alert-outline"></i> 地图代号需以 '
+        + '<code style="color:#a78bfa">_WP</code> 结尾（如 '
+        + String(v).replace(/</g, '&lt;') + '_WP）';
+    } else {
+      wn.innerHTML = '代号必须与游戏实际生成的存档目录名一致（影响 API 插件自动解析路径）；须以 '
+        + '<code style="color:#a78bfa">_WP</code> 结尾。';
+    }
+  }
+  /* v7177：代号填完整（_WP 结尾）后才让 AI 推外观；700ms 防抖，避免逐字符调用 */
+  if (v !== '' && LB_SRVADD_MAP_RE.test(v)) lbSrvAddAiStyleSoon();
+  /* v7190：公告跟随地图代号预填（手改过则不动） */
+  lbSrvAddMotdAuto(v);
+  /* v7192：配置文件来源自动选同地图的现有服 */
+  lbSrvAddCfgAuto(v);
+}
+
+function lbSrvAddPlatChips(){
+  var cur = (LB_SRVADD && LB_SRVADD.form && LB_SRVADD.form.platform) || 'PC';
+  var opts = [['PC', 'PC'], ['PS5', 'PS5'], ['XSX', 'XSX']];
+  var h = '<div id="srvAddPlatRow" style="display:flex;gap:6px;margin-bottom:9px">';
+  for (var i = 0; i < opts.length; i++){
+    var v = opts[i][0], t = opts[i][1];
+    h += '<span class="lb-srvctl-chip' + (v === cur ? ' on' : '') + '" data-plat="' + v + '"'
+      + ' onclick="lbSrvAddPickPlat(this)">' + t + '</span>';
+  }
+  return h + '</div>';
+}
+function lbSrvAddPickPlat(el){
+  if (!LB_SRVADD || !el) return;
+  var v = el.getAttribute('data-plat') || 'PC';
+  LB_SRVADD.form.platform = v;
+  var row = document.getElementById('srvAddPlatRow');
+  if (row){
+    Array.prototype.forEach.call(row.querySelectorAll('.lb-srvctl-chip'), function(b){
+      b.classList.toggle('on', (b.getAttribute('data-plat') || '') === v);
+    });
+  }
+}
+
+function lbSrvAddStepBar(){
+  var names = ['基本信息', '端口与参数', '来源与预演', '执行结果'];
+  var h = '<div style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap">';
+  for (var i = 0; i < 4; i++){
+    var n = i + 1, on = (n === LB_SRVADD.step), done = (n < LB_SRVADD.step);
+    h += '<span style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;padding:4px 9px;border-radius:8px;'
+      + 'border:1px solid ' + (on ? '#7c3aed' : (done ? '#2f6b4a' : '#2a2a3a')) + ';'
+      + 'background:' + (on ? '#7c3aed' : (done ? '#1b3a2a' : 'transparent')) + ';'
+      + 'color:' + (on ? '#fff' : (done ? '#7dd3a0' : '#8b8ea0')) + '">'
+      + '<i class="mdi ' + (done ? 'mdi-check-circle' : 'mdi-numeric-' + n + '-circle') + '" style="font-size:13px"></i>' + names[i] + '</span>';
+  }
+  return h + '</div>';
+}
+
+function lbSrvAddRender(){
+  var ov = document.getElementById('lbSrvAddOv'); if (!ov || !LB_SRVADD) return;
+  var f = LB_SRVADD.form, s = LB_SRVADD.step;
+  var body = '';
+  if (s === 1){
+    var sn = f.sessionName + (f.abbr ? '' : '');
+    body += '<div style="font-size:11.5px;color:#777;margin-bottom:9px">缩写决定目录名 <code style="color:#a78bfa">D:\\ARK Server\\Servers\\&lt;缩写&gt;</code>，建后不可改</div>';
+    body += '<div style="font-size:12px;color:#999;margin-bottom:4px">缩写（2~8 位字母/数字）</div>' + lbSrvAddInp('srvAddAbbr', f.abbr, '2~8 位字母/数字');
+    body += '<div style="font-size:12px;color:#999;margin-bottom:4px">中文名（可选，用于前端显示）</div>' + lbSrvAddInp('srvAddName', f.name, '可选');
+    body += '<div style="font-size:12px;color:#999;margin-bottom:4px">地图</div>' + lbSrvAddMapTabs() + lbSrvAddMapCodeInp();
+    body += '<div style="font-size:12px;color:#999;margin-bottom:4px">进服公告</div>' + lbSrvAddMotdInp();
+    body += lbSrvAddStyleHtml();
+    body += '<div style="font-size:12px;color:#999;margin-bottom:4px">会话名（前缀 + 缩写自动拼接）</div>' + lbSrvAddInp('srvAddSess', f.sessionName, '');
+  } else if (s === 2){
+    body += '<div style="font-size:11.5px;color:#777;margin-bottom:9px">端口留空 = 自动分配（当前推算 7797 / 27032 / 32330）</div>';
+    body += '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">'
+      + '<div><div style="font-size:11.5px;color:#999;margin-bottom:4px">游戏端口</div>' + lbSrvAddInp('srvAddPort', f.port, '7797', 'number') + '</div>'
+      + '<div><div style="font-size:11.5px;color:#999;margin-bottom:4px">查询端口</div>' + lbSrvAddInp('srvAddQPort', f.queryPort, '27032', 'number') + '</div>'
+      + '<div><div style="font-size:11.5px;color:#999;margin-bottom:4px">RCON 端口</div>' + lbSrvAddInp('srvAddRPort', f.rconPort, '32330', 'number') + '</div>'
+      + '</div>';
+    body += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'
+      + '<div><div style="font-size:11.5px;color:#999;margin-bottom:4px">集群 ID</div>' + lbSrvAddInp('srvAddCluster', f.clusterId, '9102') + '</div>'
+      + '<div><div style="font-size:11.5px;color:#999;margin-bottom:4px">语言</div>' + lbSrvAddInp('srvAddCulture', f.culture, 'zh') + '</div>'
+      + '<div><div style="font-size:11.5px;color:#999;margin-bottom:4px">最大人数</div>' + lbSrvAddInp('srvAddMaxP', f.maxPlayers, '70', 'number') + '</div>'
+      + '</div>';
+    body += '<div style="font-size:11.5px;color:#999;margin-bottom:4px">平台</div>' + lbSrvAddPlatChips();
+    body += '<div style="font-size:11.5px;color:#999;margin-bottom:4px">集群目录</div>' + lbSrvAddInp('srvAddClusterDir', f.clusterDir, 'D:\\ARK Server');
+    /* v7165（用户口径「flag 默认选中应该是动态的，自动计算哪些是大部分服务器选中的」）：
+       默认值来自 /api/servers/flag_stats 的真实统计（见 lbSrvAddOpen）；
+       基座固定的 flag 单独一段灰显不可点 —— 原来把它们当普通胶囊显示「未选中」是误导：
+       实测 11/11 台都开着，但它们由后端 `_SRV_ARGV_BASE_FLAGS` 基座注入，前端选了也会被忽略。 */
+    var _optFlags = [], _baseFlags = LB_SRVADD_BASE_FLAGS || [];
+    for (var _fi = 0; _fi < LB_SRVADD_FLAGS.length; _fi++){
+      if (_baseFlags.indexOf(LB_SRVADD_FLAGS[_fi]) < 0) _optFlags.push(LB_SRVADD_FLAGS[_fi]);
+    }
+    var _stat = LB_SRVADD_FLAGSTATS;
+    var _statTip = '';
+    if (_stat && _stat.total){
+      _statTip = '<span style="color:#5a5a6a">（默认值 = ' + _stat.total + ' 台已有服中超过一半都开启的）</span>';
+    }
+    body += '<div style="font-size:12px;color:#999;margin:6px 0 5px">附加参数（点选切换）' + _statTip + '</div>';
+    body += '<div style="display:flex;flex-wrap:wrap;gap:5px">';
+    for (var i = 0; i < _optFlags.length; i++){
+      var fl = _optFlags[i], on = f.flags.indexOf(fl) >= 0;
+      var _c = (_stat && _stat.flags && _stat.flags[fl]) || 0;
+      var _tt = (_stat && _stat.total) ? (' title="' + _c + ' / ' + _stat.total + ' 台开启"') : '';
+      body += '<span class="lb-tipb" data-flag="' + fl + '"' + _tt + ' onclick="lbSrvAddToggleFlag(this)"'
+        + ' style="cursor:pointer;font-size:11px;padding:3px 9px;border-radius:9px;border:1px solid '
+        + (on ? '#7c3aed' : '#333') + ';background:' + (on ? '#3a2f55' : 'transparent')
+        + ';color:' + (on ? '#c9bcff' : '#8b8b9e') + '">' + fl + '</span>';
+    }
+    body += '</div>';
+    if (_baseFlags.length){
+      body += '<div style="font-size:11px;color:#5a5a6a;margin:7px 0 4px">'
+        + '基座固定 · 始终生效（不需选也不能取消）</div>'
+        + '<div style="display:flex;flex-wrap:wrap;gap:5px">';
+      for (var _bi = 0; _bi < _baseFlags.length; _bi++){
+        body += '<span title="由后端基座注入，无需选择"'
+          + ' style="font-size:11px;padding:3px 9px;border-radius:9px;border:1px dashed #2f2f40;'
+          + 'background:#16161f;color:#5f5f70;cursor:default">' + _baseFlags[_bi]
+          + ' <i class="mdi mdi-lock" style="font-size:10px"></i></span>';
+      }
+      body += '</div>';
+    }
+  } else if (s === 3){
+    /* v7192（用户口径「cache·从更新缓存分发 默认选这个 并放到第一个；单选样式要用项目统一风格，而不是用原生的」）：
+       · 顺序改为 cache → register → copy(disabled)，cache 为默认
+       · 原原生 <input type="radio"> 换成项目统一胶囊 .lb-srvctl-chip（同「平台」选择器） */
+    var _md = (LB_SRVADD.form && LB_SRVADD.form.mode) || 'cache';
+    body += '<div style="font-size:12px;color:#999;margin-bottom:6px">文件来源</div>';
+    body += '<div id="srvAddModeRow" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px">';
+    body += '<span class="lb-srvctl-chip' + (_md === 'cache' ? ' on' : '') + '" data-mode="cache"'
+      + ' title="从 D:\\Cache 分发 152 个本体文件（11.4GB），来源为官方最新"'
+      + ' onclick="lbSrvAddPickMode(this)"><i class="mdi mdi-package-down"></i> 从更新缓存分发</span>';
+    body += '<span class="lb-srvctl-chip' + (_md === 'register' ? ' on' : '') + '" data-mode="register"'
+      + ' title="目录里已有 exe + acf，只写注册表"'
+      + ' onclick="lbSrvAddPickMode(this)"><i class="mdi mdi-link-variant"></i> 仅注册已有目录</span>';
+    /* v7192b（用户口径「span.lb-srvctl-chip.is-off 这个可以隐藏掉」）：copy 模式未开放 ⇒ 直接不渲染。
+       原来渲染成灰胶囊会占宽度、也会让人问"为什么有个不能点的东西"。 */
+    body += '</div>';
+    var _modeHint = {
+      cache: '从官方最新缓存分发本体，断点续跑 + 逐文件自检；API 插件 / MOD / 汉化包同时走缓存路线。',
+      register: '只把已就绪的目录登记进注册表（要求目录里已有 AsaApiLoader.exe 与 appmanifest acf）。'
+    }[_md] || '';
+    body += '<div style="font-size:11px;color:#6b6f80;line-height:1.7;margin-bottom:10px">' + _modeHint + '</div>';
+    /* v7161（用户口径「config 要能选从哪个服复制」）：配置文件来源（仅 cache 模式生效）
+       v7168（用户口径「配置文件来源 样式你没改」）：与地图 TAB 统一 —— 复用 `.server-tab`，
+       第 1 枚「不复制」用 mdi-file-remove-outline，其余 11 台用 LB_SERVER_MDI 地图图标，title 给中文名+缩写。 */
+    if (_md === 'cache'){
+      var _curCfg = String((LB_SRVADD.form && LB_SRVADD.form.cfgFrom) || '');
+      body += '<div style="font-size:12px;color:#999;margin:10px 0 6px">配置文件来源</div>';
+      body += '<div id="srvAddCfgGrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px">';
+      body += '<span class="lb-tipb server-tab' + (!_curCfg ? ' active' : '') + '" data-cfg=""'
+        + ' title="不复制（用游戏默认配置）" onclick="lbSrvAddPickCfg(this)">'
+        + '<i class="mdi mdi-file-remove-outline"></i></span>';
+      try {
+        (LB.SERVERS || []).forEach(function(sv){
+          var ab = sv.abbr || '';
+          if (!ab || ab === String(LB_SRVADD.form.abbr || '')) return;
+          var mdi = (typeof LB_SERVER_MDI === 'object' && LB_SERVER_MDI[ab]) ? LB_SERVER_MDI[ab] : 'mdi-server';
+          var nm = String(sv.name || ab);
+          body += '<span class="lb-tipb server-tab' + (_curCfg === ab ? ' active' : '') + '" data-cfg="' + ab + '"'
+            + ' title="' + nm.replace(/"/g, '&quot;') + ' (' + ab + ')" onclick="lbSrvAddPickCfg(this)">'
+            + '<i class="mdi ' + mdi + '"></i></span>';
+        });
+      } catch(e){}
+      body += '</div>';
+      body += '<div style="font-size:11px;color:#6b6f80;margin-top:4px;line-height:1.6">'
+        + '只复制 Engine.ini / Game.ini / GameUserSettings.ini / StructUtils.ini（不含 .bak/.old），'
+        + '并自动把 Port / RCONPort / SessionName / MaxPlayers / 进服公告 改成新服的值。</div>';
+    }
+    body += '<div style="display:flex;gap:8px;margin-bottom:10px">'
+      + '<span class="lb-tipb" onclick="lbSrvAddPlan()" style="cursor:pointer;padding:7px 14px;border-radius:6px;background:#7c3aed;color:#fff;font-size:12.5px">'
+      + '<i class="mdi mdi-clipboard-check-outline"></i> 预演（不写任何文件）</span></div>';
+    body += '<div id="srvAddPlanBox">' + lbSrvAddPlanHtml() + '</div>';
+  } else {
+    body += '<div id="srvAddResultBox">' + lbSrvAddResultHtml() + '</div>';
+  }
+  /* 底部按钮 */
+  var btn = 'padding:7px 14px;border-radius:6px;border:none;background:#7c3aed;color:#fff;cursor:pointer;font-size:13px';
+  var btn2 = 'padding:7px 14px;border-radius:6px;border:1px solid #333;background:transparent;color:#bbb;cursor:pointer;font-size:13px';
+  var foot = '';
+  if (s < 4){
+    foot += '<span onclick="lbSrvAddClose()" style="' + btn2 + '">取消</span>';
+    if (s > 1) foot += '<span onclick="lbSrvAddPrev()" style="' + btn2 + '">上一步</span>';
+    if (s < 3) foot += '<span onclick="lbSrvAddNext()" style="' + btn + '">下一步</span>';
+    if (s === 3){
+      var can = !!(LB_SRVADD.plan && LB_SRVADD.plan.ok);
+      foot += '<span onclick="' + (can ? 'lbSrvAddNext()' : 'lbToast(\'请先预演并通过\')') + '"'
+        + ' style="' + (can ? btn : btn2) + '">下一步</span>';
+    }
+  } else {
+    foot += '<span onclick="lbSrvAddClose()" style="' + btn2 + '">关闭</span>';
+    if (LB_SRVADD.result && LB_SRVADD.result.ok){
+      foot += '<span onclick="lbSrvAddClose();lbRuleCfgOpen()" style="' + btn + '">去规则页</span>';
+    }
+  }
+  var html = '<div class="lb-modal-scroll" style="background:#1a1a24;border:1px solid #7c3aed55;border-radius:12px;width:600px;max-width:94vw;box-shadow:0 10px 40px rgba(0,0,0,.6);max-height:88vh;overflow:hidden;display:flex;flex-direction:column">'
+    + '<div class="lw-head"><span class="lw-title"><i class="mdi mdi-server-plus"></i> 新建服务器</span>'
+    + '<button class="lw-x" onclick="lbSrvAddClose()" title="关闭" aria-label="关闭"><i class="mdi mdi-close"></i></button></div>'
+    + '<div class="lw-body" style="padding:12px 16px 13px;overflow:auto">'
+    + lbSrvAddStepBar()
+    + body
+    + '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap">' + foot + '</div>'
+    + '</div></div>';
+  ov.innerHTML = html;
+  var ab = document.getElementById('srvAddAbbr');
+  if (ab && s === 1){
+    ab.focus();
+    ab.oninput = function(){
+      var v = (ab.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      if (ab.value !== v) ab.value = v;
+      var se = document.getElementById('srvAddSess');
+      if (se) se.value = 'Chishibaba9102-Pocalypse(Never Resets)-' + v;
+    };
+  }
+}
+
+function lbSrvAddToggleFlag(el){
+  if (!LB_SRVADD) return;
+  var fl = el.getAttribute('data-flag'), fs = LB_SRVADD.form.flags, i = fs.indexOf(fl);
+  if (i >= 0) fs.splice(i, 1); else fs.push(fl);
+  lbSrvAddRender();
+}
+
+function lbSrvAddModeChange(){
+  var es = document.getElementsByName('srvAddMode');
+  for (var i = 0; i < es.length; i++){ if (es[i].checked) LB_SRVADD.form.mode = es[i].value; }
+  /* v7161：切到 cache 要立刻出现「配置文件来源」下拉、切走要立刻收起 —— 当场重绘一次。
+     同时清掉旧预演结果：模式变了，上一轮预演结论已失效。 */
+  LB_SRVADD.plan = null;
+  if (LB_SRVADD.step === 3) lbSrvAddRender();
+}
+
+/* v7192（用户口径「单选样式要用项目统一风格，而不是用原生的」）：
+   文件来源改用项目统一胶囊 `.lb-srvctl-chip`（同「平台」选择器），不再用原生 radio。 */
+function lbSrvAddPickMode(el){
+  if (!LB_SRVADD || !el) return;
+  var m = el.getAttribute('data-mode') || '';
+  if (!m || m === 'copy') return;
+  LB_SRVADD.form.mode = m;
+  /* 换模式 ⇒ 上一轮预演结论失效，且 cache/register 的必填项与步骤提示不同 ⇒ 当场重绘 */
+  LB_SRVADD.plan = null;
+  if (LB_SRVADD.step === 3) lbSrvAddRender();
+}
+
+/* v7161：配置文件来源下拉变更 —— 立即写回 form，且清掉旧预演结果
+   （换了源服就必须重新预演，否则预演与执行不一致）。 */
+function lbSrvAddCfgChange(){
+  if (!LB_SRVADD) return;
+  var e = document.getElementById('srvAddCfgFrom');
+  LB_SRVADD.form.cfgFrom = e ? String(e.value || '') : '';
+  LB_SRVADD.plan = null;
+  if (LB_SRVADD.step === 3) lbSrvAddRender();
+}
+
+/* v7168：配置文件来源改为 TAB 后的点选处理（与 lbSrvAddCfgChange 同语义：
+   换源必须清空旧预演 —— 否则预演结论与执行参数不一致）。 */
+function lbSrvAddPickCfg(el){
+  if (!LB_SRVADD || !el) return;
+  var ab = el.getAttribute('data-cfg') || '';
+  LB_SRVADD.form.cfgFrom = ab;
+  /* v7192：手改标记 —— 与「自动跟着地图变」区分开（自动值记在 cfgAuto） */
+  LB_SRVADD.form.cfgEdited = true;
+  var grid = document.getElementById('srvAddCfgGrid');
+  if (grid){
+    Array.prototype.forEach.call(grid.querySelectorAll('.server-tab'), function(b){
+      b.classList.toggle('active', (b.getAttribute('data-cfg') || '') === ab);
+    });
+  }
+  LB_SRVADD.plan = null;
+  if (LB_SRVADD.step === 3) lbSrvAddRender();
+}
+
+function lbSrvAddCollect(){
+  function v(id){ var e = document.getElementById(id); return e ? String(e.value || '').trim() : ''; }
+  var f = LB_SRVADD.form;
+  f.abbr = v('srvAddAbbr') || f.abbr;
+  f.name = v('srvAddName');
+  /* v7165：地图/平台已改为 TAB / 胶囊，不再是 <select>；点选时已直接写回 form，
+     故不再从 DOM 读（否则会用不存在的 id 把值清空）。保留 select 式回读仅为兼容旧缓存页面。 */
+  if (document.getElementById('srvAddMap')) f.map = v('srvAddMap');
+  /* v7169：地图改为「以输入框为准」—— TAB 只是快捷填入 */
+  if (document.getElementById('srvAddMapCode')) f.map = v('srvAddMapCode');
+  if (document.getElementById('srvAddPlatform')) f.platform = v('srvAddPlatform');
+  if (document.getElementById('srvAddSess')) f.sessionName = v('srvAddSess');
+  if (document.getElementById('srvAddPort')) f.port = v('srvAddPort');
+  if (document.getElementById('srvAddQPort')) f.queryPort = v('srvAddQPort');
+  if (document.getElementById('srvAddRPort')) f.rconPort = v('srvAddRPort');
+  if (document.getElementById('srvAddCluster')) f.clusterId = v('srvAddCluster');
+  if (document.getElementById('srvAddCulture')) f.culture = v('srvAddCulture');
+  if (document.getElementById('srvAddMaxP')) f.maxPlayers = v('srvAddMaxP');
+  if (document.getElementById('srvAddCfgFrom')) f.cfgFrom = v('srvAddCfgFrom');   /* v7161 */
+  if (document.getElementById('srvAddMotd')) f.motd = v('srvAddMotd');            /* v7190 进服公告 */
+  if (document.getElementById('srvAddPlatform')) f.platform = v('srvAddPlatform');
+  if (document.getElementById('srvAddClusterDir')) f.clusterDir = v('srvAddClusterDir');
+  return f;
+}
+
+function lbSrvAddPayload(f){
+  /* v7177：外观四件套来自内置 AI（f.style）；AI 失败时留空，后端按主色派生 / 中性兜底。 */
+  var _st = (f && f.style) || {};
+  var _meta = { name: (f && f.name) || (f && f.abbr) || '' };
+  if (_st.mdi) _meta.icon = _st.mdi;
+  if (_st.emoji) _meta.emoji = _st.emoji;
+  if (_st.primary_color) _meta.primary_color = _st.primary_color;
+  if (_st.light_color) _meta.light_color = _st.light_color;
+  if (_st.dark_color) _meta.dark_color = _st.dark_color;
+  return { abbr: f.abbr, map: f.map, sessionName: f.sessionName,
+           port: f.port, queryPort: f.queryPort, rconPort: f.rconPort,
+           clusterId: f.clusterId, clusterDir: f.clusterDir, culture: f.culture,
+           maxPlayers: f.maxPlayers, platform: f.platform,
+           flags: f.flags, useDll: !!f.useDll, mode: f.mode,
+           cfgFrom: String(f.cfgFrom || ''),   /* v7161：配置文件来源（空 = 不复制） */
+           motd: String(f.motd || ''),         /* v7190：进服公告（写入 ini 的 [MessageOfTheDay]） */
+           meta: _meta };
+}
+
+/* v7193（根因修复）：原来固定返回 `?username=..&nick=..`，而调用处若已有 query（如
+   `/create/status?jobId=xxx`）就会拼成 **两个问号** ⇒
+       .../create/status?jobId=sc123?username=whiterober&nick=...
+   `parse_qs` 把 `username` 解析成 `sc123?username=whiterober` ⇒ 后端 `unknown user` ⇒ **401**。
+   建服进度轮询（create/status）与归档恢复轮询（restore/status）因此**从未成功拿到过状态**，
+   旧代码不看 HTTP 状态码 ⇒ 表现为「一直停在正在创建…」。
+   ⇒ 增加 `sep` 参数：调用处已有 query 时传 `'&'`。 */
+function lbSrvAddAuthQs(sep){
+  var u = (typeof lbSrvCtlUser === 'function') ? lbSrvCtlUser() : '';
+  var n = (typeof lbSrvCtlNick === 'function') ? lbSrvCtlNick() : '';
+  return (sep || '?') + 'username=' + encodeURIComponent(u) + '&nick=' + encodeURIComponent(n);
+}
+
+function lbSrvAddNext(){
+  if (!LB_SRVADD) return;
+  var f = lbSrvAddCollect();
+  if (LB_SRVADD.step === 1){
+    if (!/^[A-Za-z0-9]{2,8}$/.test(f.abbr)){ lbToast('缩写需 2~8 位字母/数字'); return; }
+    if (!f.sessionName){ lbToast('会话名不能为空'); return; }
+    /* v7169：地图代号必须 `_WP` 结尾（ARK 官方约定；用户口径要求强制） */
+    if (!f.map){ lbToast('请填写地图代号'); return; }
+    if (!LB_SRVADD_MAP_RE.test(f.map)){
+      lbToast('地图代号需以 _WP 结尾：' + f.map);
+      var mc = document.getElementById('srvAddMapCode');
+      if (mc){ try{ mc.focus(); }catch(e){} }
+      return;
+    }
+  }
+  if (LB_SRVADD.step === 3 && !(LB_SRVADD.plan && LB_SRVADD.plan.ok)){
+    lbToast('请先预演并通过'); return;
+  }
+  LB_SRVADD.step = Math.min(4, LB_SRVADD.step + 1);
+  lbSrvAddRender();
+  if (LB_SRVADD.step === 4 && !LB_SRVADD.result && !LB_SRVADD.jobId) lbSrvAddCreate();
+}
+
+function lbSrvAddPrev(){
+  if (!LB_SRVADD) return;
+  lbSrvAddCollect();
+  LB_SRVADD.step = Math.max(1, LB_SRVADD.step - 1);
+  lbSrvAddRender();
+}
+
+function lbSrvAddPlanHtml(){
+  var p = LB_SRVADD && LB_SRVADD.plan;
+  if (!p){
+    return '<div style="font-size:12px;color:#6b6f80;padding:8px 0">尚未预演。点上方「预演」先检查端口 / 目录 / 文件是否就绪（不会写任何文件）。</div>';
+  }
+  var h = '<div style="border:1px solid ' + (p.ok ? '#2f6b4a' : '#6b2a2a') + ';border-radius:8px;padding:10px 12px;background:#16161f">';
+  h += '<div style="font-size:12.5px;margin-bottom:6px">'
+    + '<i class="mdi ' + (p.ok ? 'mdi-check-circle' : 'mdi-close-circle') + '" style="color:' + (p.ok ? '#4ade80' : '#f87171') + '"></i> '
+    + (p.ok ? '预演通过' : '预演未通过') + '</div>';
+  h += '<div style="font-size:11.5px;color:#999;line-height:1.75">'
+    + '端口：' + (p.ports ? (p.ports.port + ' / ' + p.ports.queryPort + ' / ' + p.ports.rconPort) : '-') + '<br>'
+    + '目录：<code style="color:#a78bfa">' + (p.dir || '-') + '</code>'
+    + '（存在=' + (p.dirExists ? '是' : '否') + '，exe=' + (p.exe ? '有' : '缺') + '，acf=' + (p.acf ? '有' : '缺') + '）'
+    + '</div>';
+  /* v7159：cache 模式下展示缓存与磁盘真实数字（后端现算） */
+  if (p.cache){
+    var _c = p.cache;
+    h += '<div style="font-size:11.5px;color:#999;line-height:1.75;margin-top:6px;padding-top:6px;border-top:1px solid #262631">'
+      + '缓存：<code style="color:#a78bfa">' + String(_c.path || '-').replace(/</g, '&lt;') + '</code>'
+      + (_c.hasContent ? '<span style="color:#4ade80"> 有内容</span>' : '<span style="color:#f87171"> 无内容</span>')
+      + '<br>本体 ' + (_c.realGB != null ? _c.realGB : '?') + ' GB · buildId ' + String(_c.buildId || '-')
+      + ' · 文件 ' + (p.cacheFiles != null ? p.cacheFiles : '?') + ' 个<br>'
+      + '磁盘：可用 ' + _c.freeGB + ' GB / 需 ' + _c.needGB + ' GB '
+      + '<span style="color:' + (_c.diskOK ? '#4ade80' : '#f87171') + '">' + (_c.diskOK ? '够' : '不足') + '</span>'
+      + '</div>';
+  }
+  /* v7161：配置文件来源展示 */
+  if (p.cfg){
+    var _cf = p.cfg;
+    h += '<div style="font-size:11.5px;color:#999;line-height:1.7;margin-top:6px;padding-top:6px;border-top:1px solid #262631">'
+      + '配置来源：' + (_cf.ok
+          ? '<span style="color:#4ade80">' + String(_cf.src || '').replace(/</g, '&lt;') + '</span>'
+            + '（' + ((_cf.files || []).length) + ' 个文件）'
+          : '<span style="color:#f87171">' + String(_cf.error || '不可用').replace(/</g, '&lt;') + '</span>')
+      + '</div>';
+    if (_cf.ok && _cf.rewrite){
+      /* v7192b：原来只硬编码列 4 个字段 ⇒ 后端已经会改写 `Message`（进服公告）但界面上看不到，
+         用户会以为"公告不会被改"。改为**遍历后端返回的 rewrite 全部键**，并按已知顺序优先排列。 */
+      var _rw = _cf.rewrite, _rwTxt = [];
+      var _rwLabel = { Port: 'Port', RCONPort: 'RCONPort', SessionName: 'SessionName',
+                       MaxPlayers: 'MaxPlayers', Message: '进服公告' };
+      var _rwOrder = ['Port', 'RCONPort', 'SessionName', 'MaxPlayers', 'Message'];
+      var _rwKeys = _rwOrder.filter(function(k){ return _rw[k]; })
+        .concat(Object.keys(_rw).filter(function(k){ return _rwOrder.indexOf(k) < 0 && _rw[k]; }));
+      _rwKeys.forEach(function(k){
+        _rwTxt.push((_rwLabel[k] || k) + ' → ' + String(_rw[k]).replace(/</g, '&lt;'));
+      });
+      if (_rwTxt.length){
+        h += '<div style="font-size:11px;color:#7a7a8e;line-height:1.6;margin-top:2px">将改写：'
+          + _rwTxt.join(' · ') + '</div>';
+      }
+      if (_cf.excluded){
+        h += '<div style="font-size:11px;color:#5a5a6a;margin-top:2px">' + String(_cf.excluded).replace(/</g, '&lt;') + '</div>';
+      }
+    }
+  }
+  /* v7163：基础插件（汉化包 / API 插件 / 策略 MOD）展示 */
+  var _pk = [];
+  function _mb(n){ return (n / 1048576).toFixed(1) + ' MB'; }
+  if (p.zh){
+    if (p.zh.ok !== false){
+      _pk.push('<span style="color:#4ade80"><i class="mdi mdi-translate"></i> 汉化包 ' + String(p.zh.ver || '?') + '</span>'
+        + '<span style="color:#7a7a8e"> ' + (p.zh.count || 0) + ' 个文件 · ' + _mb(p.zh.total || 0) + '</span>');
+    } else {
+      _pk.push('<span style="color:#f87171"><i class="mdi mdi-translate-off"></i> 汉化包不可用</span>'
+        + '<span style="color:#7a7a8e"> ' + String(p.zh.error || '').replace(/</g, '&lt;') + '</span>');
+    }
+  }
+  if (p.api){
+    if (p.api.ok !== false){
+      _pk.push('<span style="color:#4ade80"><i class="mdi mdi-puzzle"></i> API 插件</span>'
+        + '<span style="color:#7a7a8e"> 从 ' + String(p.api.src || '') + ' · ' + (p.api.count || 0)
+        + ' 个文件 · ' + _mb(p.api.total || 0) + '</span>');
+      _pk.push('<span style="color:#5a5a6a">已排除 ArkApi/Cache 与所有 .pdb · 自研插件配置将改写为本服路径</span>');
+    } else {
+      _pk.push('<span style="color:#fbbf24"><i class="mdi mdi-puzzle-outline"></i> API 插件跳过</span>'
+        + '<span style="color:#7a7a8e"> ' + String(p.api.error || '').replace(/</g, '&lt;') + '</span>');
+    }
+  }
+  if (p.mod){
+    if (p.mod.ok !== false){
+      var _pids = (p.mod.pids || []);
+      if (_pids.length){
+        _pk.push('<span style="color:#4ade80"><i class="mdi mdi-package-variant-closed"></i> 策略 MOD</span>'
+          + '<span style="color:#7a7a8e"> ' + _pids.join(', ') + ' · ' + (p.mod.count || 0)
+          + ' 个文件 · ' + _mb(p.mod.total || 0) + '</span>');
+      } else {
+        _pk.push('<span style="color:#7a7a8e"><i class="mdi mdi-package-variant"></i> 策略里无 MOD（跳过）</span>');
+      }
+    } else {
+      _pk.push('<span style="color:#fbbf24"><i class="mdi mdi-package-variant"></i> MOD 跳过</span>'
+        + '<span style="color:#7a7a8e"> ' + String(p.mod.error || '').replace(/</g, '&lt;') + '</span>');
+    }
+  }
+  if (_pk.length){
+    h += '<div style="font-size:11.5px;color:#999;line-height:1.85;margin-top:6px;padding-top:6px;border-top:1px solid #262631">'
+      + '<div style="color:#c8c8d8;margin-bottom:2px">自动带上的基础插件</div>'
+      + _pk.map(function(x){ return '<div>' + x + '</div>'; }).join('')
+      + '</div>';
+  }
+  if (p.argvPreview){
+    h += '<div style="font-size:11px;color:#777;margin-top:6px">命令行预览</div>'
+      + '<div style="font-size:10.5px;color:#8fb0d0;background:#0f0f16;border-radius:5px;padding:6px 8px;word-break:break-all;max-height:80px;overflow:auto">'
+      + String(p.argvPreview).replace(/</g, '&lt;') + '</div>';
+  }
+  if ((p.errors || []).length){
+    h += '<div style="font-size:11.5px;color:#f87171;margin-top:6px">';
+    for (var i = 0; i < p.errors.length; i++) h += '· ' + String(p.errors[i]).replace(/</g, '&lt;') + '<br>';
+    h += '</div>';
+  }
+  if ((p.warnings || []).length){
+    h += '<div style="font-size:11.5px;color:#fbbf24;margin-top:6px">';
+    for (var j = 0; j < p.warnings.length; j++) h += '· ' + String(p.warnings[j]).replace(/</g, '&lt;') + '<br>';
+    h += '</div>';
+  }
+  return h + '</div>';
+}
+
+/* v7193：向导内就地扫描残留目录（不关向导）—— 建服卡住时用它看「目录已建到哪一步」。
+   只读；不动任何文件。 */
+function lbSrvAddOrphans(){
+  var box = document.getElementById('srvAddOrphanBox');
+  if (!box) return;
+  box.innerHTML = '<div style="font-size:11.5px;color:#a78bfa;margin-top:6px">扫描中…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/orphans' + lbSrvAddAuthQs() + '&t=' + Date.now(), { cache: 'no-store' })
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (!j || !j.ok){
+        box.innerHTML = '<div style="font-size:11.5px;color:#f87171;margin-top:6px">扫描失败：'
+          + escapeHtml((j && (j.error || j.code)) || '未知') + '</div>';
+        return;
+      }
+      var arr = j.orphans || [];
+      if (!arr.length){
+        box.innerHTML = '<div style="font-size:11.5px;color:#4ade80;margin-top:6px">'
+          + '<i class="mdi mdi-check-circle"></i> 没有残留目录（注册表一致）</div>';
+        return;
+      }
+      var h = '<div style="font-size:11.5px;color:#fbbf24;margin-top:6px">'
+        + '<i class="mdi mdi-alert-outline"></i> 发现 ' + arr.length + ' 个未注册目录：</div>'
+        + '<div style="font-size:11px;color:#999;line-height:1.8;margin-top:3px">';
+      arr.forEach(function(o){
+        h += '· <b style="color:#ddd">' + escapeHtml(o.abbr) + '</b> '
+          + '存档' + (o.hasSaved ? '<span style="color:#4ade80">有</span>' : '<span style="color:#6b7280">无</span>')
+          + ' · 本体' + (o.hasContent ? '<span style="color:#4ade80">有</span>' : '<span style="color:#6b7280">无</span>')
+          + ' · ArkApi' + (o.hasArkApi ? '<span style="color:#4ade80">有</span>' : '<span style="color:#f87171">无</span>')
+          + '<br><span style="color:#5a5a6a;word-break:break-all">' + escapeHtml(o.dir) + '</span><br>';
+      });
+      h += '</div><div style="font-size:11px;color:#6b6f80;margin-top:4px">'
+        + '「ArkApi 无」= 任务在安装 API 插件前就中断了（本体已复制部分可断点续跑，重试即可）。</div>';
+      box.innerHTML = h;
+    })
+    .catch(function(e){
+      box.innerHTML = '<div style="font-size:11.5px;color:#f87171;margin-top:6px">网络错误：'
+        + escapeHtml(String(e).slice(0, 80)) + '</div>';
+    });
+}
+
+function lbSrvAddResultHtml(){
+  var r = LB_SRVADD && LB_SRVADD.result;
+  var jb = LB_SRVADD && LB_SRVADD.job;
+  /* v7193：cache 模式异步复制中 —— 显示进度条（pct / stage / 已复制文件数）
+     v7193 修正：判断条件从 `jb.jobId` 改为「有 job 对象且 state 不是终态」——
+     404/401 响应体里没有 jobId，原来会掉到「正在创建…」这个死文案上。 */
+  var _jbs = String((jb && jb.state) || '');
+  if (!r && jb && (jb.jobId || _jbs) && _jbs !== 'fail' && _jbs !== 'cancelled'){
+    var _pct = Math.max(0, Math.min(100, jb.pct || 0));
+    var _waited = LB_SRVADD.pollAt ? Math.floor((Date.now() - LB_SRVADD.pollAt) / 1000) : 0;
+    var g = '<div style="border:1px solid #3a3a4a;border-radius:8px;padding:10px 12px;background:#16161f">';
+    g += '<div style="font-size:12.5px;color:#ddd;margin-bottom:6px">'
+      + '<i class="mdi mdi-progress-clock" style="color:#a78bfa"></i> '
+      + (_jbs === 'starting' ? '任务已提交，等待后端启动…'
+         : _jbs === 'done' ? '完成' : '正在复制本体文件')
+      + ' <span id="srvAddWait" style="font-size:11px;color:#6b6f80;margin-left:6px">已等待 '
+      + _waited + ' 秒</span></div>';
+    g += '<div style="height:6px;border-radius:3px;background:#262631;overflow:hidden;margin-bottom:6px">'
+      + '<div style="height:100%;width:' + _pct + '%;background:#7c3aed;transition:width .2s"></div></div>';
+    g += '<div style="font-size:11.5px;color:#999;line-height:1.7">'
+      + '进度 ' + _pct + '% · ' + String(jb.stage || '-').replace(/</g, '&lt;')
+      + (jb.state ? (' · state=' + String(jb.state)) : '') + '<br>'
+      + '已复制 ' + (jb.copied || 0) + ' / ' + (jb.files || jb.total || '?') + ' 个文件'
+      + (jb.skipped ? ('（跳过已存在 ' + jb.skipped + '）') : '')
+      + (jb.bytes ? (' · ' + (jb.bytes / 1073741824).toFixed(2) + ' GB') : '')
+      + (jb.cur ? '<br><span style="color:#6b6f80;word-break:break-all">' + String(jb.cur).slice(0, 80).replace(/</g, '&lt;') + '</span>' : '')
+      + '</div>'
+      + (LB_SRVADD.pollErr
+          ? ('<div style="font-size:11px;color:#fbbf24;margin-top:6px"><i class="mdi mdi-alert-outline"></i> '
+             + String(LB_SRVADD.pollErr).replace(/</g, '&lt;') + '</div>')
+          : '')
+      + '<div style="font-size:11px;color:#5a5a6a;margin-top:6px">'
+      + 'jobId <code style="color:#7a7a8e">' + String((jb && jb.jobId) || (LB_SRVADD && LB_SRVADD.jobId) || '-') + '</code>'
+      + ' —— 11.4 GB 通常需要 2~6 分钟，可关闭本窗口稍后回来查看</div>'
+      + '</div>';
+    return g;
+  }
+  if (!r){
+    var _w2 = LB_SRVADD.pollAt ? Math.floor((Date.now() - LB_SRVADD.pollAt) / 1000) : 0;
+    return '<div style="font-size:12px;color:#6b6f80;padding:8px 0">'
+      + '正在创建… <span id="srvAddWait" style="color:#5a5a6a">已等待 ' + _w2 + ' 秒</span>'
+      + '<div style="font-size:11px;color:#5a5a6a;margin-top:4px">等待后端返回任务号；若超过 30 秒无变化，请看下方诊断入口</div>'
+      + '<div style="margin-top:8px"><span class="lb-tipb" onclick="lbSrvAddOrphans()"'
+      + ' style="cursor:pointer;font-size:11.5px;padding:4px 10px;border-radius:7px;border:1px solid #444;color:#bbb">'
+      + '扫描残留目录</span>'
+      + (LB_SRVADD.jobId ? ('<span class="lb-tipb" onclick="lbSrvAddPoll(\'' + String(LB_SRVADD.jobId) + '\')"'
+          + ' style="cursor:pointer;font-size:11.5px;padding:4px 10px;border-radius:7px;border:1px solid #7c3aed;color:#c9bcff;margin-left:6px">'
+          + '重新查询进度</span>') : '')
+      + '</div><div id="srvAddOrphanBox"></div></div>';
+  }
+  var h = '<div style="border:1px solid ' + (r.ok ? '#2f6b4a' : '#6b2a2a') + ';border-radius:8px;padding:10px 12px;background:#16161f">';
+  h += '<div style="font-size:13px;margin-bottom:8px">'
+    + '<i class="mdi ' + (r.ok ? 'mdi-check-circle' : 'mdi-close-circle') + '" style="color:' + (r.ok ? '#4ade80' : '#f87171') + '"></i> '
+    + (r.ok ? '创建成功' : '创建失败') + '</div>';
+  if (!r.ok){
+    h += '<div style="font-size:12px;color:#f87171">' + String(r.error || r.code || '未知错误').replace(/</g, '&lt;') + '</div>';
+    if ((r.errors || []).length){
+      h += '<div style="font-size:11.5px;color:#f87171;margin-top:6px">';
+      for (var i = 0; i < r.errors.length; i++) h += '· ' + String(r.errors[i]).replace(/</g, '&lt;') + '<br>';
+      h += '</div>';
+    }
+  } else {
+    h += '<div style="font-size:11.5px;color:#999;line-height:1.8">'
+      + '缩写：<b style="color:#ddd">' + r.abbr + '</b>（' + (r.created ? '新建' : '已存在并更新') + '）<br>'
+      + '备份：' + (r.backup || '-') + '</div>';
+    var n = r.network || {};
+    if (n && n.layers){
+      var L = n.layers;
+      function ln(k, lbl){
+        var x = L[k] || {};
+        var col = (x.ok === true) ? '#4ade80' : (x.ok === false ? '#f87171' : '#8b8e9e');
+        var ic = (x.ok === true) ? 'mdi-check-circle' : (x.ok === false ? 'mdi-close-circle' : 'mdi-help-circle');
+        return '<div style="font-size:11.5px;color:#ccc"><i class="mdi ' + ic + '" style="color:' + col + ';font-size:13px"></i> '
+          + lbl + '：' + (x.ok === true ? '正常' : (x.ok === false ? '异常' : '无法判定'))
+          + (x.note ? '<span style="color:#777"> — ' + String(x.note).replace(/</g, '&lt;') + '</span>' : '') + '</div>';
+      }
+      h += '<div style="margin-top:8px;padding-top:8px;border-top:1px solid #262631">'
+        + '<div style="font-size:12px;color:#999;margin-bottom:5px">网络体检（verdict=' + (n.verdict || '?') + '）</div>'
+        + ln('L1', '配置') + ln('L2', '端口监听') + ln('L3', '防火墙') + ln('L4', '公网证据') + '</div>';
+      if ((n.actions || []).length){
+        h += '<div style="font-size:11px;color:#fbbf24;margin-top:6px">需人工执行的修复命令：</div>'
+          + '<div style="font-size:10.5px;color:#8fb0d0;background:#0f0f16;border-radius:5px;padding:6px 8px;word-break:break-all;max-height:90px;overflow:auto">'
+          + n.actions.map(function(x){ return String(x).replace(/</g, '&lt;'); }).join('<br>') + '</div>';
+      }
+    }
+    h += '<div style="margin-top:8px;font-size:11.5px;color:#999;line-height:1.8">'
+      + '下一步：<br>· 点「去规则页」核对启动参数<br>· 面板「服务器」里启动该服<br>· 用手机 4G 实测玩家能否搜到（端口映射无法自动判定）</div>';
+  }
+  return h + '</div>';
+}
+
+function lbSrvAddPlan(){
+  if (!LB_SRVADD || LB_SRVADD.busy) return;
+  var f = lbSrvAddCollect();
+  if (!/^[A-Za-z0-9]{2,8}$/.test(f.abbr)){ lbToast('缩写需 2~8 位字母/数字'); return; }
+  LB_SRVADD.busy = true;
+  var box = document.getElementById('srvAddPlanBox');
+  if (box) box.innerHTML = '<div style="font-size:12px;color:#6b6f80;padding:8px 0">预演中…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/plan' + lbSrvAddAuthQs(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(lbSrvAddPayload(f))
+  }).then(function(r){ return r.json(); }).then(function(j){
+    LB_SRVADD.plan = j || {};
+    LB_SRVADD.busy = false;
+    if (LB_SRVADD.step === 3) lbSrvAddRender();
+  }).catch(function(e){
+    LB_SRVADD.busy = false;
+    LB_SRVADD.plan = { ok: false, errors: ['请求失败：' + String(e).slice(0, 120)] };
+    if (LB_SRVADD.step === 3) lbSrvAddRender();
+  });
+}
+
+function lbSrvAddCreate(){
+  if (!LB_SRVADD || LB_SRVADD.busy) return;
+  var f = lbSrvAddCollect();
+  var pl = lbSrvAddPayload(f);
+  pl.confirm = 'CREATE';
+  LB_SRVADD.busy = true;
+  LB_SRVADD.result = null;
+  LB_SRVADD.jobId = null;      /* v7159：cache 模式走异步 job，先重置避免沿用上一个 */
+  LB_SRVADD.job = null;
+  LB_SRVADD.pollAt = Date.now();     /* v7193：秒表起点（create 请求本身也可能慢） */
+  LB_SRVADD.pollErr = '';
+  lbSrvAddRender();
+  /* v7193：create 请求加 130 秒超时 —— 原来没有超时，请求挂住就永远停在「正在创建…」 */
+  var _ac = null, _to = null;
+  try {
+    if (typeof AbortController === 'function'){ _ac = new AbortController(); }
+  } catch (eAC){ _ac = null; }
+  var _fopts = { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                 body: JSON.stringify(pl) };
+  if (_ac) _fopts.signal = _ac.signal;
+  if (_ac){ _to = setTimeout(function(){ try { _ac.abort(); } catch (eA){} }, 130000); }
+  fetch(lbSrvCtlApi() + '/api/servers/create' + lbSrvAddAuthQs(), _fopts)
+  .then(function(r){ return r.json(); }).then(function(j){
+    if (_to){ clearTimeout(_to); _to = null; }
+    j = j || {};
+    /* v7159：cache 模式返回 202 + jobId —— 11.4GB 复制超过 Cloudflare 100 秒上限，
+       必须改成后台任务 + 轮询，否则前端会收到 524。 */
+    if (j.jobId){
+      LB_SRVADD.jobId = j.jobId;
+      LB_SRVADD.job = j;
+      LB_SRVADD.busy = false;
+      if (LB_SRVADD.step === 4) lbSrvAddRender();
+      lbSrvAddPoll(j.jobId);
+      return;
+    }
+    LB_SRVADD.result = j;
+    LB_SRVADD.busy = false;
+    if (LB_SRVADD.step === 4) lbSrvAddRender();
+    if (LB_SRVADD.result.ok){
+      try{ lbToast('创建成功：' + LB_SRVADD.result.abbr); }catch(e){}
+      try{ if (typeof lbLoadThemes === 'function') lbLoadThemes(); }catch(e2){}
+    }
+  }).catch(function(e){
+    if (_to){ clearTimeout(_to); _to = null; }
+    var _msg = String((e && e.message) || e);
+    var _isAbort = (e && (e.name === 'AbortError' || _msg.indexOf('abort') >= 0));
+    LB_SRVADD.result = { ok: false, code: _isAbort ? 'create_timeout' : 'create_net',
+      error: (_isAbort
+        ? '建服请求超过 130 秒未返回（可能已在后台执行）—— 请点「扫描残留目录」检查实际状态'
+        : '请求失败：' + _msg.slice(0, 120)) };
+    LB_SRVADD.busy = false;
+    if (LB_SRVADD.step === 4) lbSrvAddRender();
+  });
+}
+
+/* v7193（用户报「div 这个提示很久没变」· 根因修复）：
+   原实现只看 `j.state`，**不看 HTTP 状态码、也不看 `j.ok`** ⇒
+     · 404 `job_not_found`（后端重启 / job 过期）  → state 为空 → 掉到「正在创建…」并**无限重试**
+     · 401 token 失效 / 500 后端异常                → 同样无限重试
+   而且 `LB_SRVADD.job = j` 把错误体存成了 job（没有 jobId）⇒ 界面连进度条都进不去。
+   修法：
+     ① 先判 `r.ok`（HTTP）与 `j.ok`，不通过 ⇒ 明确失败 + 停止轮询 + 显示 code/error
+     ② 独立心跳 interval 每秒刷新「已等待 N 秒」，**即使某次请求卡住**也能看出还在动
+     ③ 硬超时（30 分钟，与后端 `_SRV_CREATE_JOBS` 清理阈值一致）
+     ④ 失败时保留 jobId，给「重新查询」按钮（后端 job 还在的话可续看） */
+var _lbSrvAddPollTimer = null;   /* 心跳 interval（秒表 + 超时检查） */
+
+function lbSrvAddPollStop(){
+  if (_lbSrvAddPollTimer){ clearInterval(_lbSrvAddPollTimer); _lbSrvAddPollTimer = null; }
+}
+
+function lbSrvAddPoll(jobId){
+  lbSrvAddPollStop();
+  var tries = 0;
+  if (!LB_SRVADD) return;
+  LB_SRVADD.pollAt = Date.now();
+  LB_SRVADD.pollErr = '';
+
+  /* ② 心跳：只改「已等待」文本 + 做硬超时，不整框重绘（避免打断用户看进度） */
+  _lbSrvAddPollTimer = setInterval(function(){
+    if (!LB_SRVADD || LB_SRVADD.jobId !== jobId){ lbSrvAddPollStop(); return; }
+    var sec = Math.floor((Date.now() - (LB_SRVADD.pollAt || Date.now())) / 1000);
+    var el = document.getElementById('srvAddWait');
+    if (el) el.textContent = '已等待 ' + sec + ' 秒';
+    if (sec > 1800){
+      lbSrvAddPollStop();
+      LB_SRVADD.result = { ok: false, code: 'timeout',
+        error: '超过 30 分钟未完成（jobId=' + jobId + '）—— 请到「扫描残留目录」检查实际状态' };
+      LB_SRVADD.busy = false;
+      if (LB_SRVADD.step === 4) lbSrvAddRender();
+    }
+  }, 1000);
+
+  var tick = function(){
+    tries++;
+    if (!LB_SRVADD || LB_SRVADD.jobId !== jobId){ lbSrvAddPollStop(); return; }
+    fetch(lbSrvCtlApi() + '/api/servers/create/status?jobId=' + encodeURIComponent(jobId) + lbSrvAddAuthQs('&'), {
+      cache: 'no-store'
+    }).then(function(r){
+      return r.text().then(function(t){
+        var j = null; try { j = JSON.parse(t); } catch (eJ){ j = null; }
+        return { status: r.status, j: j, raw: t };
+      });
+    }).then(function(x){
+      if (!LB_SRVADD || LB_SRVADD.jobId !== jobId){ lbSrvAddPollStop(); return; }
+      var j = x.j || {};
+      /* ① 只要 HTTP 非 200 或业务 ok=false ⇒ 明确失败，绝不静默重试 */
+      if (x.status !== 200 || j.ok === false){
+        lbSrvAddPollStop();
+        var why = j.error || j.code || ('HTTP ' + x.status);
+        LB_SRVADD.pollErr = String(why);
+        LB_SRVADD.result = { ok: false, code: j.code || ('http_' + x.status),
+          error: '进度查询失败：' + why + '（jobId=' + jobId + '）' };
+        LB_SRVADD.busy = false;
+        if (LB_SRVADD.step === 4) lbSrvAddRender();
+        return;
+      }
+      LB_SRVADD.job = j;
+      var st = String(j.state || '');
+      if (st === 'done'){
+        lbSrvAddPollStop();
+        LB_SRVADD.result = j.result || { ok: true, abbr: j.abbr };
+        LB_SRVADD.busy = false;
+        if (LB_SRVADD.step === 4) lbSrvAddRender();
+        try{ lbToast('创建成功：' + (j.abbr || '')); }catch(e){}
+        try{ if (typeof lbLoadThemes === 'function') lbLoadThemes(); }catch(e2){}
+        return;
+      }
+      if (st === 'fail' || st === 'cancelled'){
+        lbSrvAddPollStop();
+        LB_SRVADD.result = { ok: false, error: j.error || ('任务' + st) };
+        LB_SRVADD.busy = false;
+        if (LB_SRVADD.step === 4) lbSrvAddRender();
+        return;
+      }
+      if (LB_SRVADD.step === 4) lbSrvAddRender();
+      setTimeout(tick, 1500);
+    }).catch(function(e){
+      if (!LB_SRVADD || LB_SRVADD.jobId !== jobId){ lbSrvAddPollStop(); return; }
+      /* 网络异常：最多重试 10 次（约 20 秒），之后明确失败 —— 不再无限重试 */
+      if (tries > 10){
+        lbSrvAddPollStop();
+        LB_SRVADD.result = { ok: false, code: 'poll_net',
+          error: '进度查询连续失败：' + String((e && e.message) || e).slice(0, 120)
+                 + '（jobId=' + jobId + '）' };
+        LB_SRVADD.busy = false;
+        if (LB_SRVADD.step === 4) lbSrvAddRender();
+        return;
+      }
+      LB_SRVADD.pollErr = '网络异常，第 ' + tries + ' 次重试…';
+      if (LB_SRVADD.step === 4) lbSrvAddRender();
+      setTimeout(tick, 2000);
+    });
+  };
+  setTimeout(tick, 1200);
+}
+
+/* ===== v7156（S2 前端收尾）：网络体检浮窗 =====
+   S2 后端已上线 /api/net/check（单服四层）与 /api/net/check/all（全服汇总，11 台约 3 秒），
+   但一直没有前端入口 —— 本段补上「全服巡检」面板。纯只读展示，不改任何既有逻辑。
+   L1 端口冲突 = 本机是否有别的进程占着这三个端口
+   L2 本机监听 = UDP 7777/27010、TCP 32320 是否在听
+   L3 防火墙   = Windows 防火墙放行情况（防火墙全关时视为无需放行）
+   L4 外部可达 = 只能靠日志证据间接判断（UDP 无连接 + 无路由器 API，无法直接探测）
+   界面禁用 ✓/✗，一律 MDI 图标。 */
+var LB_NETCHK = { data: null, busy: 0, ms: 0 };
+var LB_NETCHK_LAYERS = [
+  { k: 'L1', t: '端口冲突' },
+  { k: 'L2', t: '本机监听' },
+  { k: 'L3', t: '防火墙' },
+  { k: 'L4', t: '外部可达' }
+];
+
+function lbNetChkNd(ok, size) {
+  var sz = size || 12;
+  if (ok === true)  return '<i class="mdi mdi-check-circle" style="color:#4ade80;font-size:' + sz + 'px"></i>';
+  if (ok === false) return '<i class="mdi mdi-close-circle" style="color:#f87171;font-size:' + sz + 'px"></i>';
+  return '<i class="mdi mdi-help-circle-outline" style="color:#6b7280;font-size:' + sz + 'px"></i>';
+}
+function lbNetChkVerdict(v) {
+  if (v === 'pass') return { i: lbNetChkNd(true, 13), t: '通过', c: '#4ade80' };
+  if (v === 'warn') return { i: '<i class="mdi mdi-alert-circle" style="color:#fbbf24;font-size:13px"></i>', t: '警示', c: '#fbbf24' };
+  if (v === 'fail') return { i: lbNetChkNd(false, 13), t: '不通过', c: '#f87171' };
+  return { i: lbNetChkNd(null, 13), t: String(v || '未知'), c: '#6b7280' };
+}
+function lbNetChkLayerText(k, l) {
+  l = l || {};
+  if (k === 'L1') {
+    if (l.ok === false) return (l.conflicts && l.conflicts.length) ? ('被占用: ' + l.conflicts.join(', ')) : '存在冲突';
+    return '无冲突';
+  }
+  if (k === 'L2') {
+    var miss = [], a, b, u = l.udp || {}, t = l.tcp || {};
+    for (a in u) { if (u.hasOwnProperty(a) && !u[a]) miss.push('UDP ' + a); }
+    for (b in t) { if (t.hasOwnProperty(b) && !t[b]) miss.push('TCP ' + b); }
+    if (miss.length) return '未监听: ' + miss.join(', ');
+    return '全部在听';
+  }
+  if (k === 'L3') {
+    if (l.note) return l.note;
+    var m = l.missing || [];
+    return m.length ? ('缺 ' + m.length + ' 条规则') : '已放行';
+  }
+  if (k === 'L4') {
+    if (l.evidence && l.evidence.length) return l.evidence.join('；');
+    return l.note || '无法直接探测';
+  }
+  return '';
+}
+function lbNetChkApi() {
+  return (typeof lbSrvCtlApi === 'function' && lbSrvCtlApi()) ? lbSrvCtlApi() : (typeof LB_API === 'string' ? LB_API : '');
+}
+function lbNetChkOpen() {
+  if (typeof lbRoleLevel === 'function' && lbRoleLevel() < 3) { try { lbToast('需要主宰者权限'); } catch (e) {} return; }
+  var old = document.getElementById('lbNetChkOv'); if (old) old.remove();
+  var ov = document.createElement('div');
+  ov.className = 'lb-picker-overlay lb-fs';
+  ov.id = 'lbNetChkOv';
+  ov.onclick = function (e) { if (e.target === ov) ov.remove(); };
+  ov.innerHTML = '<div class="lb-modal-scroll" style="background:#1a1a24;border:1px solid #7c3aed55;border-radius:12px;width:820px;max-width:96vw;box-shadow:0 10px 40px rgba(0,0,0,.6);max-height:88vh;overflow:hidden;display:flex;flex-direction:column">'
+    + '<div class="lw-head"><span class="lw-title"><i class="mdi mdi-lan-check"></i> 网络体检</span>'
+    + '<span id="lbNetChkMeta" style="font-size:10px;color:#6b6f80;margin-left:auto;margin-right:6px;white-space:nowrap"></span>'
+    + '<button class="lb-srvctl-mini lb-tipb" title="全服重查" onclick="lbNetChkLoad(1)"><i class="mdi mdi-refresh"></i></button>'
+    + '<button class="lw-x lb-tipb" onclick="document.getElementById(\'lbNetChkOv\').remove()" title="关闭" aria-label="关闭"><i class="mdi mdi-close"></i></button></div>'
+    + '<div class="lw-body" style="padding:10px 14px 14px;overflow:auto">'
+    + '<div id="lbNetChkSum" style="margin-bottom:8px"></div>'
+    + '<div id="lbNetChkList"></div>'
+    + '<div style="margin-top:8px;font-size:11px;color:#6b6f80;line-height:1.6">'
+    + '<i class="mdi mdi-information-outline"></i> L4（外部可达）无法从本机直接探测 —— ASA 不响应标准 A2S 查询、UDP 无连接、也没有路由器 API。'
+    + '这里只给日志证据（如「advertising for join」）；端口映射是否真的通了，请用手机 4G 实测一次。'
+    + '</div></div></div>';
+  document.body.appendChild(ov);
+  lbNetChkLoad(1);
+}
+async function lbNetChkLoad(force) {
+  if (LB_NETCHK.busy && !force) return;
+  var list = document.getElementById('lbNetChkList');
+  var meta = document.getElementById('lbNetChkMeta');
+  LB_NETCHK.busy = 1;
+  if (meta) meta.textContent = '查询中…';
+  if (list && !LB_NETCHK.data) list.innerHTML = '<div style="color:#9a9aae;font-size:12px">正在体检全服（约 3 秒）…</div>';
+  var base = lbNetChkApi();
+  var t0 = Date.now();
+  try {
+    var r = await fetch(base + '/api/net/check/all?t=' + Date.now(), { cache: 'no-store' });
+    var j = await r.json();
+    LB_NETCHK.data = j || null;
+    LB_NETCHK.ms = Date.now() - t0;
+    if (meta) meta.textContent = '全服 ' + (LB_NETCHK.ms / 1000).toFixed(1) + 's';
+  } catch (e) {
+    LB_NETCHK.busy = 0;
+    if (meta) meta.textContent = '失败';
+    if (list) list.innerHTML = '<div style="color:#f87171;font-size:12px">体检失败：' + escapeHtml(String(e)) + '</div>';
+    return;
+  }
+  LB_NETCHK.busy = 0;
+  lbNetChkRender();
+}
+async function lbNetChkOne(ab) {
+  var d = LB_NETCHK.data;
+  if (!d || !d.servers) return;
+  var idx = -1;
+  d.servers.forEach(function (s, i) { if (s.server === ab) idx = i; });
+  if (idx < 0) return;
+  var base = lbNetChkApi();
+  try {
+    var r = await fetch(base + '/api/net/check?server=' + encodeURIComponent(ab) + '&t=' + Date.now(), { cache: 'no-store' });
+    var j = await r.json();
+    if (j && j.server) {
+      d.servers[idx] = j;
+      var sm = d.summary = { pass: 0, warn: 0, fail: 0 };
+      d.servers.forEach(function (x) { if (sm[x.verdict] != null) sm[x.verdict]++; });
+      lbNetChkRender();
+    }
+  } catch (e) { try { lbToast('重查失败：' + e); } catch (_) {} }
+}
+function lbNetChkRender() {
+  var list = document.getElementById('lbNetChkList');
+  var sum = document.getElementById('lbNetChkSum');
+  if (!list) return;
+  var d = LB_NETCHK.data;
+  if (!d) { list.innerHTML = '<div style="color:#9a9aae;font-size:12px">无数据</div>'; return; }
+  var arr = d.servers || [];
+  var sm = d.summary || {};
+  if (sum) {
+    sum.innerHTML = '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11px;color:#9a9aae;background:#16161f;border:1px solid #2a2a3a;border-radius:8px;padding:6px 10px">'
+      + '<span style="display:inline-flex;align-items:center;gap:3px">' + lbNetChkNd(true, 12) + ' 通过 <b style="color:#4ade80">' + (sm.pass || 0) + '</b></span>'
+      + '<span style="display:inline-flex;align-items:center;gap:3px"><i class="mdi mdi-alert-circle" style="color:#fbbf24;font-size:12px"></i> 警示 <b style="color:#fbbf24">' + (sm.warn || 0) + '</b></span>'
+      + '<span style="display:inline-flex;align-items:center;gap:3px">' + lbNetChkNd(false, 12) + ' 不通过 <b style="color:#f87171">' + (sm.fail || 0) + '</b></span>'
+      + '<span style="margin-left:auto;color:#6b6f80">共 ' + (d.count || arr.length) + ' 台' + (LB_NETCHK.ms ? (' · ' + (LB_NETCHK.ms / 1000).toFixed(1) + 's') : '') + '</span>'
+      + '</div>';
+  }
+  var h = '';
+  arr.forEach(function (s) {
+    var v = lbNetChkVerdict(s.verdict);
+    var nm = (LB && LB.servName) ? (LB.servName(s.server) || s.server) : s.server;
+    var p = s.ports || {};
+    h += '<div style="border:1px solid #2a2a3a;border-radius:8px;padding:7px 10px;margin-bottom:6px;background:#16161f">'
+      + '<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px;flex-wrap:wrap">'
+      + '<span style="font-size:12px;color:#e0e0e0;font-weight:600">' + escapeHtml(String(nm)) + '</span>'
+      + '<span style="font-size:10px;color:#6b6f80">' + escapeHtml(String(s.server || '')) + ' · ' + escapeHtml([p.port, p.queryPort, p.rconPort].join(' / ')) + '</span>'
+      + '<span style="margin-left:auto;display:inline-flex;align-items:center;gap:3px;font-size:11px;color:' + v.c + '">' + v.i + v.t + '</span>'
+      + '<button class="lb-srvctl-mini lb-tipb" title="重查这一台" onclick="lbNetChkOne(\'' + escapeHtml(String(s.server || '')) + '\')"><i class="mdi mdi-refresh"></i></button>'
+      + '</div>'
+      + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:3px 12px;font-size:11px;color:#9a9aae">';
+    LB_NETCHK_LAYERS.forEach(function (L) {
+      var l = (s.layers || {})[L.k] || {};
+      h += '<span style="display:inline-flex;align-items:center;gap:3px;min-width:0" title="' + escapeHtml(L.k + ' ' + L.t + '：' + lbNetChkLayerText(L.k, l)) + '">'
+        + lbNetChkNd(l.ok, 11)
+        + '<span style="color:#c8c8d8;flex:none">' + L.t + '</span>'
+        + '<span style="color:#7a7a8e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(lbNetChkLayerText(L.k, l)) + '</span>'
+        + '</span>';
+    });
+    h += '</div>';
+    var act = s.actions || [], wr = s.warnings || [];
+    if (act.length || wr.length) {
+      h += '<div style="margin-top:4px;font-size:11px;line-height:1.5">';
+      wr.forEach(function (w) { h += '<div style="color:#fbbf24"><i class="mdi mdi-alert-outline"></i> ' + escapeHtml(String(w)) + '</div>'; });
+      act.forEach(function (a) { h += '<div style="color:#9a9aae"><i class="mdi mdi-wrench-outline"></i> ' + escapeHtml(String(a)) + '</div>'; });
+      h += '</div>';
+    }
+    h += '</div>';
+  });
+  list.innerHTML = h || '<div style="color:#9a9aae;font-size:12px">无数据</div>';
+}

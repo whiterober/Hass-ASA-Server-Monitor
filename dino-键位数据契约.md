@@ -828,3 +828,17 @@ Steam 明细：
 - **`wiiu_controller_*`** 属「整手图 / 设备」（`lbKeymapGrpOf` 的 `_controller` 规则）。
 - **候选名语法只有一套** `[限定:]名`：`名` 拼设备前缀 / `设备:名` 限定设备 / `*:完整名` 全局直用。
 - `lbKeymapDevKeys` 的 `LB_KEYMAP_KCACHE` 必须在 `LB_KEYSVG` 就绪后才写，否则会缓存错误结果。
+
+
+### v7144（{ts}）同构键位按设备独立配置
+
+- **层模型**（既有）：`map[aid].pad` 跨设备共用；`map[aid].padDev[dev]` 该设备独立覆盖；`lbKmEffRaw()` 读取时 padDev 优先。
+- **写入规则（v7144 更新）**：`lbKmWrite(aid,'pad',nn)` 满足任一即写设备层：
+  1. `lbKmPadHasSpecial(nn)` —— 绑定含「无语义位」键（触控板 / 陀螺仪 / 握把键 / 设备专有键）
+  2. `m[aid].padDev[dev] !== undefined` —— 该设备**已有**独立条目（用户显式开了「仅本手柄」）
+  否则写共享层，并**先撤掉**该设备的旧覆盖。
+- **开关**：`lbKmToggleDevOnly(aid)`。开 ⇒ 复制当前生效值进 `padDev[dev]`；关 ⇒ 删除 `padDev[dev]`。
+  UI 位置：「按动作」视图 `pad` 列行内、动作名右侧（`.lb-km-devon`，文案 `共用` / `仅本手柄`）。
+- ⚠️ 一旦设备层存在，该动作在此设备页的**所有**改键都只影响本设备，直至手动关闭。
+- 模拟视图弹层：`lbKmsimPanelShow()` 按热区实际矩形换边停靠（右半→停左，左半→停右），
+  `lbKmsimPanelHide()` 必须清理内联 `left/right/top/bottom/visibility`。

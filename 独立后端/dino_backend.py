@@ -10,10 +10,13 @@ dino_backend.py — ASA 生物数据独立后端（dino-import.html 脱离 HA �
          → data.whiterober.ccwu.cc (CNAME → work.whiterober.cn → DDNS+端口转发 → 本机)
          → 本服务（RCON 127.0.0.1 / 本机 DinoData 直读）
 
-接口（替代原 HA script/webhook/sensor）：
+接口（自建，不依赖任何外部自动化平台）：
   GET  /healthz                        健康检查
-  GET  /api/themes                     服务器主题（原 sensor.asa_server_themes）
-  GET  /api/status/:server             单服状态（refresh/wild/player_pos/track）
+  GET  /api/servers                    服务器统一清单（唯一事实源 = srv_registry.json）
+  GET  /api/servers/diff               双源对照（注册表 vs 内置常量）
+  POST /api/servers/reload             热重载服务器清单（仅主宰者）
+  GET  /api/themes                     服务器主题
+  GET  /api/status/:name               自建状态缓存（refresh/wild/player_pos/track）
   POST /api/refresh_tamed?server=X     刷新 tamed（原 script.refresh_tamed + webhook）
   POST /api/search_wild?server=X&species=Y  搜野生（原 script.search_wild_dinos）
   POST /api/track_dino                 RCON TrackDino（原 script.track_dino）
@@ -5533,7 +5536,7 @@ def _cfg_all_slim():
            'generated_at': (snap or {}).get('generated_at'),
            'updated_by': (snap or {}).get('updated_by'),
            'servers': {}}
-    for s in sorted(SERVERS.keys()):
+    for s in _srv_order_keys(SERVERS.keys()):
         ent = src.get(s) or {}
         item_ent = {}
         for fk in ('GUS', 'GAME'):
@@ -6075,15 +6078,179 @@ _INGAME_LOCKS_GUARD = threading.Lock()
 _INGAME_RE = re.compile(r'Day\s+(\d+),\s+(\d{1,2}):(\d{2}):(\d{2})')
 WEBP_DIR = os.path.join(os.path.dirname(ACCOUNTS_FILE), 'webp96')
 
-# 服务器 RCON 端口表（与 apps.yaml 对齐）
-SERVERS = {
+# ===== v7100（用户口径 2026-11-30）：服务器清单唯一事实源 = srv_registry.json =====
+# 根因：同一台服曾有 7 份口径（SERVERS / SERVER_THEMES / ark_backup._ALL_SERVERS / 前端兜底 /
+#   sensor.asa_server_themes / srv_registry.json / 外部 AppDaemon rcon_ports）⇒ 新增一台服要改 7 处。
+# 现在：SERVERS / SERVER_THEMES 均由注册表派生；SRV_LIST_SRC=const 可一键回到改造前行为。
+# 安全阀：派生结果缺任何内置服 ⇒ 自动回落内置常量（宁可少纳新服，不可漏掉在跑的服）。
+SRV_REGISTRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'srv_registry.json')
+SRV_LIST_SRC = (os.environ.get('SRV_LIST_SRC') or 'registry').strip().lower()
+
+# 内置兜底（改造前的硬编码值；注册表不可用/不完整 或 SRV_LIST_SRC=const 时生效）
+_SERVERS_CONST = {
     'Isl': 32320, 'Sco': 32321, 'Cen': 32322, 'Abe': 32323, 'Ext': 32324,
     'Ast': 32325, 'Rag': 32326, 'Val': 32327, 'Bob': 32319, 'Los': 32328,
     'Gen': 32329,
 }
 
-# 服务器主题（原 apps.yaml server_themes；独立后内置，避免依赖 HA）
-SERVER_THEMES = {
+
+def _srv_order_keys(keys):
+    """服务器展示顺序：**按 `_SERVERS_CONST` 的定义顺序**（= 地图/开服顺序，也是端口递增顺序），
+    不在常量里的新服按字母序追加到末尾。
+
+    为什么需要它（v7182 用户报障「服务器排列的顺序不对」）：
+      代码里对服务器列表有**两份排序口径** ——
+        · `_SERVERS_CONST` / 前端 `LB_FALLBACK_SERVERS`：定义顺序
+          Isl→Sco→Cen→Abe→Ext→Ast→Rag→Val→Bob→Los→Gen
+        · `sorted(SERVERS.keys())`：字母序 Abe→Ast→Bob→Cen→…
+      后端可达时前端拿字母序、后端不可达时前端拿兜底常量（定义序）⇒ **同一界面两种顺序**。
+      这里统一到定义序，所有对外的 servers 列表都用它。
+    """
+    _ord = {}
+    _i = 0
+    for _k in _SERVERS_CONST.keys():
+        _ord[_k] = _i
+        _i += 1
+    return sorted(keys, key=lambda _a: (_ord.get(_a, 9999), str(_a)))
+
+
+def _srv_registry_raw():
+    """早期轻量读取（无 30s 缓存，供启动期/热重载使用）。失败返回 {}。"""
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f:
+            _j = json.load(_f)
+        return _j if isinstance(_j, dict) else {}
+    except Exception:
+        return {}
+
+
+# v7151：派生时校验（防"幽灵服"——注册表里拼错的条目混进全量枚举）
+#   abbr：2~8 位字母/数字（现有 11 台均 3 位；留余量，避免未来长缩写误伤）
+#   rconPort：1024~65535（避开系统保留端口）
+_SRV_ABBR_RE = re.compile(r'^[A-Za-z0-9]{2,8}$')
+_SRV_PORT_MIN = 1024
+_SRV_PORT_MAX = 65535
+_SRV_RELOAD_DIFF = {}     # v7151：最近一次热重载的双源对照结果（供 /api/servers/diff 返回）
+
+
+def _srv_list_build():
+    """注册表 → (abbr→rconPort, 来源标记)。缺内置服时回落常量（安全阀）。"""
+    if SRV_LIST_SRC == 'const':
+        return dict(_SERVERS_CONST), 'const'
+    _reg = _srv_registry_raw()
+    _out = {}
+    _rejected = []
+    for _ab, _r in (_reg or {}).items():
+        if not isinstance(_r, dict):
+            _rejected.append('%s:not_dict' % (_ab,))
+            continue
+        if _r.get('enabled') is False:      # 归档停用项不参与任何枚举
+            continue
+        _abs = str(_ab or '').strip()
+        if not _SRV_ABBR_RE.match(_abs):
+            _rejected.append('%s:bad_abbr' % (_ab,))
+            continue
+        try:
+            _rp = int(str(_r.get('rconPort') or 0))
+        except Exception:
+            _rp = 0
+        if not (_SRV_PORT_MIN <= _rp <= _SRV_PORT_MAX):
+            _rejected.append('%s:bad_port=%s' % (_ab, _rp))
+            continue
+        _out[_abs] = _rp
+    if _rejected:
+        _sinfo('SRV_LIST 跳过不合法条目: %s' % ','.join(_rejected[:8]))
+    if not _out:
+        return dict(_SERVERS_CONST), 'fallback_empty'
+    # v7178（根因 · 归档功能对内建服失效）：安全阀原判据是「注册表缺任一内置服 ⇒ 回落常量」，
+    #   但**主动归档**（enabled=False）也会让该服从 _out 消失 ⇒ 归档内建服会触发整表回落，
+    #   那台又出现，且注册表里其它改动（如新建的第 12 台）一起失效。
+    #   「主动归档」是合法状态，不是注册表损坏 ⇒ 缺失检查必须排除已归档的服。
+    _archived = set(_a for _a, _rr in (_reg or {}).items()
+                    if isinstance(_rr, dict) and _rr.get('enabled') is False)
+    _miss = [k for k in _SERVERS_CONST if k not in _out and k not in _archived]
+    if _miss:
+        _sinfo('SRV_LIST 注册表缺 %s，回落内置常量' % ','.join(_miss))
+        return dict(_SERVERS_CONST), 'fallback_missing'
+    for _k, _v in _SERVERS_CONST.items():
+        if _out.get(_k) != _v:
+            _sinfo('SRV_LIST %s rconPort 注册表=%s 常量=%s（以注册表为准）'
+                   % (_k, _out.get(_k), _v))
+    return _out, 'registry'
+
+
+# v7177（根因：整体回落 vs 字段级回落）：
+#   原实现只在「整个 _cur 为空」时才用默认值 ⇒ 新服 meta 写了 name/emoji/icon 后 _cur 非空，
+#   于是 primary_color / light_color / dark_color / overlay_color 全部缺失（前端读到 undefined）。
+#   改为**字段级兜底**：先叠加 meta，再逐字段补默认，缺谁补谁。
+#   现有 11 台走 _SERVER_THEMES_CONST 全字段，本改动对它们零影响。
+_SRV_THEME_DEFAULTS = {'icon': 'mdi:server', 'emoji': u'🎮',
+                      'primary_color': '#607D8B', 'light_color': '#90A4AE',
+                      'dark_color': '#455A64', 'bg_image': '',
+                      'overlay_color': 'rgba(96,125,139,.7)'}
+
+
+def _srv_themes_build(servers):
+    """注册表 meta 优先；无 meta 的沿用内置主题（现有 11 台外观零变化）；新服逐字段补中性默认。"""
+    _reg = _srv_registry_raw()
+    _out = {}
+    for _ab in servers:
+        _cur = dict(_SERVER_THEMES_CONST.get(_ab) or {})
+        try:
+            _meta = ((_reg.get(_ab) or {}).get('meta') or {})
+        except Exception:
+            _meta = {}
+        if _meta:
+            _cur['name'] = str(_meta.get('name') or _cur.get('name') or _ab)
+            for _k in ('emoji', 'icon', 'primary_color', 'light_color',
+                       'dark_color', 'bg_image', 'overlay_color'):
+                if _meta.get(_k):
+                    _cur[_k] = _meta.get(_k)
+        if not _cur.get('name'):
+            _cur['name'] = _ab
+        for _k, _dv in _SRV_THEME_DEFAULTS.items():
+            if not _cur.get(_k):
+                _cur[_k] = _dv
+        _out[_ab] = _cur
+    return _out
+
+
+def _srv_list_reload():
+    """热重载清单：原地更新 SERVERS（保持引用）+ 重建 SERVER_THEMES + 同步备份模块。"""
+    global SERVER_THEMES
+    _d, _src = _srv_list_build()
+    SERVERS.clear()
+    SERVERS.update(_d)
+    SERVER_THEMES = _srv_themes_build(list(SERVERS.keys()))
+    try:
+        if _arkbk is not None and hasattr(_arkbk, 'set_servers'):
+            _arkbk.set_servers(list(SERVERS.keys()))
+    except Exception:
+        _sexc('srv_list_reload_arkbk')
+    # v7151：热重载后自动做一次双源对照并记审计（只记录、不阻断）
+    #   用途：注册表被误改（多一台 / 少一台 / 端口改错）时能第一时间从日志发现
+    try:
+        _both = sorted(set(list(_d.keys()) + list(_SERVERS_CONST.keys())))
+        _df = [{'abbr': _k, 'registry': _d.get(_k), 'const': _SERVERS_CONST.get(_k)}
+               for _k in _both if _d.get(_k) != _SERVERS_CONST.get(_k)]
+        _SRV_RELOAD_DIFF.clear()
+        _SRV_RELOAD_DIFF.update({'at': int(time.time()), 'src': _src,
+                                 'zeroDiff': (not _df), 'diffs': _df})
+        if _df:
+            _sinfo('SRV_LIST reload diff(%d): %s'
+                   % (len(_df), ','.join([x['abbr'] for x in _df])))
+    except Exception:
+        _sexc('srv_list_reload_diff')
+    return {'ok': True, 'src': _src, 'count': len(SERVERS),
+            'servers': _srv_order_keys(SERVERS.keys()),
+            'zeroDiff': bool(_SRV_RELOAD_DIFF.get('zeroDiff')),
+            'diffs': _SRV_RELOAD_DIFF.get('diffs') or []}
+
+
+SERVERS = {}          # 由下方 _srv_list_reload() 填充（保持对象引用，供全文件 SERVERS[...] 直接使用）
+
+# 服务器主题内置兜底（v7100：SERVER_THEMES 由注册表 meta 派生，此处为未配置 meta 的服沿用原外观）
+_SERVER_THEMES_CONST = {
     'Isl': {'name': '孤岛', 'icon': 'mdi:island', 'emoji': '🏝️', 'primary_color': '#4CAF50',
             'light_color': '#81C784', 'dark_color': '#388E3C',
             'bg_image': "url('https://img.whiterober.ccwu.cc/ASA/misc/Isl_compressed.jpg')",
@@ -6130,6 +6297,9 @@ SERVER_THEMES = {
             'overlay_color': 'rgba(0, 150, 136, 0.7)'},
 }
 
+# v7100：SERVERS / SERVER_THEMES 首次构建（注册表派生；安全阀见 _srv_list_build）
+_srv_list_reload()
+
 # RCON 命令
 CMD_TAMED = 'TransferIdentityFix.ArkTamedDinos'
 CMD_WILD = 'TransferIdentityFix.WildDinos'
@@ -6162,7 +6332,7 @@ ONLINE_XCHECK_MAX = 10            # 候选人数超过此值则跳过验证（�
 CMD_INGAME_TIME = 'TransferIdentityFix.GetInGameTime'  # 2026-11-08：我们插件自带（可让 ExtendedRcon 退役）
 CMD_SAVE_WORLD = 'SaveWorld'  # v17：原生 RCON 保存世界（强制存档，cryo.json.gz 落地后前端拉最新球数据）
 
-# 内存状态缓存（供 /api/states/sensor.* 兼容轮询）：key = sensor 名，value = {state, attributes}
+# 内存状态缓存（v7100：规范路径 /api/status/<name>；旧 /api/states/sensor.* 仅作旧页面兼容）：key = 名称，value = {state, attributes}
 STATUS_MEM = {}
 
 # ================= 独立登录 =================
@@ -7949,7 +8119,22 @@ def _startq_worker():
                     continue
                 v['pct'] = pct
                 v['label'] = label
+                # v7199（用户报障「进度条没进度，找根因」）：pct 恒 0 有两种含义 ——
+                #   「真的还没开始」与「卡在 AsaApi 偏移表」。后者实测会让新服首启静默
+                #   14 分钟（下载 0 字节 → 重试 → 才成功），这期间游戏一行日志都不写。
+                #   这里把「在等什么」讲出来，而不是让进度条空转 —— 不改任何判错/超时阈值，
+                #   所以 v6832 修的「日志判据误杀」不会被重新引入。
                 v['msg'] = u'%s…（%ds）' % (label, int(el))
+                if pct <= 0 and el > 45:
+                    _aks = _srv_arkcache_state(srv)
+                    if _aks == 'zip0':
+                        v['msg'] = u'偏移表下载失败，AsaApi 正在重试…（%ds）' % int(el)
+                    elif _aks == 'zip':
+                        v['msg'] = u'正在安装 AsaApi 偏移表…（%ds）' % int(el)
+                    elif _aks == 'none':
+                        v['msg'] = u'正在获取 AsaApi 偏移表（约 22MB）…（%ds）' % int(el)
+                    else:
+                        v['msg'] = u'偏移表已就绪，等待游戏写出首行日志…（%ds）' % int(el)
                 try:
                     _utask_put('%s|start' % srv, srv, 'start', v.get('user') or 'srvctl',
                                msg=v['msg'], pct=pct, phase='run')
@@ -8659,8 +8844,11 @@ def _eos_name_map(force=False):
 
 
 def mem_status(name, state, attrs):
-    """写内存状态（兼容 HA sensor 轮询）。"""
-    STATUS_MEM[name] = {'state': state, 'attributes': attrs}
+    """写内存状态（v7100：key 统一去掉历史 'sensor.' 前缀；读取端兼容两种写法）。"""
+    _n = str(name or '')
+    if _n.startswith('sensor.'):
+        _n = _n[7:]
+    STATUS_MEM[_n] = {'state': state, 'attributes': attrs}
 
 
 # ================= RCON =================
@@ -15957,7 +16145,7 @@ def _upd_status(include_players=False):
     _tm['steam'] = int((time.time() - _t0) * 1000)
     _t0 = time.time()
     out = []
-    for srv in sorted(SERVERS.keys()):
+    for srv in _srv_order_keys(SERVERS.keys()):
         s = _upd_server_status(srv)
         s['same'] = bool(cbuild and s.get('buildId') == cbuild)
         if include_players:
@@ -19398,7 +19586,6 @@ def _srv_proc_ctimes():
     return dict(_SRV_PROC_CACHE.get('ctime') or {})
 
 
-SRV_REGISTRY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'srv_registry.json')
 _SRV_REG_CACHE = {'at': 0.0, 'data': {}}
 
 
@@ -19661,6 +19848,11 @@ def _srv_argv_validate(server, f, flags, reg_all):
         _err.append(u'map 不能为空')
     elif ' ' in _map or '"' in _map:
         _err.append(u'map 不能含空格或引号')
+    elif not re.match(r'^[A-Za-z0-9]+_WP\Z', _map):
+        # v7169（用户口径）：地图代号须 `_WP` 结尾（ARK 官方约定）。允许任意新地图，
+        #   但必须是「字母数字 + _WP」形态 —— 该值还会拼进 API 插件的存档路径
+        #   `Saved\\SavedArks\\<map>\\<map>.ark`，乱填会让插件指向不存在的路径。
+        _err.append(u'地图代号需以 _WP 结尾：%s' % _map)
     _sn = str(f.get('sessionName') or '')
     if not _sn:
         _err.append(u'会话名称不能为空')
@@ -20125,6 +20317,2469 @@ def _srv_state_detail(server, max_age=45):
     except Exception:
         pass
     return _d
+
+
+# ===== v7151：网络可达性四层体检（方案 §11）=====
+# 设计要点：**一次抓全量快照 + 缓存** —— 11 台巡检不跑 11 次 netsh / netstat。
+# 权限约束（实测）：`Get-NetFirewallPortFilter` 直接全量枚举会 Access denied，
+#   故防火墙走 `netsh advfirewall firewall show rule`（普通用户可只读）。
+_NET_SNAP = {'fw_at': 0.0, 'fw': None, 'ep_at': 0.0, 'udp': None, 'tcp': None}
+_NET_FW_TTL = 60.0
+_NET_EP_TTL = 20.0
+_FW_KEYMAP = {
+    'rule name': 'name', '规则名称': 'name',
+    'enabled': 'enabled', '已启用': 'enabled',
+    'direction': 'dir', '方向': 'dir',
+    'protocol': 'proto', '协议': 'proto',
+    'localport': 'lport', '本地端口': 'lport',
+    'action': 'action', '操作': 'action',
+    'program': 'program', '程序': 'program',
+}
+
+
+def _net_run(args, timeout=40):
+    """直接执行系统命令（**不经 PowerShell**，避免服务进程 PATH 差异），返回解码文本。
+
+    编码：依次尝试 utf-8 / cp936 / latin-1 —— 中文系统 netsh 的规则名是 GBK，
+    但键名是英文（实测），用多档回落保证不掉数据。
+    """
+    try:
+        _r = subprocess.run(args, capture_output=True, timeout=timeout)
+        _b = _r.stdout or b''
+        if not _b:
+            _b = _r.stderr or b''
+        for _enc in ('utf-8', 'cp936', 'latin-1'):
+            try:
+                return _b.decode(_enc)
+            except Exception:
+                continue
+        return _b.decode('utf-8', 'replace')
+    except Exception as _e:
+        _sinfo('NET_RUN fail %r: %r' % (list(args[:3]), _e))
+        return ''
+
+
+def _net_ps(cmd, timeout=40):
+    """保留：需要 PowerShell 表达式的场景（当前网络体检未使用）。"""
+    try:
+        _r = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', cmd],
+                            capture_output=True, timeout=timeout)
+        return (_r.stdout or b'').decode('utf-8', 'replace')
+    except Exception:
+        return ''
+
+
+def _net_fw_state():
+    """Windows 防火墙各 profile 开关状态。返回 {domain,private,public,anyOn,rawLen}。
+
+    ⚠️ 必须先查这个：防火墙**整体关闭**时 netsh 规则列表会为空，
+      若只看规则数量会误判成「缺失放行规则」并给出多余的修复命令。
+    """
+    _out = _net_run(['netsh', 'advfirewall', 'show', 'allprofiles', 'state'])
+    _st = {'domain': '', 'private': '', 'public': '', 'anyOn': False,
+           'rawLen': len(_out), 'rawHead': _out[:400]}
+    # v7166（根因修正）：原实现只认英文关键词 `domain profile` / `state`。
+    #   而生产服务器是**中文 Windows**，netsh 输出「域配置文件设置 / 状态」⇒ `_cur` 永远为空
+    #   ⇒ 三个 profile 全是空串 ⇒ `anyOn` 永远 False ⇒ L3 永远判「防火墙未启用、
+    #   端口无需放行」—— **防火墙真开了也会漏报**。实测证据：同一时刻本机（英文输出）
+    #   三个 profile 均 ON，而后端返回 domain/private/public 均为空、anyOn=false。
+    #   修法：中英文双匹配（不依赖系统语言）+ 返回 rawHead 供诊断。
+    _PROF_KEYS = (('domain', ('domain profile', u'域配置文件')),
+                  ('private', ('private profile', u'专用配置文件')),
+                  ('public', ('public profile', u'公用配置文件',
+                              u'公共配置文件')))
+    _STATE_KEYS = ('state', u'状态')
+    _ON_VALS = ('ON', u'启用', u'打开', u'开启')
+    _cur = ''
+    for _line in _out.splitlines():
+        _s = _line.strip()
+        if not _s:
+            continue
+        _low = _s.lower()
+        _hit_prof = ''
+        for _pk, _pats in _PROF_KEYS:
+            if any((_low.startswith(_p) if _p.isascii() else _s.startswith(_p)) for _p in _pats):
+                _hit_prof = _pk
+                break
+        if _hit_prof:
+            _cur = _hit_prof
+            continue
+        if not _cur:
+            continue
+        _is_state = any((_low.startswith(_k) if _k.isascii() else _s.startswith(_k))
+                        for _k in _STATE_KEYS)
+        if not _is_state:
+            continue
+        # 取值：优先冒号/：后面；没有就取最后一个 token
+        if ':' in _s:
+            _v = _s.split(':', 1)[-1].strip()
+        elif u'：' in _s:
+            _v = _s.split(u'：', 1)[-1].strip()
+        else:
+            _v = _s.split()[-1].strip() if _s.split() else ''
+        if not _v:
+            continue
+        _st[_cur] = _v.upper() if _v.isascii() else _v
+    _st['anyOn'] = any(_st[_k] in _ON_VALS or str(_st[_k]).upper() == 'ON'
+                       for _k in ('domain', 'private', 'public'))
+    return _st
+
+
+def _net_fw_snapshot():
+    """入站规则快照（netsh verbose，一次调用 + 60s 缓存）。
+
+    返回 [{name,enabled,dir,proto,lport,action,program}]。
+    ⚠️ 必须带 `verbose`：非 verbose 输出不含 `Program` 字段，而**程序规则**同样会显示
+       `Protocol: UDP / LocalPort: Any` ⇒ 无法区分「对某程序全放行」与「对所有端口全放行」，
+       会把无关的程序规则误判成端口放行（实测本机 176 条假阳性）。
+    """
+    _now = time.time()
+    if _NET_SNAP['fw'] is not None and (_now - _NET_SNAP['fw_at'] < _NET_FW_TTL):
+        return _NET_SNAP['fw']
+    _out = _net_run(['netsh', 'advfirewall', 'firewall', 'show', 'rule',
+                     'name=all', 'dir=in', 'verbose'], timeout=45)
+    _rules, _cur = [], {}
+    for _line in _out.splitlines():
+        _s = _line.strip()
+        if (not _s) or (set(_s) <= set('-')):
+            if _cur:
+                _rules.append(_cur)
+                _cur = {}
+            continue
+        if ':' not in _s:
+            continue
+        _k, _, _v = _s.partition(':')
+        _kk = _FW_KEYMAP.get(_k.strip().lower())
+        if _kk:
+            _cur[_kk] = _v.strip()
+    if _cur:
+        _rules.append(_cur)
+    _NET_SNAP['fw'] = _rules
+    _NET_SNAP['fw_at'] = _now
+    return _rules
+
+
+def _net_ep_snapshot():
+    """本机 UDP/TCP 监听快照（netstat -ano 一次调用）。返回 ({port:[pid]}, {port:[pid]})。"""
+    _now = time.time()
+    if _NET_SNAP['udp'] is not None and (_now - _NET_SNAP['ep_at'] < _NET_EP_TTL):
+        return _NET_SNAP['udp'], _NET_SNAP['tcp']
+    _out = (_net_run(['netstat', '-ano', '-p', 'UDP'])
+            + '\n' + _net_run(['netstat', '-ano', '-p', 'TCP']))
+    _udp, _tcp = {}, {}
+    for _line in _out.splitlines():
+        _p = _line.split()
+        if len(_p) < 4:
+            continue
+        _proto = _p[0].upper()
+        _local = _p[1]
+        if ':' not in _local:
+            continue
+        _port = _local.rsplit(':', 1)[-1]
+        if not _port.isdigit():
+            continue
+        _pn = int(_port)
+        if _proto == 'UDP':
+            _udp.setdefault(_pn, []).append(_p[3])
+        elif _proto == 'TCP':
+            if len(_p) >= 5 and _p[3].upper() == 'LISTENING':
+                _tcp.setdefault(_pn, []).append(_p[4])
+    _NET_SNAP.update({'udp': _udp, 'tcp': _tcp, 'ep_at': _now})
+    return _udp, _tcp
+
+
+def _net_lport_match(lport, targets):
+    """判断 netsh 的 LocalPort 字段（可能是 'Any' / '7777' / '7777,7797' / '7000-8000'）是否覆盖 targets。"""
+    _s = str(lport or '').strip()
+    if not _s:
+        return set()
+    # v7173（实测根因）：中文 netsh 的 LocalPort 全放行值是「**任何**」，
+    #   原代码只认 'any' / '任意' ⇒ 每条「本地端口: 任何」的放行规则都被当成“无法匹配”，
+    #   实测服务器上有 63 条这种规则 ⇒ 静默漏判。
+    if _s.lower() in ('any', '任意', '任何'):
+        return set(targets)
+    _hit = set()
+    for _x in _s.replace(' ', '').split(','):
+        if _x.isdigit():
+            _n = int(_x)
+            if _n in targets:
+                _hit.add(_n)
+        elif '-' in _x:
+            try:
+                _a, _b = _x.split('-', 1)
+                if _a.isdigit() and _b.isdigit():
+                    for _t in targets:
+                        if int(_a) <= _t <= int(_b):
+                            _hit.add(_t)
+            except Exception:
+                pass
+    return _hit
+
+
+def _net_tail(path, nbytes=200 * 1024):
+    """读文件尾部 n 字节（大日志不整份读）。"""
+    try:
+        with open(path, 'rb') as _f:
+            _f.seek(0, 2)
+            _sz = _f.tell()
+            _f.seek(max(0, _sz - nbytes))
+            return _f.read().decode('utf-8', 'replace')
+    except Exception:
+        return ''
+
+
+def _net_check(server):
+    """四层网络体检（**只读**）。返回 {ok, server, ports, layers{L1..L4}, verdict, actions, warnings}。
+
+    L1 配置一致性 / L2 端口监听 / L3 防火墙放行 / L4 公网间接证据
+    注意：L4 **不能**判定端口映射（UDP 无连接 + 无路由器 API），只给证据 + 人工实测提示。
+    """
+    _r = (_srv_registry() or {}).get(server) or {}
+    if not isinstance(_r, dict) or not _r:
+        return {'ok': False, 'server': server, 'error': u'注册表无该服：%s' % server}
+    _ports = {}
+    for _k in ('port', 'queryPort', 'rconPort'):
+        try:
+            _ports[_k] = int(str(_r.get(_k) or 0))
+        except Exception:
+            _ports[_k] = 0
+    _out = {'ok': True, 'server': server, 'ports': _ports, 'layers': {},
+            'verdict': 'pass', 'actions': [], 'warnings': [],
+            # v7166：EOS 穿透场景的「可选放行」清单，与必修 actions 分开，避免误导
+            'optionalActions': []}
+
+    # ---- L1：配置一致性（端口范围 + 全表唯一） ----
+    _l1 = {'ok': True, 'conflicts': []}
+    _all = _srv_registry() or {}
+    for _k, _label in (('port', u'游戏端口'), ('queryPort', u'查询端口'), ('rconPort', u'RCON端口')):
+        _n = _ports[_k]
+        if not (_SRV_PORT_MIN <= _n <= _SRV_PORT_MAX):
+            _l1['ok'] = False
+            _l1['conflicts'].append(u'%s 非法：%s' % (_label, _r.get(_k)))
+            continue
+        for _s2, _r2 in _all.items():
+            if _s2 == server or not isinstance(_r2, dict):
+                continue
+            if str(_r2.get(_k) or '') == str(_r.get(_k) or ''):
+                _l1['ok'] = False
+                _l1['conflicts'].append(u'%s=%d 与「%s」冲突' % (_label, _n, _s2))
+    _out['layers']['L1'] = _l1
+
+    # ---- L2：端口监听（UDP port/queryPort、TCP rconPort） ----
+    try:
+        _udp, _tcp = _net_ep_snapshot()
+    except Exception:
+        _udp, _tcp = {}, {}
+    _l2 = {'ok': True, 'udp': {}, 'tcp': {}, 'note': ''}
+    for _k in ('port', 'queryPort'):
+        _l2['udp'][str(_ports[_k])] = (_ports[_k] in _udp)
+    _l2['tcp'][str(_ports['rconPort'])] = (_ports['rconPort'] in _tcp)
+    _l2['ok'] = all(_l2['udp'].values()) and all(_l2['tcp'].values())
+    if not _l2['ok']:
+        _l2['note'] = u'端口未监听 ⇒ 服务器可能未启动，或启动参数端口写错'
+    if not _udp and not _tcp:
+        _l2['note'] = (_l2['note'] + '；' if _l2['note'] else '') + u'netstat 无输出（可能被安全策略拦截）'
+    _out['layers']['L2'] = _l2
+
+    # v7166（用户口径「eOS 场景豁免」）：先提取本服日志里的 EOS 注册证据。
+    #   实测：11 台服防火墙均已启用且未显式放行 UDP 端口，但都在正常跑、玩家能进。
+    #   ASA 走 EOS（Epic Online Services）NAT 穿透，不依赖入站 UDP 放行 ⇒ 有 `advertising for join` 证据时
+    #   「防火墙开着但缺 UDP 规则」不应算 warn，但**事实仍如实记录**（missing/softMissing）。
+    _eos_ok = False
+    _log_path = os.path.join(DIRECT_SRV_ROOT, server, 'ShooterGame', 'Saved', 'Logs', 'ShooterGame.log')
+    _log_tail = ''
+    try:
+        _log_tail = _net_tail(_log_path) or ''
+        if _log_tail and 'advertising for join' in _log_tail:
+            _eos_ok = True
+    except Exception:
+        _log_tail = ''
+
+    # ---- L3：防火墙入站放行（UDP port/queryPort） ----
+    #   ⚠️ 先判「防火墙是否启用」：
+    #      · 全部 profile 关闭 ⇒ 端口天然可达，返回 ok=True + note（**不生成多余修复命令**）
+    #      · 有 profile 开启 ⇒ 必须找到「无程序限制」的 UDP 放行规则
+    #   只认无程序限制规则的原因：程序规则同样显示 LocalPort=Any，
+    #      含 `Program: System` 的宽泛规则会覆盖所有端口（实测假阳性）。
+    try:
+        _fwst = _net_fw_state()
+    except Exception:
+        _fwst = {'domain': '', 'private': '', 'public': '', 'anyOn': True, 'rawLen': 0}
+    _need = set([_ports['port'], _ports['queryPort']])
+    _missing = []      # v7151-fix：必须先初始化 —— 防火墙全关分支不走 else，后面 actions 循环会引用
+    if not _fwst.get('anyOn'):
+        _l3 = {'ok': True, 'firewall': _fwst, 'rules': 0, 'skippedProgramRules': 0,
+               'covered': [], 'missing': [], 'hitRules': [],
+               'note': u'Windows 防火墙未启用（各 profile 均为 OFF）⇒ 端口无需额外放行'}
+        _out['layers']['L3'] = _l3
+    else:
+        try:
+            _fw = _net_fw_snapshot()
+        except Exception:
+            _fw = []
+        _hit = set()
+        _skipped_prog = 0
+        _hit_rules = []
+        # v7173（实测根因）：中文 netsh 的字段**值**与英文差异很大，实测服务器（962 条）：
+        #   · dir     = 「**入**」（481 条）—— 原代码只认 'in' / '入站' ⇒ **全部规则在第一道过滤就被丢弃**
+        #   · proto   = 「**任何**」（21 条）—— 原代码只认 UDP/ANY/17
+        #   · program = 「**任何**」—— 原代码只认 ''/any/任意/notrequired
+        #   后果：`missing` 恒为全部端口 ⇒ 无条件误报「缺 UDP 放行」。
+        #   用户实际体验（11 台长期正常运行、直连也能连）即为反证。
+        _DIR_OK = ('in', '入', '入站', 'inbound')
+        _PROTO_OK = ('UDP', 'ANY', '17', '任何', '任意')
+        _PROG_FREE = ('', 'any', '任意', '任何', 'notrequired')
+        for _rl in _fw:
+            if str(_rl.get('dir') or '').strip().lower() not in _DIR_OK:
+                continue
+            if str(_rl.get('enabled') or '').strip().lower() not in ('yes', '是', '启用'):
+                continue
+            if str(_rl.get('action') or '').strip().lower() not in ('allow', '允许'):
+                continue
+            if str(_rl.get('proto') or '').strip().upper() not in _PROTO_OK:
+                continue
+            _prog = str(_rl.get('program') or '').strip().lower()
+            if _prog not in _PROG_FREE:
+                _skipped_prog += 1
+                continue
+            _m = _net_lport_match(_rl.get('lport'), _need)
+            if _m:
+                _hit |= _m
+                if len(_hit_rules) < 5:
+                    _hit_rules.append({'name': str(_rl.get('name') or '')[:60],
+                                       'lport': _rl.get('lport'), 'proto': _rl.get('proto')})
+        _missing = sorted(_need - _hit)
+        _note = ''
+        if not _missing:
+            _note = ''
+        elif not _fw:
+            _note = (u'防火墙已启用但规则列表为空（可能是读取权限不足或服务异常）；'
+                     u'请人工执行 netsh 确认')
+        elif _eos_ok:
+            # v7166：EOS 穿透场景 —— 事实如实记录，但不算异常
+            _note = (u'防火墙已启用；UDP 端口未显式放行（%s）—— '
+                     u'日志有 EOS 注册成功证据：服务端主动建立会话，'
+                     u'防火墙放行回包 ⇒ 玩家通过 EOS 加入**不受影响**；'
+                     u'受影响的只有：手动直连 IP、第三方 A2S 查询'
+                     % ', '.join(str(x) for x in _missing))
+        else:
+            # v7172（用户应用事实驳倒旧文案）：原文案「局域网可能通、公网一定连不上」**是错的**。
+            #   11 台服一直正常运行就是反例：ASA 走 EOS（服务端主动向外发 UDP），
+            #   Windows 防火墙是**有状态**的 ⇒ 回包被视为已建立连接而自动放行 ⇒ **无需入站规则**。
+            #   真正会受影响的只有：玩家手动直连 IP、以及第三方 A2S 查询（BattleMetrics 等）。
+            _note = (u'缺 UDP 入站放行 ⇒ 玩家手动直连 IP 与第三方查询（A2S / BattleMetrics）会失效；'
+                     u'EOS 加入不受影响（服务端主动建立会话，防火墙放行回包）')
+        _l3 = {'ok': (not _missing), 'firewall': _fwst, 'rules': len(_fw),
+               'skippedProgramRules': _skipped_prog, 'covered': sorted(_hit),
+               'missing': _missing, 'hitRules': _hit_rules, 'note': _note,
+               'eos': _eos_ok, 'softMissing': (list(_missing) if (_missing and _eos_ok) else [])}
+        if _missing and _eos_ok:
+            # 豁免：事实仍列在 missing，但 ok 置 True ⇒ 不拉黄灯、不生成修复命令
+            # v7168（用户口径「这个意提示也不需要」）：不再往 warnings 冒「L3 提示：...」——
+            #   11 台全命中该场景 ⇒ 每条都弹一条黄提示纯属噪音。事实仍保留在 L3.missing / softMissing / note 里。
+            _l3['ok'] = True
+            _missing = []          # 不再生成 netsh 修复命令
+        _out['layers']['L3'] = _l3
+    for _p in _missing:
+        _out['actions'].append(
+            'netsh advfirewall firewall add rule name="ASA-%s-udp-%d" dir=in action=allow protocol=UDP localport=%d'
+            % (server, _p, _p))
+    # v7166：EOS 场景的未放行端口单独给「可选」清单，不混进必修 actions
+    # v7172（用户口径「顺带修 actions 说明」）：清单前插一行说明，
+    #   避免有人直接复制执行而徒增 22 条规则（EOS 模式下完全不需要）。
+    _soft = (_l3.get('softMissing') or []) if isinstance(_l3, dict) else []
+    if _soft:
+        _out['optionalActions'].append(
+            u'# 以下为**可选**：仅当你需要玩家手动直连 IP、或让 BattleMetrics 等'
+            u'第三方 A2S 查询能抓到本服时才需要执行；'
+            u'EOS 加入（当前正在用）完全不需要。'
+            u'另：公网直连还需路由器端口映射，单放行防火墙不够。')
+    for _p in _soft:
+        try:
+            _out['optionalActions'].append(
+                'netsh advfirewall firewall add rule name="ASA-%s-udp-%d" dir=in action=allow protocol=UDP localport=%d'
+                % (server, _p, _p))
+        except Exception:
+            pass
+
+    # ---- L4：公网可达性间接证据（不能判定端口映射） ----
+    _l4 = {'ok': None, 'evidence': [],
+           'note': u'端口映射无法从本机直接检测（UDP 无连接 + 无路由器 API）；请用手机 4G 实测一次'}
+    # v7166：复用 L3 之前已读的日志尾，不重复读盘
+    if _log_tail:
+        if 'advertising for join' in _log_tail:
+            _l4['evidence'].append(u'log: advertising for join（EOS 注册成功）')
+        _cn = _log_tail.count('joined this ARK')
+        if _cn:
+            _l4['evidence'].append(u'log: 玩家连接记录 x%d' % _cn)
+    _out['layers']['L4'] = _l4
+
+    # ---- 结论 ----
+    if not _l1['ok']:
+        _out['verdict'] = 'fail'
+    elif not _l2['ok'] or not _l3['ok']:
+        _out['verdict'] = 'warn'
+    _out['ok'] = True
+    if _out['verdict'] != 'pass':
+        _out['warnings'].append(u'verdict=%s（详见各层 note）' % _out['verdict'])
+    return _out
+
+
+# ===== v7151（S2）：新建服务器（register 模式）/ 归档 =====
+# 安全边界：
+#   · 仅 `register` 模式（**不建任何文件**）；copy/cache 属 S3
+#   · 写注册表复用 `_srv_argv_apply` 同款策略（备份 + 原子写 + 读回自检 + 失败自动还原）
+#   · 调用方必须 `_role_level >= 3` 且带 confirm
+_SRV_REG_SPEC_KEYS = ('map', 'sessionName', 'port', 'queryPort', 'rconPort',
+                      'clusterId', 'clusterDir', 'culture', 'maxPlayers', 'platform')
+
+
+def _srv_reg_add(abbr, rec):
+    """向 `srv_registry.json` 追加/覆盖一条（原子写 + 备份 + 读回自检，失败自动还原）。"""
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f:
+            _all = json.load(_f)
+    except Exception as _e:
+        return {'ok': False, 'code': 'registry_read_fail', 'error': repr(_e)}
+    if not isinstance(_all, dict):
+        return {'ok': False, 'code': 'registry_bad', 'error': u'registry 不是对象'}
+    try:
+        _bak = _srv_argv_backup_keep(SRV_REGISTRY_FILE, _SRV_ARGV_BACKUP_KEEP, 'add')
+    except Exception as _e:
+        return {'ok': False, 'code': 'backup_fail', 'error': repr(_e)}
+    _is_new = (abbr not in _all)
+    _all[abbr] = rec
+    try:
+        _tmp = SRV_REGISTRY_FILE + '.new'
+        with open(_tmp, 'w', encoding='utf-8', newline='\n') as _fw:
+            json.dump(_all, _fw, ensure_ascii=False, indent=1)
+            _fw.flush()
+            os.fsync(_fw.fileno())
+        os.replace(_tmp, SRV_REGISTRY_FILE)
+    except Exception as _e:
+        return {'ok': False, 'code': 'write_fail', 'error': repr(_e),
+                'backup': os.path.basename(_bak)}
+    _SRV_REG_CACHE.update({'at': 0.0, 'data': {}})
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f2:
+            _chk = json.load(_f2)
+        _got = _chk.get(abbr)
+    except Exception:
+        _got = None
+    if _got != rec:
+        try:
+            shutil.copy2(_bak, SRV_REGISTRY_FILE)
+            _SRV_REG_CACHE.update({'at': 0.0, 'data': {}})
+        except Exception:
+            pass
+        return {'ok': False, 'code': 'verify_fail',
+                'error': u'写入后自检未通过，已自动还原',
+                'backup': os.path.basename(_bak)}
+    return {'ok': True, 'abbr': abbr, 'created': _is_new,
+            'backup': os.path.basename(_bak)}
+
+
+def _srv_next_ports():
+    """按现有编排规律推算下一组端口（只增不改，绝不重排现有服）。"""
+    _reg = _srv_registry() or {}
+    _ps, _qs, _rs = [], [], []
+    for _ab, _r in _reg.items():
+        if not isinstance(_r, dict):
+            continue
+        for _k, _arr in (('port', _ps), ('queryPort', _qs), ('rconPort', _rs)):
+            try:
+                _v = int(str(_r.get(_k) or 0))
+                if _SRV_PORT_MIN <= _v <= _SRV_PORT_MAX:
+                    _arr.append(_v)
+            except Exception:
+                pass
+    return {'port': (max(_ps) + 2) if _ps else 7777,
+            'queryPort': (max(_qs) + 2) if _qs else 27010,
+            'rconPort': (max(_rs) + 1) if _rs else 32319}
+
+
+def _srv_spec_build(body):
+    """请求体 → (ok, abbr, spec, flags, errors[], warnings[], meta)。
+
+    端口缺省自动分配；其余校验复用 `_srv_argv_validate`（map/会话名/集群/语言/平台/人数/flags），
+    并补 `port`/`queryPort` 的全表唯一检查（原函数只查 rconPort）。
+    """
+    _body = body if isinstance(body, dict) else {}
+    _reg = _srv_registry() or {}
+    _abbr = str(_body.get('abbr') or '').strip()
+    _errors, _warnings = [], []
+    if not _SRV_ABBR_RE.match(_abbr):
+        _errors.append(u'缩写必须 2~8 位字母/数字：%r' % _abbr)
+    elif _abbr in _reg:
+        _errors.append(u'缩写已存在：%s' % _abbr)
+    _auto = _srv_next_ports()
+    _spec = {}
+    for _k in _SRV_REG_SPEC_KEYS:
+        _v = _body.get(_k)
+        if _v is None or str(_v).strip() == '':
+            _v = _auto.get(_k, '')
+        _spec[_k] = str(_v).strip()
+    # v7190（用户口径「进服公告也要在一开始配好」）：公告只在建服时写一次 ini，
+    #   不写进注册表（`_SRV_REG_SPEC_KEYS` 不含它）—— ini 才是真相源。
+    #   ini 是单行键值，公告里有换行/回车直接判错（否则会把下一行吞掉）。
+    _motd = str(_body.get('motd') or '').strip()
+    if _motd:
+        if len(_motd) > 200:
+            _errors.append(u'进服公告最长 200 字（当前 %d）' % len(_motd))
+        if ('\n' in _motd) or ('\r' in _motd):
+            _errors.append(u'进服公告不能含换行（ini 是单行键值）')
+        if u'%' in _motd:
+            _errors.append(u'进服公告不能含 % （ini 里会被当格式符）')
+    _spec['motd'] = _motd
+    _raw_flags = _body.get('flags')
+    if not isinstance(_raw_flags, list):
+        _raw_flags = []
+    _flags, _seen = [], set()
+    for _x in _raw_flags:
+        _s = str(_x).strip()
+        if _s and _s not in _seen:
+            _seen.add(_s)
+            _flags.append(_s)
+    _ok_v, _errs_v, _warns_v = _srv_argv_validate(_abbr or 'x', _spec, _flags, _reg)
+    _errors += _errs_v
+    _warnings += _warns_v
+    for _k, _label in (('port', u'游戏端口'), ('queryPort', u'查询端口')):
+        _v = _spec.get(_k) or ''
+        if not _v.isdigit():
+            continue
+        for _s2, _r2 in _reg.items():
+            if _s2 == _abbr or not isinstance(_r2, dict):
+                continue
+            if str(_r2.get(_k) or '') == _v:
+                _errors.append(u'%s %s 已被「%s」占用' % (_label, _v, _s2))
+    _dir = os.path.join(DIRECT_SRV_ROOT, _abbr) if _abbr else ''
+    _win = os.path.join(_dir, 'ShooterGame', 'Binaries', 'Win64') if _dir else ''
+    _meta = {'dir': _dir,
+             'dirExists': bool(_dir) and os.path.isdir(_dir),
+             'exeDll': bool(_win) and os.path.isfile(os.path.join(_win, 'AsaApiLoader.exe')),
+             'exeRaw': bool(_win) and os.path.isfile(os.path.join(_win, 'ArkAscendedServer.exe')),
+             'acf': bool(_dir) and os.path.isfile(
+                 os.path.join(_dir, 'steamapps', 'appmanifest_2430930.acf'))}
+    return (not _errors), _abbr, _spec, _flags, _errors, _warnings, _meta
+
+
+def _srv_hex_norm(v, dft=''):
+    """'#RRGGBB' / '#RGB' / 'RRGGBB' → '#RRGGBB'（大写）；非法返回 dft。"""
+    _s = str(v or '').strip()
+    if _s and not _s.startswith('#'):
+        _s = '#' + _s
+    if re.match(r'^#[0-9A-Fa-f]{3}\Z', _s):
+        _s = '#' + ''.join([_c * 2 for _c in _s[1:]])
+    if re.match(r'^#[0-9A-Fa-f]{6}\Z', _s):
+        return _s.upper()
+    return dft
+
+
+def _srv_hex_mix(h, target, ratio):
+    """把 h 朝 target（#FFFFFF / #000000）混合 ratio（0~1），返回 '#RRGGBB'。"""
+    _a = _srv_hex_norm(h, '')
+    _b = _srv_hex_norm(target, '')
+    if not _a or not _b:
+        return _a or ''
+    try:
+        _r = float(ratio)
+    except Exception:
+        _r = 0.0
+    _r = max(0.0, min(1.0, _r))
+    _o = []
+    for _i in (1, 3, 5):
+        _x = int(_a[_i:_i + 2], 16)
+        _y = int(_b[_i:_i + 2], 16)
+        _o.append('%02X' % int(round(_x + (_y - _x) * _r)))
+    return '#' + ''.join(_o)
+
+
+def _srv_hex_rgba(h, alpha=0.7):
+    """'#RRGGBB' → 'rgba(r, g, b, a)'；非法返回 ''。"""
+    _a = _srv_hex_norm(h, '')
+    if not _a:
+        return ''
+    _al = ('%.2f' % float(alpha)).rstrip('0').rstrip('.')
+    return 'rgba(%d, %d, %d, %s)' % (int(_a[1:3], 16), int(_a[3:5], 16), int(_a[5:7], 16), _al)
+
+
+def _srv_create_register(abbr, spec, flags, meta, use_dll=False, meta_ui=None, actor=''):
+    """register 模式创建：**只校验已有目录 + 写注册表**，不新建任何文件。"""
+    if not (meta.get('exeDll') or meta.get('exeRaw')):
+        return {'ok': False, 'code': 'no_exe',
+                'error': u'目录缺少 AsaApiLoader.exe / ArkAscendedServer.exe：%s' % meta.get('dir')}
+    if not meta.get('acf'):
+        return {'ok': False, 'code': 'no_acf',
+                'error': u'缺少 steamapps/appmanifest_2430930.acf：%s' % meta.get('dir')}
+    try:
+        _tpl = _srv_argv_build_template(dict(spec, flags=flags), '')
+    except Exception as _e:
+        return {'ok': False, 'code': 'template_fail', 'error': repr(_e)}
+    _miss = [_p for _p in _SRV_ARGV_PLACEHOLDERS if _p not in _tpl]
+    if _miss:
+        return {'ok': False, 'code': 'placeholder_missing', 'missing': _miss}
+    # v7190：只把身份字段写进注册表 —— `motd`（进服公告）是建服时的一次性 ini 写入，
+    #   不进注册表（否则注册表里多一个不参与渲染的字段，反而让 `_srv_argv_diff` 之类对账变噪）。
+    _rec = dict((_k, _v) for _k, _v in spec.items() if _k in _SRV_REG_SPEC_KEYS)
+    _rec['flags'] = list(flags)
+    _rec['template'] = _tpl
+    _rec['useDll'] = bool(use_dll)
+    _mu = meta_ui if isinstance(meta_ui, dict) else {}
+    # v7177：外观四件套由前端「内置 AI」推（meta_ui 传入）。缺哪个派生哪个：
+    #   light = 主色混白 30%（深底可读）/ dark = 混黑 20% / overlay = 主色 0.7 透明。
+    #   bg_image 故意不猜（图要人上传，猜 URL 只会 404）——留给 _SRV_THEME_DEFAULTS 补空。
+    _pc = _srv_hex_norm(_mu.get('primary_color'), '') or '#607D8B'
+    _lc = _srv_hex_norm(_mu.get('light_color'), '') or _srv_hex_mix(_pc, '#FFFFFF', 0.30)
+    _dc = _srv_hex_norm(_mu.get('dark_color'), '') or _srv_hex_mix(_pc, '#000000', 0.20)
+    _oc = str(_mu.get('overlay_color') or '').strip() or _srv_hex_rgba(_pc, 0.7)
+    _rec['meta'] = {'name': str(_mu.get('name') or abbr),
+                    'emoji': str(_mu.get('emoji') or u'🎮'),
+                    'icon': str(_mu.get('icon') or 'mdi:server'),
+                    'primary_color': _pc, 'light_color': _lc, 'dark_color': _dc,
+                    'overlay_color': _oc,
+                    'createdAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+                    'createdBy': str(actor or '')}
+    # v7190（用户口径「进服公告也要在一开始配好」）：
+    #   register 模式的目录已就绪 ⇒ 填了公告就地改那份 ini（只动 `[MessageOfTheDay]` 段）。
+    #   幂等：cache 流程里 `_srv_cfg_copy` / `_srv_cfg_motd_only` 已写过也无妨（同值替换）。
+    if str(spec.get('motd') or '').strip():
+        _mr = _srv_cfg_motd_only(meta.get('dir') or os.path.join(DIRECT_SRV_ROOT, abbr), spec)
+        if not _mr.get('ok'):
+            return {'ok': False, 'code': _mr.get('code') or 'motd_fail',
+                    'error': _mr.get('error') or u'进服公告写入失败'}
+    _res = _srv_reg_add(abbr, _rec)
+    if _res.get('ok'):
+        _res['template'] = _tpl
+        _res['cmdline'] = (_srv_argv_render(abbr) or {}).get('cmdline') or ''
+    return _res
+
+# ===== v7158（S3）：cache 模式文件来源 —— 从 `D:\Cache` 分发 151 个本体文件 =====
+#   为什么必须异步：11.4GB 复制在 Cloudflare 的 100 秒上限面前必然 524，所以
+#   create 只启动后台线程并立刻返回 jobId，前端轮询 /api/servers/create/status。
+#   安全边界：只写 `D:\ARK Server\Servers\<新缩写>`（全新目录），断点续跑（目标同大小即跳过），
+#   复制后逐文件自检，任何一步失败都**不写注册表**（注册表只在最后一步成功时才动）。
+_SRV_CREATE_JOBS = {}
+_SRV_CACHE_COPY_DIRS = ('Engine', 'ShooterGame')
+# 注意：`steamapps` 故意**不在**复制清单里 —— 实测 `D:\Cache\steamapps` 只有
+#   appmanifest_2430930.acf（由 _srv_acf_clone 单独克隆改写）、两个 .acf.bak_* 历史备份、
+#   以及 downloading/ temp/ 两个 SteamCMD 临时目录（可能残留不完整文件）。
+#   整个目录一律不复制，避免把备份和半成品带进新服。
+_SRV_CACHE_COPY_FILES = ('Manifest_DebugFiles_Win64.txt', 'Manifest_NonUFSFiles_Win64.txt',
+                         'Manifest_UFSFiles_Win64.txt', 'NOTICES.txt')
+
+# v7161（用户口径「config 要能选从哪个服复制」）：新建时可从指定现有服复制配置文件。
+#   只取 4 个正式 ini（排除所有 .bak/.old 历史备份），并强制改写 4 个「服务器身份」字段——
+#   实测 Isl 的 GameUserSettings.ini 里 Port=7777 / RCONPort=32320 / SessionName=...-Isl / MaxPlayers×2（两处），
+#   直接复制必定撞端口；QueryPort / ClusterID / ClusterDirOverride 不在 ini 里（走命令行）故不动。
+_SRV_CFG_FILES = ('Engine.ini', 'Game.ini', 'GameUserSettings.ini', 'StructUtils.ini')
+_SRV_CFG_RULES = (('Port', 'port'), ('RCONPort', 'rconPort'),
+                  ('SessionName', 'sessionName'), ('MaxPlayers', 'maxPlayers'))
+
+
+def _srv_cfg_src_dir(server):
+    return os.path.join(DIRECT_SRV_ROOT, str(server or '').strip(),
+                        'ShooterGame', 'Saved', 'Config', 'WindowsServer')
+
+
+def _srv_cfg_plan(src_server, spec):
+    """预演：源服 ini 有哪些文件、要改哪些字段（**纯只读**）。"""
+    _reg = _srv_registry_raw() or {}
+    _src = str(src_server or '').strip()
+    if _src not in _reg:
+        return {'ok': False, 'code': 'no_src',
+                'error': u'源服不在注册表：%s' % _src}
+    _d = _srv_cfg_src_dir(_src)
+    if not os.path.isdir(_d):
+        return {'ok': False, 'code': 'no_cfg_dir',
+                'error': u'源服没有配置目录：%s' % _d}
+    _files = []
+    for _n in _SRV_CFG_FILES:
+        _fp = os.path.join(_d, _n)
+        if os.path.isfile(_fp):
+            try:
+                _files.append({'name': _n, 'bytes': os.path.getsize(_fp)})
+            except Exception:
+                pass
+    if not _files:
+        return {'ok': False, 'code': 'no_cfg_file',
+                'error': u'源服配置目录里没有可复制的 ini：%s' % _d}
+    _rw = {}
+    for _k, _sk in _SRV_CFG_RULES:
+        _rw[_k] = str(spec.get(_sk) or '')
+    # v7190：进服公告也会被改写（段感知），预演里一并展示
+    if str(spec.get('motd') or '').strip():
+        _rw['Message'] = str(spec.get('motd')).strip()
+    return {'ok': True, 'src': _src, 'dir': _d, 'files': _files,
+            'rewrite': _rw,
+            'excluded': u'所有 .bak / .old 历史备份不复制'}
+
+
+def _srv_cfg_motd_patch(text, message, duration=10):
+    """段感知改写 `[MessageOfTheDay]`（v7190 进服公告）。
+
+    为什么不能复用 `_SRV_CFG_RULES`：那是**全文**行首匹配，`Message=` 这种通用键名
+    一旦出现在别的段里就会被一起改。这里先定位 `[MessageOfTheDay]` 段起止
+    （到下一个 `^[` 行为止），只在段内替换：
+      · 段内有 `Message=`  ⇒ 替换（多处全改）
+      · 段内无 `Message=`  ⇒ 在段头后插入
+      · 整段不存在        ⇒ 追加到文件末尾
+    `Duration` 只在段内**缺省时**才补默认 10（保留源服已有值，不覆盖）。
+    返回 (新文本, Message 改动处数)。
+    """
+    _msg = str(message or '').strip()
+    if not _msg:
+        return text, 0
+    _dur = str(duration) if str(duration or '').isdigit() else '10'
+    _out = str(text or '')
+    _lines = _out.split('\n')
+    _hi = -1
+    for _i, _ln in enumerate(_lines):
+        if re.match(r'^[ \t]*\[\s*messageoftheday\s*\][ \t]*\r?\Z', _ln, re.I):
+            _hi = _i
+            break
+    if _hi < 0:
+        if _out and not _out.endswith('\n'):
+            _out += '\n'
+        return _out + '[MessageOfTheDay]\nMessage=%s\nDuration=%s\n' % (_msg, _dur), 1
+    _ei = len(_lines)
+    for _j in range(_hi + 1, len(_lines)):
+        if re.match(r'^[ \t]*\[', _lines[_j]):
+            _ei = _j
+            break
+    _hit = 0
+    for _j in range(_hi + 1, _ei):
+        _m = re.match(r'^([ \t]*Message[ \t]*=[ \t]*).*\r?\Z', _lines[_j])
+        if _m:
+            _lines[_j] = _m.group(1) + _msg
+            _hit += 1
+    if not _hit:
+        _lines.insert(_hi + 1, 'Message=%s' % _msg)
+        _hit = 1
+        _ei += 1
+    _has_dur = False
+    for _j in range(_hi + 1, min(_ei, len(_lines))):
+        if re.match(r'^[ \t]*Duration[ \t]*=', _lines[_j]):
+            _has_dur = True
+            break
+    if not _has_dur:
+        _lines.insert(_hi + 2, 'Duration=%s' % _dur)
+    return '\n'.join(_lines), _hit
+
+
+def _srv_motd_parse_text(text):
+    """从 ini 文本里解析 `[MessageOfTheDay]` 段（**纯文本、不碰文件系统**）。
+
+    v7194（根因 · 用户报「改写校验失败：读不到 GameUserSettings.ini」）：
+      `_srv_cfg_verify(dst_dir, ...)` 的 `dst_dir` 语义是 **`.../Config/WindowsServer`**
+      （调用方 `_srv_cfg_copy` 传的就是这个），而 `_srv_cfg_motd_read(dst_dir)` 期望的是**服务器根**。
+      两处语义不同 ⇒ 校验时路径被拼了两层：
+        `.../Config/WindowsServer/ShooterGame/Saved/Config/WindowsServer/GameUserSettings.ini`
+      ⇒ 文件必然不存在 ⇒ 建服在「配置文件复制」阶段假失败。
+      修法：解析逻辑抽成纯文本函数，文件读取各自负责自己的路径语义。
+    """
+    _msg, _dur = '', ''
+    _in = False
+    for _ln in str(text or '').split('\n'):
+        if re.match(r'^[ \t]*\[\s*messageoftheday\s*\][ \t]*\r?\Z', _ln, re.I):
+            _in = True
+            continue
+        if _in and re.match(r'^[ \t]*\[', _ln):
+            break
+        if not _in:
+            continue
+        _m1 = re.match(r'^[ \t]*Message[ \t]*=[ \t]*(.*)\r?\Z', _ln)
+        if _m1:
+            _msg = _m1.group(1).strip()
+        _m2 = re.match(r'^[ \t]*Duration[ \t]*=[ \t]*(.*)\r?\Z', _ln)
+        if _m2:
+            _dur = _m2.group(1).strip()
+    return {'message': _msg, 'duration': _dur}
+
+
+def _srv_cfg_motd_read(dst_dir):
+    """只读：回读目标服 ini 里的进服公告（校验用）。`dst_dir` = **服务器根目录**。"""
+    _fp = os.path.join(dst_dir, 'ShooterGame', 'Saved', 'Config', 'WindowsServer',
+                       'GameUserSettings.ini')
+    if not os.path.isfile(_fp):
+        return {'ok': False, 'error': u'缺少 GameUserSettings.ini：%s' % _fp}
+    try:
+        with open(_fp, 'r', encoding='utf-8-sig', errors='replace') as _f:
+            _txt = _f.read()
+    except Exception as _e:
+        return {'ok': False, 'error': repr(_e)}
+    _p = _srv_motd_parse_text(_txt)
+    return {'ok': True, 'message': _p['message'], 'duration': _p['duration'], 'file': _fp}
+
+
+def _srv_cfg_motd_only(dst_dir, spec):
+    """未选源服时也要把进服公告落地（v7190，用户口径「不复制也写」）。
+
+    新建一份**只含 `[MessageOfTheDay]` 的最小 ini** —— 没有源服可复制时不该伪造整份配置，
+    游戏首次启动会按默认值补全其余段（Unreal 的 ini 读取行为）。
+    目标 ini 已存在（断点续跑）就只在该文件里补/改这一段，不覆盖其它内容。
+    """
+    _msg = str(spec.get('motd') or '').strip()
+    if not _msg:
+        return {'ok': True, 'skipped': u'未填进服公告'}
+    _d = os.path.join(dst_dir, 'ShooterGame', 'Saved', 'Config', 'WindowsServer')
+    try:
+        os.makedirs(_d, exist_ok=True)
+    except Exception as _e:
+        return {'ok': False, 'code': 'mkdir_fail', 'error': repr(_e)}
+    _fp = os.path.join(_d, 'GameUserSettings.ini')
+    _txt, _existed = '', False
+    if os.path.isfile(_fp):
+        _existed = True
+        try:
+            with open(_fp, 'r', encoding='utf-8-sig', errors='replace') as _f:
+                _txt = _f.read()
+        except Exception as _e:
+            return {'ok': False, 'code': 'read_fail', 'error': repr(_e)}
+    _new, _n = _srv_cfg_motd_patch(_txt, _msg)
+    try:
+        with open(_fp, 'w', encoding='utf-8', newline='\n') as _w:
+            _w.write(_new)
+    except Exception as _e:
+        return {'ok': False, 'code': 'write_fail', 'error': repr(_e)}
+    _chk = _srv_cfg_motd_read(dst_dir)
+    if not _chk.get('ok') or _chk.get('message') != _msg:
+        return {'ok': False, 'code': 'motd_verify_fail',
+                'error': u'进服公告写入后回读不一致：%r' % (_chk.get('message'),)}
+    return {'ok': True, 'file': _fp, 'wrote': _n, 'existed': _existed,
+            'motd': _msg, 'duration': _chk.get('duration')}
+
+
+def _srv_cfg_rewrite(text, spec):
+    """改写 4 个身份字段。行首精确匹配（^\\s*Port\\s*=），
+    因此不会误伤 QueryPort / RawSocketPort / SpectatorPort 等带前缀的键。
+
+    v7190：额外改写 `[MessageOfTheDay] Message`（**段感知**，见 `_srv_cfg_motd_patch`）——
+    否则从源服复制配置会把源服的进服公告原样带过来（建 TEST 复制 Isl ⇒ 公告显示 "The Island"）。
+    """
+    _out = text
+    _cnt = {}
+    for _k, _sk in _SRV_CFG_RULES:
+        _v = str(spec.get(_sk) or '')
+        if not _v:
+            continue
+        # ⚠ [ \t] 而非 \s：\s 会吃掉换行符，遇到空值行（如 `ActiveMods=`）会把下一行也吞进替换范围
+        _pat = re.compile(r'^([ \t]*' + re.escape(_k) + r'[ \t]*=[ \t]*).*$', re.M)
+        _out, _n = _pat.subn(lambda m: m.group(1) + _v, _out)
+        _cnt[_k] = _n
+    if str(spec.get('motd') or '').strip():
+        _out, _nm = _srv_cfg_motd_patch(_out, spec.get('motd'))
+        _cnt['Message'] = _nm
+    return _out, _cnt
+
+
+def _srv_cfg_verify(dst_dir, spec):
+    """回读 GameUserSettings.ini，确认 4 个字段都已是新值（有多处的逐个校）。"""
+    _fp = os.path.join(dst_dir, 'GameUserSettings.ini')
+    if not os.path.isfile(_fp):
+        return {'ok': False, 'error': u'缺少 GameUserSettings.ini'}
+    try:
+        with open(_fp, 'r', encoding='utf-8-sig', errors='replace') as _f:
+            _txt = _f.read()
+    except Exception as _e:
+        return {'ok': False, 'error': repr(_e)}
+    _bad, _got = [], {}
+    for _k, _sk in _SRV_CFG_RULES:
+        _want = str(spec.get(_sk) or '')
+        if not _want:
+            continue
+        _vals = re.findall(r'^[ \t]*' + re.escape(_k) + r'[ \t]*=[ \t]*(.*)$', _txt, re.M)
+        _got[_k] = [v.strip() for v in _vals]
+        for _v in _vals:
+            if _v.strip() != _want:
+                _bad.append(u'%s=%s（应为 %s）' % (_k, _v.strip(), _want))
+    # v7190/v7194：进服公告也要回读校验（段感知，避免被别的段的 Message 干扰）
+    #   ⚠️ 这里 `dst_dir` 是 `.../Config/WindowsServer`，**不能**调 `_srv_cfg_motd_read`
+    #   （那个函数期望服务器根目录）。直接复用上面已读到的 `_txt` 做纯文本解析。
+    _want_motd = str(spec.get('motd') or '').strip()
+    if _want_motd:
+        _p_motd = _srv_motd_parse_text(_txt)
+        _got['Message'] = _p_motd['message']
+        if _p_motd['message'] != _want_motd:
+            _bad.append(u'Message=%s（应为 %s）'
+                        % (_p_motd['message'], _want_motd))
+    if _bad:
+        return {'ok': False, 'got': _got,
+                'error': u'改写校验失败：' + u'; '.join(_bad[:4])}
+    return {'ok': True, 'got': _got}
+
+
+def _srv_cfg_copy(src_server, dst_dir, spec):
+    """复制 4 个 ini 到新服并改写；GameUserSettings.ini 改写后回读校验。"""
+    _plan = _srv_cfg_plan(src_server, spec)
+    if not _plan.get('ok'):
+        return _plan
+    _src = _plan['dir']
+    _dst = os.path.join(dst_dir, 'ShooterGame', 'Saved', 'Config', 'WindowsServer')
+    try:
+        os.makedirs(_dst, exist_ok=True)
+    except Exception as _e:
+        return {'ok': False, 'code': 'mkdir_fail', 'error': repr(_e)}
+    _copied, _errs, _rw_cnt = [], [], {}
+    for _f in _plan['files']:
+        _n = _f['name']
+        _sp = os.path.join(_src, _n)
+        _dp = os.path.join(_dst, _n)
+        try:
+            with open(_sp, 'r', encoding='utf-8-sig', errors='replace') as _r:
+                _txt = _r.read()
+            if _n == 'GameUserSettings.ini':
+                _txt, _rw_cnt = _srv_cfg_rewrite(_txt, spec)
+            with open(_dp, 'w', encoding='utf-8', newline='\n') as _w:
+                _w.write(_txt)
+            _copied.append(_n)
+        except Exception as _e:
+            _errs.append({'file': _n, 'error': repr(_e)[:160]})
+            break
+    if _errs:
+        return {'ok': False, 'code': 'cfg_copy_fail', 'errors': _errs,
+                'error': u'配置文件复制失败：%s' % _errs[0]['file']}
+    _chk = _srv_cfg_verify(_dst, spec)
+    return {'ok': bool(_chk.get('ok')), 'src': _plan.get('src'), 'dir': _dst,
+            'copied': _copied, 'rewritten': _rw_cnt, 'verify': _chk,
+            'error': _chk.get('error') or ''}
+
+
+def _srv_cache_meta():
+    """缓存可用性 + 磁盘余量（**纯只读**）。"""
+    _c = {}
+    try:
+        _c = _upd_cache_status() or {}
+    except Exception:
+        _c = {}
+    _free = 0.0
+    try:
+        _free = round(shutil.disk_usage(UPDATE_SERVERS_ROOT).free / 1073741824.0, 2)
+    except Exception:
+        pass
+    _base = 0.0
+    try:
+        _base = float(_c.get('realGB') or _c.get('sizeGB') or 0)
+    except Exception:
+        _base = 0.0
+    _need = round(_base + 1.5, 2)
+    return {'path': _c.get('path') or UPDATE_CACHE_PATH,
+            'exists': bool(_c.get('exists')),
+            'hasContent': bool(_c.get('hasContent')),
+            'buildId': str(_c.get('buildId') or ''),
+            'manifest': str(_c.get('manifest') or ''),
+            'sizeGB': _c.get('sizeGB') or 0,
+            'realGB': _c.get('realGB') or 0,
+            'needUpgrade': bool(_c.get('needUpgrade')),
+            'freeGB': _free,
+            'needGB': _need,
+            'diskOK': bool(_need > 0 and _free >= _need)}
+
+
+def _srv_cache_files():
+    """缓存里要分发的文件清单 [(相对路径, 大小)]；acf 不列入（要克隆改写）。"""
+    _src = UPDATE_CACHE_PATH
+    _out = []
+    for _d in _SRV_CACHE_COPY_DIRS:
+        _p = os.path.join(_src, _d)
+        if not os.path.isdir(_p):
+            continue
+        for _root, _dirs, _files in os.walk(_p):
+            for _f in _files:
+                _fp = os.path.join(_root, _f)
+                _rel = _fp[len(_src) + 1:]
+                if os.path.basename(_rel).lower() == UPDATE_ACF_NAME.lower():
+                    continue
+                try:
+                    _out.append((_rel, os.path.getsize(_fp)))
+                except Exception:
+                    pass
+    for _f in _SRV_CACHE_COPY_FILES:
+        _fp = os.path.join(_src, _f)
+        if os.path.isfile(_fp):
+            try:
+                _out.append((_f, os.path.getsize(_fp)))
+            except Exception:
+                pass
+    return _out
+
+
+def _srv_acf_clone(dst_dir, abbr):
+    """克隆缓存 acf 到新服目录，**只改 installdir**。
+    其余字段（buildid / manifest / SizeOnDisk / LastUpdated）原样保留 —— 这样
+    `/api/update/status` 会认为新服 buildId 与缓存一致，不会误判成「落后」。
+    注意：docker 版的 installdir 也是目录名，与 srv_registry 的 abbr 一致。"""
+    _src = os.path.join(UPDATE_CACHE_PATH, 'steamapps', UPDATE_ACF_NAME)
+    if not os.path.isfile(_src):
+        return {'ok': False, 'code': 'no_cache_acf',
+                'error': u'缓存里没有 %s' % UPDATE_ACF_NAME}
+    try:
+        with open(_src, 'r', encoding='utf-8-sig', errors='replace') as _f:
+            _txt = _f.read()
+    except Exception as _e:
+        return {'ok': False, 'code': 'acf_read_fail', 'error': repr(_e)}
+    _new, _n = re.subn(r'("installdir"\s+")([^"]*)(")',
+                       lambda m: m.group(1) + abbr + m.group(3), _txt, count=1)
+    if _n != 1:
+        return {'ok': False, 'code': 'acf_no_installdir',
+                'error': u'acf 里没找到 "installdir" 字段，无法克隆'}
+    _dst = os.path.join(dst_dir, 'steamapps', UPDATE_ACF_NAME)
+    try:
+        os.makedirs(os.path.dirname(_dst), exist_ok=True)
+        with open(_dst, 'w', encoding='utf-8', newline='\n') as _f:
+            _f.write(_new)
+    except Exception as _e:
+        return {'ok': False, 'code': 'acf_write_fail', 'error': repr(_e)}
+    return {'ok': True, 'path': _dst, 'bytes': len(_new)}
+
+
+def _srv_cache_verify(dst_dir, files):
+    """逐文件比对大小（复制的最后一道闸）。"""
+    _got = 0
+    _bytes = 0
+    _miss = []
+    for _rel, _sz in files:
+        _p = os.path.join(dst_dir, _rel.replace('/', os.sep))
+        try:
+            _st = os.stat(_p)
+            if _st.st_size == _sz:
+                _got += 1
+                _bytes += _sz
+            else:
+                _miss.append(_rel)
+        except Exception:
+            _miss.append(_rel)
+    _want = sum(x[1] for x in files)
+    _ok = (len(_miss) == 0)
+    return {'ok': _ok, 'files': _got, 'wantFiles': len(files),
+            'bytes': _bytes, 'wantBytes': _want,
+            'missing': _miss[:10],
+            'error': (u'%d 个文件缺失或大小不符' % len(_miss)) if not _ok else ''}
+
+
+def _srv_copy_cache_tree(dst_dir, files, job):
+    """按清单复制（断点续跑：目标已存在且大小一致则跳过）。"""
+    _src = UPDATE_CACHE_PATH
+    _copied = _skipped = 0
+    _bytes = 0
+    _errors = []
+    _n = max(1, len(files))
+    for _i, (_rel, _sz) in enumerate(files):
+        if job.get('cancel'):
+            job['state'] = 'cancelled'
+            return {'copied': _copied, 'skipped': _skipped, 'bytes': _bytes, 'errors': _errors}
+        _sp = os.path.join(_src, _rel.replace('/', os.sep))
+        _dp = os.path.join(dst_dir, _rel.replace('/', os.sep))
+        try:
+            if os.path.isfile(_dp) and os.path.getsize(_dp) == _sz:
+                _skipped += 1
+            else:
+                _dd = os.path.dirname(_dp)
+                if _dd:
+                    os.makedirs(_dd, exist_ok=True)
+                shutil.copy2(_sp, _dp)
+                _copied += 1
+                _bytes += _sz
+        except Exception as _e:
+            _errors.append({'file': _rel, 'error': repr(_e)[:160]})
+            if len(_errors) >= 8:
+                job.update({'state': 'fail', 'error': u'复制失败过多（%d 个），已中止' % len(_errors)})
+                break
+        job.update({'pct': int((_i + 1) * 100.0 / _n),
+                    'cur': _rel,
+                    'copied': _copied, 'skipped': _skipped,
+                    'bytes': _bytes, 'files': len(files)})
+    return {'copied': _copied, 'skipped': _skipped, 'bytes': _bytes, 'errors': _errors}
+
+
+# ===== v7163（用户口径「部署新服 要自动带上最新的汉化包和API插件以及策略中的MOD」）=====
+#   三样各自的来源与边界（均为上线前实测）：
+#   · 汉化包：`D:\Cache-zh\<ver>\paks\` 的 3 个白名单文件（最新 10.1，124MB）→ 新服 `ShooterGame/Content/Paks/`
+#     并写 `.dino_zh.json` sidecar（不写就会被判定“未安装汉化”）。从缓存取，不从源服（保证最新）。
+#   · API 插件：源服 `Win64/ArkApi/`（递归，跳过 `Cache/`）+ Win64 白名单 dll/exe。
+#     **必须排除**：`ArkApi/Cache`（205MB，起服自建）与所有 `*.pdb`
+#     （源服比干净本体多出 2027MB 全是 pdb，光 ArkAscendedServer.pdb 就 1959MB）。
+#     自研插件 `ServerOpsKitAPI/config.json` 里 3 个字段硬绑了服名/存档路径 ⇒ **必须改写**，
+#     否则新服插件会去读写源服的存档（数据事故）。
+#   · 策略 MOD：`_mods_expect_of(新服)` 取策略里该装的 pid（实测 common=['927083']）→
+#     从源服复制 `Win64/ShooterGame/Mods/83374/<pid>_<fid>/` + `_mods_lib_sync` 合并 library.json（不整文件覆盖）
+#     + 保证 ini 的 `ActiveMods` 与策略一致。
+_SRV_API_WIN64_FILES = ('AsaApiLoader.exe', 'msdia140.dll', 'libcrypto-3-x64.dll',
+                        'libssl-3-x64.dll', 'tbb.dll', 'config.json')
+_SRV_API_SKIP_DIRS = ('cache',)
+_SRV_API_CFG_REL = 'ArkApi/Plugins/ServerOpsKitAPI/config.json'
+# v7192：缓存包不含这三份 config.json（官方包只有 dll/json 元数据），需从现服取**模板**后改写身份字段。
+#   · 根 config.json          = AsaApi 自身配置（AutomaticCacheDownload 等）
+#   · Permissions/config.json = 权限插件配置
+#   · ServerOpsKitAPI/config.json = 自研插件 20+ 项配置（3 项绑身份，由 _srv_api_cfg_fix 改写）
+_SRV_API_CFG_TEMPLATES = ('config.json',
+                          'ArkApi/Plugins/Permissions/config.json',
+                          'ArkApi/Plugins/ServerOpsKitAPI/config.json')
+
+
+def _srv_zh_plan():
+    """最新汉化包（**纯只读**）"""
+    try:
+        _root, _ver = _pkg_local_zh_root()
+    except Exception:
+        _root, _ver = u'', u''
+    if not _root:
+        return {'ok': False, 'code': 'no_zh', 'error': u'汉化包未下载到缓存，请先点「更新缓存」'}
+    _allow = set(ZH_PKG_WHITELIST)
+    _files = []
+    try:
+        for _n in os.listdir(_root):
+            if _n in _allow:
+                _fp = os.path.join(_root, _n)
+                if os.path.isfile(_fp):
+                    _files.append({'name': _n, 'bytes': os.path.getsize(_fp)})
+    except Exception:
+        pass
+    if not _files:
+        return {'ok': False, 'code': 'no_zh_file',
+                'error': u'缓存里缺汉化文件：%s' % (_root,)}
+    # v7196：把 manifest 的 variant / 来源 / 各文件 sha256 一并带出 —— sidecar 字段
+    #   必须与正规「分发汉化」写出来的完全一致，否则两处格式再次分裂（本次 bug 的成因）。
+    _man = {}
+    try:
+        _mp = os.path.join(ZH_CACHE_ROOT, _ver, 'manifest.json')
+        if os.path.isfile(_mp):
+            with open(_mp, encoding='utf-8') as _mf:
+                _man = json.load(_mf) or {}
+    except Exception:
+        _man = {}
+    return {'ok': True, 'ver': _ver, 'root': _root, 'files': _files,
+            'count': len(_files), 'total': sum(x['bytes'] for x in _files),
+            'variant': str(_man.get('variant') or ''),
+            'src': str((_man.get('source') or {}).get('src') or ''),
+            'asset': str((_man.get('source') or {}).get('name') or ''),
+            'paksMeta': dict((str(_it.get('name') or ''), _it)
+                             for _it in (_man.get('paks') or []))}
+
+
+def _srv_zh_copy(dst_dir):
+    """复制 3 个汉化 pak + 写 `.dino_zh.json` sidecar（**写服务器根**，与读取侧同源）。"""
+    _p = _srv_zh_plan()
+    if not _p.get('ok'):
+        return _p
+    _dst = os.path.join(dst_dir, ZH_PAKS_REL)
+    try:
+        os.makedirs(_dst, exist_ok=True)
+    except Exception as _e:
+        return {'ok': False, 'code': 'mkdir_fail', 'error': repr(_e)}
+    _done = []
+    for _f in _p['files']:
+        try:
+            shutil.copy2(os.path.join(_p['root'], _f['name']), os.path.join(_dst, _f['name']))
+            _done.append(_f['name'])
+        except Exception as _e:
+            return {'ok': False, 'code': 'zh_copy_fail',
+                    'error': u'%s：%r' % (_f['name'], _e)}
+    _base = 'ShooterGame-Windows_P'
+    for _n in _done:
+        for _ext in ('.pak', '.ucas', '.utoc'):
+            if _n.lower().endswith(_ext):
+                _base = _n[:-len(_ext)]
+                break
+        if _base != 'ShooterGame-Windows_P':
+            break
+    _meta = _p.get('paksMeta') or {}
+    _sc = {'ver': _p.get('ver') or '',
+           'variant': _p.get('variant') or '',
+           'src': _p.get('src') or '',
+           'asset': _p.get('asset') or '',
+           'at': time.strftime('%Y-%m-%d %H:%M:%S'),
+           'paksBase': _base,
+           'files': [{'name': _f['name'], 'size': _f['bytes'],
+                      'sha256': str((_meta.get(_f['name']) or {}).get('sha256') or '')}
+                     for _f in _p['files']],
+           'installedBy': 'srv_create_cache'}
+    try:
+        # dst_dir 恒为服务器根 ⇒ 与 `_zh_sidecar_path()` 的语义一致（同目录、同文件名）
+        with open(os.path.join(dst_dir, ZH_SIDECAR_NAME),
+                  'w', encoding='utf-8', newline='\n') as _fw:
+            json.dump(_sc, _fw, ensure_ascii=False, indent=1)
+    except Exception as _e:
+        return {'ok': False, 'code': 'zh_sidecar_fail', 'error': repr(_e)[:160]}
+    # v7196：清掉 v7196 之前误写进 Paks 的 sidecar（改名保留，不硬删）——
+    #   否则 Paks 里那份会长期充当第二份真相，格式还与正规流程不一致。
+    try:
+        _old = os.path.join(_dst, ZH_SIDECAR_NAME)
+        if os.path.isfile(_old):
+            os.replace(_old, _old + '.legacy_bak')
+    except Exception:
+        pass
+    return {'ok': True, 'ver': _p.get('ver'), 'files': _done,
+            'bytes': _p.get('total'), 'dir': _dst}
+
+
+def _srv_arkcache_state(srv):
+    """AsaApi 偏移表（`ArkApi/Cache`）状态 —— 只读，用于把「等待偏移表」讲清楚（v7199）。
+
+    背景（实测 2026-11-30 TEST 新服首启，15 分 02 秒）：
+      · 22:28:24 AsaApi 下载 `<exe_sha256>.zip` → **0 字节**（Windows Schannel 证书吊销
+        检查离线 CRYPT_E_REVOCATION_OFFLINE，握手即失败）
+      · 22:28~22:42 静默 14 分钟（zip 被它自己删掉，Cache 变空），期间游戏进程不写任何
+        日志 ⇒ `_startq_pct(marks)` 恒为 0 ⇒ 前端进度条 width:0% 只能显示「等待中」
+      · 22:42:46 重试成功，偏移表 126MB 落盘，22:42:55 才出现第一行日志
+
+    所以「pct 恒 0」有两种完全不同的含义：真的没开始 / 卡在偏移表。本函数让后者可辨识。
+    返回值：'ok'（有 generations）| 'zip0'（下载得到 0 字节，等待重试）
+            | 'zip'（有包待解压）| 'none'（空，将联网下载）
+    """
+    _case = os.path.join(UPDATE_SERVERS_ROOT, str(srv or ''),
+                         'ShooterGame', 'Binaries', 'Win64', 'ArkApi', 'Cache')
+    try:
+        _gen = os.path.join(_case, 'generations')
+        if os.path.isdir(_gen):
+            with os.scandir(_gen) as _it:
+                for _e in _it:
+                    try:
+                        if _e.is_dir():
+                            return 'ok'
+                    except Exception:
+                        continue
+        _z0 = _zany = False
+        with os.scandir(_case) as _it:
+            for _e in _it:
+                try:
+                    if not _e.is_file():
+                        continue
+                    if not _e.name.lower().endswith('.zip'):
+                        continue
+                    _zany = True
+                    if _e.stat().st_size <= 0:
+                        _z0 = True
+                except Exception:
+                    continue
+        if _z0:
+            return 'zip0'
+        return 'zip' if _zany else 'none'
+    except Exception:
+        return 'none'
+
+
+def _srv_arkcache_src(exe_hash):
+    """找一台 `cached_key.cache.executable_hash` 与目标 exe 相同的现有服。
+
+    返回 (abbr, cache_base_dir, cache_directory)；找不到返回 ('', '', '')。
+    只读 263 字节的索引文件，不扫 exe（11 台各算一次 SHA256 要读 2.4GB）。
+    """
+    _h = str(exe_hash or '').strip().lower()
+    if not _h:
+        return '', '', ''
+    for _ab in _srv_order_keys(SERVERS.keys()):
+        _base = os.path.join(UPDATE_SERVERS_ROOT, _ab, 'ShooterGame', 'Binaries',
+                             'Win64', 'ArkApi', 'Cache')
+        _kf = os.path.join(_base, 'cached_key.cache')
+        if not os.path.isfile(_kf):
+            continue
+        try:
+            with open(_kf, encoding='utf-8') as _f:
+                _k = json.load(_f) or {}
+            if str(_k.get('executable_hash') or '').strip().lower() != _h:
+                continue
+            _cd = str(_k.get('cache_directory') or '').strip()
+            if not _cd or not os.path.isdir(os.path.join(_base, *_cd.split('/'))):
+                continue
+            return _ab, _base, _cd
+        except Exception:
+            continue
+    return '', '', ''
+
+
+def _srv_arkcache_copy(dst_dir):
+    """建服/恢复时**预置** AsaApi 偏移表（根治「新服首启等 15 分钟」，v7199）。
+
+    判据用 `ArkAscendedServer.exe` 的 SHA256（同哈希 ⇒ 偏移表必然可复用，
+    这是「必然正确的那份数据」，不是靠目录名猜）。复制 `generations/<key 指向的那一代>`
+    + `cached_key.cache`（索引里记的是相对路径 ⇒ 目录名必须原样保留）。
+
+    失败一律**不阻断**建服：AsaApi 仍会自己联网下载，只是可能慢 10+ 分钟。
+    """
+    _win = os.path.join(dst_dir, 'ShooterGame', 'Binaries', 'Win64')
+    _exe = os.path.join(_win, 'ArkAscendedServer.exe')
+    if not os.path.isfile(_exe):
+        return {'ok': False, 'code': 'no_exe', 'error': u'本体缺 ArkAscendedServer.exe'}
+    try:
+        _h = _zh_sha256(_exe)
+    except Exception as _e:
+        return {'ok': False, 'code': 'hash_fail', 'error': repr(_e)[:160]}
+    _src_ab, _src_base, _cd = _srv_arkcache_src(_h)
+    if not _src_base:
+        return {'ok': False, 'code': 'no_src', 'exeHash': _h,
+                'error': u'没有 executable_hash 匹配的偏移表可复制；'
+                         u'首次启动将联网下载（约 22MB，网络异常时可能等待 10+ 分钟）'}
+    _dst_base = os.path.join(_win, 'ArkApi', 'Cache')
+    _parts = _cd.split('/')
+    _src_gen = os.path.join(_src_base, *_parts)
+    _dst_gen = os.path.join(_dst_base, *_parts)
+    try:
+        if os.path.isdir(_dst_gen):
+            shutil.rmtree(_dst_gen, ignore_errors=True)
+        os.makedirs(os.path.dirname(_dst_gen), exist_ok=True)
+        shutil.copytree(_src_gen, _dst_gen)
+        shutil.copy2(os.path.join(_src_base, 'cached_key.cache'),
+                     os.path.join(_dst_base, 'cached_key.cache'))
+    except Exception as _e:
+        return {'ok': False, 'code': 'copy_fail', 'from': _src_ab,
+                'error': repr(_e)[:200]}
+    _n = _b = 0
+    for _r, _ds, _fs in os.walk(_dst_gen):
+        for _f in _fs:
+            _n += 1
+            try:
+                _b += os.path.getsize(os.path.join(_r, _f))
+            except Exception:
+                pass
+    return {'ok': True, 'from': _src_ab, 'gen': _cd, 'files': _n, 'bytes': _b,
+            'exeHash': _h[:16]}
+
+
+def _srv_api_plan_cache(tpl_server=''):
+    """v7192（用户口径「API 插件、MOD 新建服应该也走 最新缓存部署路线」）：
+    API 插件清单改为**从缓存取**，不再从源服整目录复制。
+
+    为什么必须改（实测 Isl → 新服，2026-11-30）：
+      源服复制会搬 **31 个文件 / 26.0 MB**，其中不可接受的脏数据：
+        · `Permissions/ArkDB.db`        4 KB   ← **源服的权限数据库**
+        · `Permissions/ArkDB.db-shm`   32 KB   ← SQLite 共享内存
+        · `Permissions/ArkDB.db-wal`  2.57 MB  ← **SQLite 未提交事务日志**
+        · `ServerOpsKitAPI/config.json.bak_*` × **12 个**  ← 源服历史备份
+        · `ONLY FOR DEVELOPERS/Permissions.lib`     ← 开发库
+        · `pdbignores.txt` / `notes.txt`
+      缓存路线只要：官方包 3 个（AsaApi.dll / Permissions.dll / Permissions PluginInfo）
+                  + 自研源 2 个（ServerOpsKitAPI dll / PluginInfo）
+                  + 根目录运行库 6 个 + 3 个 config.json（模板）
+
+    数据来源（全部为**权威最新**）：
+      · `_asa_targets()`  → `_upd_cache/_apipkg/<ver>/ArkApi/…` + `\\\\Tnas\\public\\ServerOpsKitAPI/*.dll`
+      · `_SRV_API_WIN64_FILES` 根目录运行库 → 优先缓存目录，缓存缺则从 `tpl_server` 取（纯运行库，无状态）
+      · 3 个 config.json（AsaApi 根 / Permissions / ServerOpsKitAPI）→ 只能从现服取**模板**，
+        再经 `_srv_api_cfg_fix` 改写 3 个身份字段（这是通用配置，不是源服数据）
+    """
+    _out = {'ok': False, 'src': 'cache', 'files': [], 'count': 0, 'total': 0}
+    try:
+        _t = _asa_targets()
+    except Exception as _e:
+        _out.update({'code': 'targets_fail', 'error': repr(_e)[:160]})
+        return _out
+    _ver = str(_t.get('ver') or '')
+    # v7192b（根因 · 用户报「div 这个报错怎么回事？」）：
+    #   原来取 `_asa_targets()['latest']['verNum']` —— 那个 latest 来自 `_gh_latest_asaapi()`（GitHub release），
+    #   字段是 tag/published/htmlUrl，**根本没有 verNum** ⇒ latestVer 恒空 ⇒ 界面永远提示
+    #   "拿不到官方最新版本号"。权威口径是 Discord 公告（`_api_discord_latest().verNum`）——
+    #   与「综合更新 → API 卡片」用的完全一致（v6397 用户口径：只跟权威线上最新版本号对比）。
+    _latest = ''
+    try:
+        _latest = str((_api_discord_latest() or {}).get('verNum') or '')
+    except Exception:
+        _latest = ''
+    _out['ver'] = _ver
+    _out['latestVer'] = _latest
+    _nin = lambda x: str(x or '').strip().lstrip('vV')
+    _out['needUpgrade'] = bool(_ver and _latest and _nin(_ver) != _nin(_latest))
+
+    _items = []
+    for _f in (_t.get('files') or []):
+        _rel = str(_f.get('rel') or '').replace('\\', '/')
+        if not _rel or not os.path.isfile(str(_f.get('src') or '')):
+            continue
+        _items.append({'rel': _rel, 'src': _f['src'], 'bytes': int(_f.get('size') or 0),
+                       'kind': _f.get('kind') or ''})
+    if not _ver:
+        _out.update({'code': 'no_api_pkg',
+                     'error': u'API 包缓存为空（_upd_cache/_apipkg）—— 请先在「综合更新」里下载 API 包'})
+        return _out
+
+    # 根目录运行库：缓存目录里可能没有（缓存包只放 ArkApi 树）⇒ 从模板服取（无状态文件）
+    _tpl_win = _srv_win64(tpl_server) if str(tpl_server or '').strip() else u''
+    _have = set(x['rel'].lower() for x in _items)
+    _pdir = os.path.join(_asa_pkg_root(), _ver)
+    _from_tpl = []
+    for _n in _SRV_API_WIN64_FILES:
+        _low = _n.lower()
+        if _low in _have:
+            continue
+        _cand = [os.path.join(_pdir, _n), os.path.join(_pdir, 'ArkApi', _n)]
+        _src = u''
+        for _c in _cand:
+            if os.path.isfile(_c):
+                _src = _c
+                break
+        if not _src and _tpl_win and os.path.isfile(os.path.join(_tpl_win, _n)):
+            _src = os.path.join(_tpl_win, _n)
+            _from_tpl.append(_n)
+        if not _src:
+            continue
+        try:
+            _sz = os.path.getsize(_src)
+        except OSError:
+            _sz = 0
+        _items.append({'rel': _n, 'src': _src, 'bytes': _sz, 'kind': 'runtime'})
+        _have.add(_low)
+
+    # 3 个 config.json 模板（缓存包里没有；只能从现服取，随后改写身份字段）
+    for _rel in _SRV_API_CFG_TEMPLATES:
+        if _rel.lower() in _have:
+            continue
+        if not (_tpl_win and os.path.isfile(os.path.join(_tpl_win, _rel.replace('/', os.sep)))):
+            continue
+        _sp = os.path.join(_tpl_win, _rel.replace('/', os.sep))
+        try:
+            _sz = os.path.getsize(_sp)
+        except OSError:
+            _sz = 0
+        _items.append({'rel': _rel, 'src': _sp, 'bytes': _sz, 'kind': 'cfg_tpl'})
+        _from_tpl.append(_rel)
+        _have.add(_rel.lower())
+
+    if _from_tpl:
+        _out['fromTemplate'] = _from_tpl
+        _out['templateSrc'] = str(tpl_server or '')
+    _miss_main = [_n for _n in ('ArkApi/AsaApi.dll',) if _n.lower() not in _have]
+    if _miss_main:
+        _out.update({'code': 'api_pkg_incomplete',
+                     'error': u'API 缓存包缺 %s —— 请先重新下载 API 包' % ', '.join(_miss_main)})
+        return _out
+    _out.update({'ok': True, 'root': _pdir, 'files': _items, 'count': len(_items),
+                 'total': sum(x['bytes'] for x in _items)})
+    return _out
+
+
+def _srv_api_plan(src_server):
+    """API 插件清单（**旧实现，源服整目录复制**）—— v7192 起建服不再使用。
+
+    ⚠️ 保留只为兼容：它会带上源服的 `ArkDB.db(-shm/-wal)` 权限数据库与 12 个 `config.json.bak_*`。
+       建服走 `_srv_api_plan_cache()`（缓存路线）。若要重新启用，务必先剥离上述状态文件。
+    """
+    _reg = _srv_registry_raw() or {}
+    _src = str(src_server or '').strip()
+    if _src not in _reg:
+        return {'ok': False, 'code': 'no_src', 'error': u'源服不在注册表：%s' % _src}
+    _win = _srv_win64(_src)
+    if not os.path.isdir(_win):
+        return {'ok': False, 'code': 'no_win64', 'error': u'源服缺 Win64 目录'}
+    _ak = os.path.join(_win, 'ArkApi')
+    if not os.path.isdir(_ak):
+        return {'ok': False, 'code': 'no_arkapi',
+                'error': u'源服未安装 API 插件（缺 ArkApi 目录）'}
+    _items = []
+    for _r, _ds, _fs in os.walk(_ak):
+        _ds[:] = [d for d in _ds if d.lower() not in _SRV_API_SKIP_DIRS]
+        for _f in _fs:
+            if _f.lower().endswith('.pdb'):
+                continue
+            _fp = os.path.join(_r, _f)
+            _rel = os.path.relpath(_fp, _win).replace(os.sep, '/')
+            try:
+                _items.append({'rel': _rel, 'bytes': os.path.getsize(_fp)})
+            except Exception:
+                pass
+    _have = set(x['rel'].lower() for x in _items)
+    for _n in _SRV_API_WIN64_FILES:
+        _fp = os.path.join(_win, _n)
+        if os.path.isfile(_fp) and _n.lower() not in _have:
+            try:
+                _items.append({'rel': _n, 'bytes': os.path.getsize(_fp)})
+            except Exception:
+                pass
+    if not _items:
+        return {'ok': False, 'code': 'no_api_file', 'error': u'源服 ArkApi 里没有可复制文件'}
+    return {'ok': True, 'src': _src, 'root': _win, 'files': _items,
+            'count': len(_items), 'total': sum(x['bytes'] for x in _items),
+            'rewriteCfg': _SRV_API_CFG_REL,
+            'excluded': u'ArkApi/Cache（起服自建）与所有 .pdb（AsaApi 偏移表来源，不复制）'}
+
+
+def _srv_api_cfg_fix(path, abbr, map_name):
+    """改写自研插件里 3 个绑死服务器身份的字段。
+    实测源服（Los）原值：auto_parse_ark_path / auto_parse_out_json / auto_parse_server_id。
+    改完回读校验，字段不存在就不动（保留其他 20+ 项原样继承）。"""
+    if not os.path.isfile(path):
+        return {'ok': True, 'skipped': u'无 config.json'}
+    try:
+        with open(path, 'r', encoding='utf-8-sig') as _f:
+            _doc = json.load(_f)
+    except Exception as _e:
+        return {'ok': False, 'code': 'cfg_parse_fail', 'error': repr(_e)}
+    if not isinstance(_doc, dict):
+        return {'ok': False, 'code': 'cfg_bad', 'error': u'config.json 不是对象'}
+    _mn = str(map_name or '').strip()
+    _changed = {}
+    _ark = os.path.join(DIRECT_SRV_ROOT, abbr, 'ShooterGame', 'Saved', 'SavedArks', _mn, _mn + '.ark')
+    _out = os.path.join(os.path.dirname(DIRECT_SRV_ROOT.rstrip('\\')), 'DinoData', abbr + '_cryo.json')
+    for _k, _v in (('auto_parse_ark_path', _ark),
+                   ('auto_parse_out_json', _out),
+                   ('auto_parse_server_id', abbr)):
+        if _k in _doc:
+            _old = str(_doc.get(_k) or '')
+            if _old != _v:
+                _doc[_k] = _v
+                _changed[_k] = {'old': _old, 'new': _v}
+    if not _changed:
+        return {'ok': True, 'changed': {}, 'note': u'无需改写'}
+    try:
+        with open(path, 'w', encoding='utf-8', newline='\n') as _f:
+            json.dump(_doc, _f, ensure_ascii=False, indent=1)
+    except Exception as _e:
+        return {'ok': False, 'code': 'cfg_write_fail', 'error': repr(_e)}
+    return {'ok': True, 'changed': _changed}
+
+
+def _srv_api_copy(tpl_server, dst_dir, abbr, map_name):
+    """v7192：从**缓存**部署 API 插件（官方最新包 + UNC 自研源），再改写身份字段。
+
+    与旧实现（从源服整目录复制）的区别见 `_srv_api_plan_cache` 的说明：
+    不再搬 `ArkDB.db(-shm/-wal)` 权限数据库、12 个 `config.json.bak_*`、`Permissions.lib`、`pdbignotes.txt`。
+    `tpl_server` 仅用于取 3 份 config.json **模板** 与根目录运行库兜底，不再是"数据来源"。
+    """
+    _p = _srv_api_plan_cache(tpl_server)
+    if not _p.get('ok'):
+        return _p
+    _win = _srv_win64(abbr)
+    _n = 0
+    for _it in _p['files']:
+        _dp = os.path.join(_win, _it['rel'].replace('/', os.sep))
+        try:
+            _dd = os.path.dirname(_dp)
+            if _dd:
+                os.makedirs(_dd, exist_ok=True)
+            shutil.copy2(_it['src'], _dp)
+            _n += 1
+        except Exception as _e:
+            return {'ok': False, 'code': 'api_copy_fail',
+                    'error': u'%s：%r' % (_it['rel'], _e)}
+    _cfgf = os.path.join(_win, _SRV_API_CFG_REL.replace('/', os.sep))
+    _fix = _srv_api_cfg_fix(_cfgf, abbr, map_name)
+    if not _fix.get('ok'):
+        return {'ok': False, 'code': 'api_cfg_fix_fail',
+                'error': _fix.get('error') or u'API 插件配置改写失败'}
+    return {'ok': True, 'src': 'cache', 'ver': _p.get('ver'),
+            'latestVer': _p.get('latestVer'), 'needUpgrade': _p.get('needUpgrade'),
+            'files': _n, 'bytes': _p.get('total'),
+            'fromTemplate': _p.get('fromTemplate') or [],
+            'templateSrc': _p.get('templateSrc') or '',
+            'cfgChanged': _fix.get('changed') or {}}
+
+
+def _srv_mod_plan_cache(abbr):
+    """v7192（用户口径「MOD 新建服应该也走 最新缓存部署路线」）：
+    策略 MOD 清单改为**从 `_modpkg` 缓存取**（CurseForge 官方下载），不再从源服复制。
+
+    `_upd_cache/_modpkg/<pid>_<fid>/` 是 v6353 建立的「真·缓存」（官方 CDN 下载解压）。
+    取每个策略 pid **缓存里最大的 fid**；并与 CurseForge 最新 fid 比对给出 `needUpgrade`。
+    缓存缺该 pid ⇒ **明确报错**（用户口径：硬失败，不静默回落源服 —— 回落会掩盖"缓存没准备好"）。
+    """
+    _expect = _mods_expect_of(abbr)
+    if not _expect:
+        return {'ok': True, 'pids': [], 'dirs': {}, 'files': [], 'count': 0, 'total': 0,
+                'src': 'cache', 'note': u'策略里没有需要装的 MOD（common 为空）'}
+    _base = os.path.join(_upd_cache_dir(), MODS_PKG_ROOT_NAME)
+    if not os.path.isdir(_base):
+        return {'ok': False, 'code': 'no_mod_pkg', 'src': 'cache',
+                'error': u'MOD 包缓存目录不存在（%s）—— 请先在「综合更新」里下载 MOD' % _base}
+    _found, _miss, _fresh = {}, [], []
+    for _pid in _expect:
+        _pid = str(_pid)
+        _fid = _mods_pkg_latest_fid(_pid)
+        if not _fid:
+            _miss.append(_pid)
+            continue
+        _d = _mods_pkg_dir(_pid, _fid)
+        if not os.path.isdir(_d) or not os.listdir(_d):
+            _miss.append(_pid)
+            continue
+        _found[_pid] = {'fid': _fid, 'dir': _d}
+        # 与 CurseForge 最新比对（外站失败不影响建服，只是拿不到 needUpgrade）
+        _lat = u''
+        try:
+            _sf = _mods_cf_server_file(_pid) or {}
+            _lat = str(_sf.get('id') or u'')
+        except Exception:
+            _lat = u''
+        _fresh.append({'pid': _pid, 'cachedFid': _fid, 'latestFid': _lat,
+                       'needUpgrade': bool(_lat and _lat != _fid)})
+    if _miss:
+        return {'ok': False, 'code': 'mod_pkg_missing', 'src': 'cache', 'missing': _miss,
+                'error': (u'MOD 缓存缺 %s —— 请先在「综合更新」里下载对应 MOD 包'
+                          % ', '.join(_miss))}
+    _items = []
+    _win = _srv_win64(abbr)
+    for _pid, _info in _found.items():
+        _mdir = os.path.join(_info['dir'])
+        _name = os.path.basename(_mdir)          # <pid>_<fid>
+        for _r, _ds, _fs in os.walk(_mdir):
+            for _f in _fs:
+                _fp = os.path.join(_r, _f)
+                _rel_in = os.path.relpath(_fp, _mdir).replace(os.sep, '/')
+                # 目标结构：ShooterGame/Mods/<gameId>/<pid>_<fid>/<原相对路径>
+                _rel = 'ShooterGame/Mods/%s/%s/%s' % (MODS_GAMEID, _name, _rel_in)
+                try:
+                    _items.append({'rel': _rel, 'src': _fp,
+                                   'bytes': os.path.getsize(_fp), 'pid': _pid})
+                except OSError:
+                    pass
+    return {'ok': True, 'src': 'cache', 'root': _base,
+            'pids': sorted(_found.keys()),
+            'dirs': dict((k, os.path.basename(v['dir'])) for k, v in _found.items()),
+            'fresh': _fresh,
+            'needUpgrade': any(x['needUpgrade'] for x in _fresh),
+            'files': _items, 'count': len(_items),
+            'total': sum(x['bytes'] for x in _items)}
+
+
+def _srv_mod_plan(src_server, abbr):
+    """策略 MOD 清单（**旧实现，源服复制**）—— v7192 起建服不再使用。
+
+    ⚠️ 保留只为兼容：没有源服就没源，且无法判断是否为最新。
+       建服走 `_srv_mod_plan_cache()`（`_modpkg` 官方缓存路线）。
+    """
+    _expect = _mods_expect_of(abbr)
+    if not _expect:
+        return {'ok': True, 'pids': [], 'files': [], 'count': 0, 'total': 0,
+                'note': u'策略里没有需要装的 MOD（common 为空）'}
+    _reg = _srv_registry_raw() or {}
+    _src = str(src_server or '').strip()
+    if _src not in _reg:
+        return {'ok': False, 'code': 'no_src', 'error': u'源服不在注册表：%s' % _src}
+    _win = _srv_win64(_src)
+    _md = os.path.join(_win, 'ShooterGame', 'Mods', MODS_GAMEID)
+    _found = {}
+    if os.path.isdir(_md):
+        try:
+            for _d in os.listdir(_md):
+                for _pid in _expect:
+                    if _d.startswith(str(_pid) + '_'):
+                        _found[str(_pid)] = _d
+        except Exception:
+            pass
+    _miss = [p for p in _expect if p not in _found]
+    if _miss:
+        return {'ok': False, 'code': 'mod_missing',
+                'error': u'源服没装策略里的 MOD：%s' % ', '.join(_miss)}
+    _items = []
+    for _pid, _d in _found.items():
+        _base = os.path.join(_md, _d)
+        for _r, _ds, _fs in os.walk(_base):
+            for _f in _fs:
+                _fp = os.path.join(_r, _f)
+                _rel = os.path.relpath(_fp, _win).replace(os.sep, '/')
+                try:
+                    _items.append({'rel': _rel, 'bytes': os.path.getsize(_fp), 'pid': _pid})
+                except Exception:
+                    pass
+    return {'ok': True, 'src': _src, 'root': _win, 'pids': sorted(_found.keys()),
+            'dirs': _found, 'files': _items, 'count': len(_items),
+            'total': sum(x['bytes'] for x in _items)}
+
+
+def _srv_mod_write_active(dst_dir, pids):
+    """确保 ini 里 `ActiveMods` 与策略一致（已一致就不动）。"""
+    if not pids:
+        return {'ok': True, 'skipped': True}
+    _fp = os.path.join(dst_dir, 'ShooterGame', 'Saved', 'Config', 'WindowsServer',
+                       'GameUserSettings.ini')
+    if not os.path.isfile(_fp):
+        return {'ok': True, 'skipped': u'无 GameUserSettings.ini'}
+    _want = ','.join(str(x) for x in pids)
+    try:
+        with open(_fp, 'r', encoding='utf-8-sig', errors='replace') as _f:
+            _txt = _f.read()
+    except Exception as _e:
+        return {'ok': False, 'error': repr(_e)}
+    _new, _n = re.subn(r'^([ \t]*ActiveMods[ \t]*=[ \t]*).*$',
+                       lambda m: m.group(1) + _want, _txt, flags=re.M)
+    if _n == 0:
+        return {'ok': True, 'inserted': False, 'note': u'ini 里没有 ActiveMods 行（保持原样）'}
+    if _new == _txt:
+        return {'ok': True, 'changed': False, 'value': _want}
+    try:
+        with open(_fp, 'w', encoding='utf-8', newline='\n') as _f:
+            _f.write(_new)
+    except Exception as _e:
+        return {'ok': False, 'error': repr(_e)}
+    return {'ok': True, 'changed': True, 'value': _want}
+
+
+def _srv_mod_copy(tpl_server, dst_dir, abbr):
+    """v7192：从 `_modpkg` **缓存**部署 MOD + 合 library.json + 对齐 ActiveMods。
+
+    `tpl_server` 只透传给 `_mods_lib_sync` 作旧记录参考，不是文件来源。
+    """
+    _p = _srv_mod_plan_cache(abbr)
+    if not _p.get('ok'):
+        return _p
+    if not _p.get('pids'):
+        return {'ok': True, 'src': 'cache', 'pids': [], 'files': 0, 'note': _p.get('note')}
+    _win = _srv_win64(abbr)
+    _n = 0
+    for _it in _p['files']:
+        _dp = os.path.join(_win, _it['rel'].replace('/', os.sep))
+        try:
+            _dd = os.path.dirname(_dp)
+            if _dd:
+                os.makedirs(_dd, exist_ok=True)
+            shutil.copy2(_it['src'], _dp)
+            _n += 1
+        except Exception as _e:
+            return {'ok': False, 'code': 'mod_copy_fail',
+                    'error': u'%s：%r' % (_it['rel'], _e)}
+    _lib = []
+    for _pid in _p['pids']:
+        try:
+            _ok, _msg = _mods_lib_sync(abbr, _pid, _p.get('src') or '')
+            _lib.append({'pid': _pid, 'ok': bool(_ok), 'msg': _msg})
+        except Exception as _e:
+            _lib.append({'pid': _pid, 'ok': False, 'msg': repr(_e)[:120]})
+    _act = _srv_mod_write_active(dst_dir, _p['pids'])
+    return {'ok': True, 'src': 'cache', 'pids': _p['pids'], 'files': _n,
+            'bytes': _p.get('total'), 'fresh': _p.get('fresh') or [],
+            'needUpgrade': bool(_p.get('needUpgrade')),
+            'library': _lib, 'activeMods': _act}
+
+
+def _srv_create_cache_run(job_id, abbr, spec, flags, meta, use_dll, meta_ui, actor, cfg_from=''):
+    """后台线程主体：复制 → 克隆 acf → 自检 → 写注册表。任何一步失败都不动注册表。"""
+    _job = _SRV_CREATE_JOBS.get(job_id)
+    if _job is None:
+        return
+    _dst = meta.get('dir') or os.path.join(DIRECT_SRV_ROOT, abbr)
+    try:
+        _cm = _srv_cache_meta()
+        _job['cache'] = _cm
+        if not _cm.get('hasContent'):
+            _job.update({'state': 'fail',
+                         'error': u'缓存无实际内容（%s 里没有 Paks）—— 请先在「综合更新」准备缓存'
+                                  % _cm.get('path')})
+            return
+        if not _cm.get('diskOK'):
+            _job.update({'state': 'fail',
+                         'error': u'磁盘空间不足：需 %.1fGB，可用 %.1fGB'
+                                  % (_cm.get('needGB') or 0, _cm.get('freeGB') or 0)})
+            return
+        _files = _srv_cache_files()
+        if not _files:
+            _job.update({'state': 'fail', 'error': u'缓存文件清单为空'})
+            return
+        _job.update({'state': 'running', 'stage': u'准备目录', 'pct': 0,
+                     'files': len(_files),
+                     'totalBytes': sum(x[1] for x in _files),
+                     'dst': _dst, 'cacheBuildId': _cm.get('buildId')})
+        os.makedirs(_dst, exist_ok=True)
+        _job['stage'] = u'复制本体文件'
+        _st = _srv_copy_cache_tree(_dst, _files, _job)
+        if _job.get('state') in ('fail', 'cancelled'):
+            _job['stat'] = _st
+            return
+        _job['stage'] = u'克隆 acf'
+        _acf = _srv_acf_clone(_dst, abbr)
+        if not _acf.get('ok'):
+            _job.update({'state': 'fail',
+                         'error': _acf.get('error') or u'acf 克隆失败',
+                         'code': _acf.get('code')})
+            return
+        _job['acf'] = _acf
+        # v7161：配置文件来源（可选）—— 从指定现有服复制 4 个 ini 并改写身份字段
+        if cfg_from:
+            _job['stage'] = u'复制配置文件'
+            _cfg_res = _srv_cfg_copy(cfg_from, _dst, spec)
+            _job['cfg'] = _cfg_res
+            if not _cfg_res.get('ok'):
+                _job.update({'state': 'fail',
+                             'error': _cfg_res.get('error') or u'配置文件复制失败',
+                             'code': _cfg_res.get('code') or 'cfg_fail'})
+                return
+        else:
+            # v7190（用户口径「不复制也写」）：没选源服时没有 ini 可复制，
+            #   但进服公告仍要落地 ⇒ 写一份只含 [MessageOfTheDay] 的最小 ini，
+            #   游戏首次启动会自动补全其余默认段。
+            _job['stage'] = u'写入进服公告'
+            _cfg_res = _srv_cfg_motd_only(_dst, spec)
+            _job['cfg'] = _cfg_res
+            if not _cfg_res.get('ok'):
+                _job.update({'state': 'fail',
+                             'error': _cfg_res.get('error') or u'进服公告写入失败',
+                             'code': _cfg_res.get('code') or 'motd_fail'})
+                return
+        # v7163：三样自动带上（汉化包 / API 插件 / 策略 MOD）
+        _job['stage'] = u'安装汉化包'
+        _zh_res = _srv_zh_copy(_dst)
+        _job['zh'] = _zh_res
+        _job['stage'] = u'安装 API 插件'
+        # v7192（用户口径）：API / MOD 一律走**缓存路线**，与"有没有选源服"无关 ——
+        #   缓存是权威最新（官方包 + UNC 自研源 / CurseForge 官方包），源服只是脏数据来源。
+        #   `cfg_from` 仅作 config.json 模板服（可为空：模板缺失时跳过那几份 config，不阻断）。
+        _api_res = _srv_api_copy(cfg_from, _dst, abbr, spec.get('map') or '')
+        _job['api'] = _api_res
+        if not _api_res.get('ok'):
+            _job.update({'state': 'fail',
+                         'error': _api_res.get('error') or u'API 插件部署失败',
+                         'code': _api_res.get('code') or 'api_fail'})
+            return
+        # v7199（用户报障「进度条没进度」根治）：预置 AsaApi 偏移表。
+        #   不预置的话首启必须联网下载 22MB，而 Windows Schannel 的证书吊销检查在
+        #   离线时会让握手直接失败（CRYPT_E_REVOCATION_OFFLINE）⇒ AsaApi 重试 14 分钟
+        #   才成功，期间游戏不写日志、进度条只能显示 0%。失败不阻断（它自己还能下）。
+        _job['stage'] = u'预置 AsaApi 偏移表'
+        try:
+            _ac_res = _srv_arkcache_copy(_dst)
+        except Exception as _e_ac:
+            _ac_res = {'ok': False, 'code': 'exc', 'error': repr(_e_ac)[:160]}
+        _job['arkcache'] = _ac_res
+        _job['stage'] = u'安装策略 MOD'
+        _mod_res = _srv_mod_copy(cfg_from, _dst, abbr)
+        _job['mod'] = _mod_res
+        if not _mod_res.get('ok'):
+            _job.update({'state': 'fail',
+                         'error': _mod_res.get('error') or u'MOD 部署失败',
+                         'code': _mod_res.get('code') or 'mod_fail'})
+            return
+        _job['stage'] = u'复制自检'
+        _chk = _srv_cache_verify(_dst, _files)
+        _job['verify'] = _chk
+        if not _chk.get('ok'):
+            _job.update({'state': 'fail',
+                         'error': u'复制自检未通过：%s' % (_chk.get('error') or u'未知')})
+            return
+        _job['stage'] = u'写注册表'
+        _win = os.path.join(_dst, 'ShooterGame', 'Binaries', 'Win64')
+        _meta2 = dict(meta)
+        _meta2['exeRaw'] = os.path.isfile(os.path.join(_win, 'ArkAscendedServer.exe'))
+        _meta2['exeDll'] = os.path.isfile(os.path.join(_win, 'AsaApiLoader.exe'))
+        _meta2['acf'] = True
+        if not (_meta2['exeRaw'] or _meta2['exeDll']):
+            _job.update({'state': 'fail',
+                         'error': u'复制完仍缺可执行文件（%s）—— 缓存可能不完整' % _win})
+            return
+        _res = _srv_create_register(abbr, spec, flags, _meta2,
+                                    use_dll=bool(use_dll), meta_ui=meta_ui, actor=actor)
+        if not _res.get('ok'):
+            _job.update({'state': 'fail',
+                         'error': _res.get('error') or u'注册失败', 'result': _res})
+            return
+        try:
+            _res['reload'] = _srv_list_reload()
+        except Exception:
+            pass
+        try:
+            _res['network'] = _net_check(abbr)
+        except Exception as _e_nc:
+            _res['network'] = {'ok': False, 'error': repr(_e_nc)[:150]}
+        _job.update({'state': 'done', 'pct': 100, 'stage': u'完成',
+                     'result': _res, 'stat': _st,
+                     'copied': _st.get('copied'), 'skipped': _st.get('skipped'),
+                     'bytes': _st.get('bytes')})
+        try:
+            _admin_log('SRV_CREATE_CACHE abbr=%s by=%s copied=%s skipped=%s bytes=%s'
+                       % (abbr, actor, _st.get('copied'), _st.get('skipped'), _st.get('bytes')))
+        except Exception:
+            pass
+    except Exception as _e:
+        _job.update({'state': 'fail', 'error': repr(_e)[:300]})
+
+
+def _srv_create_cache_start(abbr, spec, flags, meta, use_dll, meta_ui, actor, cfg_from=''):
+    """启动后台复制任务，立刻返回 jobId（避免 CF 100 秒超时）。"""
+    _now = time.time()
+    for _k in list(_SRV_CREATE_JOBS.keys()):
+        try:
+            if _now - float(_SRV_CREATE_JOBS[_k].get('at') or 0) > 1800:
+                _SRV_CREATE_JOBS.pop(_k, None)
+        except Exception:
+            _SRV_CREATE_JOBS.pop(_k, None)
+    _job_id = 'sc%d' % int(_now * 1000)
+    _SRV_CREATE_JOBS[_job_id] = {'ok': True, 'jobId': _job_id, 'abbr': abbr, 'mode': 'cache',
+                                 'state': 'starting', 'stage': u'启动', 'pct': 0, 'at': _now,
+                                 'copied': 0, 'skipped': 0, 'bytes': 0}
+    _t = threading.Thread(target=_srv_create_cache_run,
+                          args=(_job_id, abbr, spec, flags, meta, use_dll, meta_ui, actor, cfg_from))
+    try:
+        _t.daemon = True
+    except Exception:
+        pass
+    _t.start()
+    return _SRV_CREATE_JOBS[_job_id]
+
+
+# ===== v7178（用户口径「新建/现有服务器错了怎么编辑或删除」）=====
+# 设计原则（安全第一）：
+#   · **归档瘦身 = 只删「缓存能补回来的」**：白名单直接来自 `_srv_cache_files()`（与分发逻辑同源），
+#     数学上保证删掉的每个文件都能从 `D:\Cache` 恢复。
+#     存档 `Saved\`、`ArkApi\`、`MOD`、`AsaApiLoader.exe`、根目录 steam dll、`steamapps\acf`
+#     天然**不在**缓存清单里 ⇒ 绝不可能被误删。
+#   · **pdb 一律保留、只统计不删**（v7184 用户实测纠正）：
+#     `ArkAscendedServer.pdb`（1.91GB/台）是 AsaApi 生成偏移表的权威来源，删了只能靠
+#     特征码扫描，而特征码可能命中函数体中间 ⇒ 装 Detours hook 后服务器崩溃
+#     （ArkServerApi/AsaApi#82）。详见 `_srv_prune_plan` 的说明。
+#   · 额外只删 `Saved\Crashes` / `Saved\Logs`（垃圾）。
+#   · 恢复 = `enabled=true` + 按清单断点续跑分发 + 重建 acf + 重打汉化。
+#   · 编辑只开放「改显示（meta）」；人数/会话名/端口归「规则」浮窗（同步 ini），这里只读展示。
+_SRV_MGR_META_KEYS = ('name', 'emoji', 'icon', 'primary_color', 'light_color', 'dark_color')
+_SRV_MGR_SPEC_KEYS = ('maxPlayers', 'sessionName')
+_SRV_MGR_JUNK = ('ShooterGame/Saved/Crashes', 'ShooterGame/Saved/Logs')
+# v7201（用户口径「归档时除了存档都可以清理掉（包括偏移表）」）：
+#   原实现是「黑名单」—— 只删「D:\Cache 里同名存在的文件」+ 崩溃/日志，pdb 一律保留。
+#   实测 TEST 归档预演：整目录 12,025 MB，可删 11,681 MB（本体），**留存 343.6 MB**，
+#   其中 ArkApi 134.9 MB（含偏移表 120.9 MB）+ 汉化包 124 MB + 存档 70.4 MB。
+#   而 11 台现役服各有 2,107 MB pdb（合计 23.2 GB，内容完全相同 ⇒ 21 GB 纯冗余）。
+#
+#   改为「白名单」——**只保留不可再生 / 重建代价高**的四类，其余全删：
+#     · SavedArks  玩家存档，不可再生
+#     · Config     ini（管理员密码 / 会话名 / MOD 列表 / 游戏规则），体积几 KB，
+#                  删除收益为 0 而重填成本高
+#     · Profile    插件关联状态（serverId 等），体积 < 1 MB
+#     · steamapps  acf 元数据，几百字节
+#   其余全部视为可再生：
+#     本体（Engine + ShooterGame/Content + Binaries exe/dll）← _upd 缓存分发
+#     偏移表 ArkApi/Cache                                  ← 现役服按 exe SHA256 复制（v7199）/ AsaApi 自动下载
+#     API 插件 ArkApi dll+plugins                          ← _apipkg 缓存 + 配置模板
+#     汉化包 Content/Paks/*_P                              ← D:\Cache-zh
+#     MOD Mods/ModsUserData                                ← _upd_cache/_modpkg
+#     pdb                                                  ← Steam depot（实测清单列有
+#                                                             ArkAscendedServer.pdb / -Official / -Profiling /
+#                                                             -NoDRM-Unofficial 共 4 个变体）
+_SRV_ARCHIVE_KEEP = ('ShooterGame/Saved/SavedArks',
+                     'ShooterGame/Saved/Config',
+                     'Profile',
+                     'steamapps')
+_SRV_MGR_RESTORE_JOBS = {}
+
+
+def _srv_archive_keep(rel):
+    """相对路径是否落在归档保留白名单内（大小写不敏感，含其子目录）。"""
+    _r = str(rel or '').replace('\\', '/').strip('/').lower()
+    if not _r:
+        return False
+    for _k in _SRV_ARCHIVE_KEEP:
+        _kk = _k.lower()
+        if _r == _kk or _r.startswith(_kk + '/'):
+            return True
+    return False
+
+
+def _srv_archive_kind(rel):
+    """归档可删项分类（仅用于统计展示）。"""
+    _r = str(rel or '').replace('\\', '/').strip('/').lower()
+    if _r.endswith('.pdb'):
+        return 'pdb'
+    if '/arkapi/cache/' in ('/' + _r + '/'):
+        return 'arkcache'
+    if '/arkapi/' in ('/' + _r + '/'):
+        return 'arkapi'
+    if '/mods/' in ('/' + _r + '/') or '/modsuserdata/' in ('/' + _r + '/'):
+        return 'mod'
+    if '/content/paks/' in ('/' + _r + '/'):
+        # Content/Paks 里绝大多数是**本体 pak**（约 11 GB），只有 `ShooterGame-Windows_P.*`
+        # 三件套是汉化包（约 124 MB）。必须按文件名区分，否则统计会把本体算成汉化。
+        _fn = _r.rsplit('/', 1)[-1]
+        if _fn.startswith('shootergame-windows_p.'):
+            return 'zh'
+        return 'body'
+    return 'body'
+
+
+
+def _srv_dir_bytes(p, limit_files=300000):
+    """目录体积（字节数, 文件数）。大目录用上限保护，避免把接口拖死。"""
+    _t = 0
+    _n = 0
+    for _r, _ds, _fs in os.walk(p):
+        for _f in _fs:
+            try:
+                _t += os.path.getsize(os.path.join(_r, _f))
+            except OSError:
+                pass
+            _n += 1
+            if _n >= limit_files:
+                return _t, _n
+    return _t, _n
+
+
+def _srv_rmdir_empty(base):
+    """自底向上删空目录。`os.rmdir` 只对空目录生效 ⇒ 有残留文件时不会误删。"""
+    for _r, _ds, _fs in os.walk(base, topdown=False):
+        if not _ds and not _fs:
+            try:
+                os.rmdir(_r)
+            except OSError:
+                pass
+
+
+def _srv_reg_del(abbr):
+    """从注册表删除一条记录（备份 + 原子写 + 读回自检，失败自动还原）。"""
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f:
+            _all = json.load(_f)
+    except Exception as _e:
+        return {'ok': False, 'code': 'registry_read_fail', 'error': repr(_e)}
+    if not isinstance(_all, dict):
+        return {'ok': False, 'code': 'registry_bad', 'error': u'registry 不是对象'}
+    if abbr not in _all:
+        return {'ok': False, 'code': 'no_server', 'error': u'注册表无该服：%s' % abbr}
+    try:
+        _bak = _srv_argv_backup_keep(SRV_REGISTRY_FILE, _SRV_ARGV_BACKUP_KEEP, 'del')
+    except Exception as _e:
+        return {'ok': False, 'code': 'backup_fail', 'error': repr(_e)}
+    _all.pop(abbr, None)
+    try:
+        _tmp = SRV_REGISTRY_FILE + '.new'
+        with open(_tmp, 'w', encoding='utf-8', newline='\n') as _fw:
+            json.dump(_all, _fw, ensure_ascii=False, indent=1)
+            _fw.flush()
+            os.fsync(_fw.fileno())
+        os.replace(_tmp, SRV_REGISTRY_FILE)
+    except Exception as _e:
+        try:
+            shutil.copy2(_bak, SRV_REGISTRY_FILE)
+        except Exception:
+            pass
+        _SRV_REG_CACHE.update({'at': 0.0, 'data': {}})
+        return {'ok': False, 'code': 'write_fail', 'error': repr(_e)}
+    _SRV_REG_CACHE.update({'at': 0.0, 'data': {}})
+    try:
+        with open(SRV_REGISTRY_FILE, 'r', encoding='utf-8-sig') as _f2:
+            _chk = json.load(_f2)
+    except Exception:
+        _chk = None
+    if not isinstance(_chk, dict) or abbr in _chk:
+        try:
+            shutil.copy2(_bak, SRV_REGISTRY_FILE)
+        except Exception:
+            pass
+        _SRV_REG_CACHE.update({'at': 0.0, 'data': {}})
+        return {'ok': False, 'code': 'verify_fail',
+                'error': u'删除后自检未通过，已自动还原',
+                'backup': os.path.basename(_bak)}
+    return {'ok': True, 'abbr': abbr, 'removed': True, 'backup': os.path.basename(_bak)}
+
+
+def _srv_reg_patch(abbr, patch):
+    """部分更新一条记录（meta 做二级合并），安全策略复用 `_srv_reg_add`。"""
+    _reg = _srv_registry_raw() or {}
+    if not isinstance(_reg.get(abbr), dict):
+        return {'ok': False, 'code': 'no_server', 'error': u'注册表无该服：%s' % abbr}
+    _rec = dict(_reg[abbr])
+    for _k, _v in (patch or {}).items():
+        if _k == 'meta':
+            _m = dict(_rec.get('meta') or {})
+            _m.update(_v or {})
+            _m['updatedAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            _rec['meta'] = _m
+        else:
+            _rec[_k] = _v
+    return _srv_reg_add(abbr, _rec)
+
+
+def _srv_prune_plan(abbr):
+    """归档瘦身预演（**纯只读**）：会删哪些、省多少、留下多少。
+
+    v7201（用户口径「归档时除了存档都可以清理掉（包括偏移表）」）：
+      改为**白名单式** —— 只保留 `_SRV_ARCHIVE_KEEP`（SavedArks / Config / Profile / steamapps），
+      其余（本体 / 偏移表 / API 插件 / 汉化包 / MOD / pdb）全部计入可删。
+      每项都是**可重建**的，重建来源见 `_SRV_ARCHIVE_KEEP` 上方的说明。
+    """
+    _dir = os.path.join(DIRECT_SRV_ROOT, str(abbr or '').strip())
+    if not os.path.isdir(_dir):
+        return {'ok': False, 'code': 'no_dir', 'error': u'目录不存在：%s' % _dir}
+    _agg = {}
+    _keepF = 0
+    _keepB = 0
+    _sample = []
+    for _r, _ds, _fs in os.walk(_dir):
+        _rel = os.path.relpath(_r, _dir).replace(os.sep, '/')
+        if _rel == '.':
+            _rel = ''
+        if _srv_archive_keep(_rel):
+            _ds[:] = []                      # 白名单目录：整棵保留，不再深入
+            _b, _n = _srv_dir_bytes(_r)
+            _keepF += _n
+            _keepB += _b
+            continue
+        for _f in _fs:
+            _fp = os.path.join(_r, _f)
+            _pr = (_rel + '/' + _f) if _rel else _f
+            _k = _srv_archive_kind(_pr)
+            try:
+                _sz = os.path.getsize(_fp)
+            except OSError:
+                _sz = 0
+            _a = _agg.setdefault(_k, [0, 0])
+            _a[0] += 1
+            _a[1] += _sz
+            if len(_sample) < 8:
+                _sample.append(_pr)
+    _delF = sum(v[0] for v in _agg.values())
+    _delB = sum(v[1] for v in _agg.values())
+    _g = lambda k, i: int((_agg.get(k) or [0, 0])[i])
+    return {'ok': True, 'abbr': abbr, 'dir': _dir,
+            'totalFiles': _keepF + _delF, 'totalBytes': _keepB + _delB,
+            # 可删细分（全部可再生）
+            'delFiles': _delF, 'delBytes': _delB,
+            'bodyFiles': _g('body', 0), 'bodyBytes': _g('body', 1),
+            'zhFiles': _g('zh', 0), 'zhBytes': _g('zh', 1),
+            'modFiles': _g('mod', 0), 'modBytes': _g('mod', 1),
+            'arkapiFiles': _g('arkapi', 0), 'arkapiBytes': _g('arkapi', 1),
+            'arkcacheFiles': _g('arkcache', 0), 'arkcacheBytes': _g('arkcache', 1),
+            'pdbFiles': _g('pdb', 0), 'pdbBytes': _g('pdb', 1),
+            # 保留
+            'keepFiles': _keepF, 'keepBytes': _keepB,
+            'keepList': list(_SRV_ARCHIVE_KEEP),
+            # 兼容旧前端字段
+            'cacheFiles': _g('body', 0), 'cacheBytes': _g('body', 1),
+            'junkFiles': 0, 'junkBytes': 0, 'junk': [],
+            'sample': _sample}
+
+
+def _srv_prune_run(abbr, del_junk=True):
+    """执行瘦身：**白名单式**删除 —— 只保留 `_SRV_ARCHIVE_KEEP`，其余文件全删，
+    最后自底向上清掉空壳目录（跳过白名单与根目录）。
+
+    v7201（用户口径）：pdb / 偏移表 / API 插件 / 汉化包 / MOD 一并删除 —— 全部可从
+      Steam depot / 现役服 / _upd_cache / D:\\Cache-zh 重建。
+    `del_junk` 仅为接口兼容保留（现在不再区分垃圾，统一按白名单判定）。
+    """
+    _dir = os.path.join(DIRECT_SRV_ROOT, str(abbr or '').strip())
+    if not os.path.isdir(_dir):
+        return {'ok': False, 'code': 'no_dir', 'error': u'目录不存在：%s' % _dir}
+    _victims = []
+    for _r, _ds, _fs in os.walk(_dir):
+        _rel = os.path.relpath(_r, _dir).replace(os.sep, '/')
+        if _rel == '.':
+            _rel = ''
+        if _srv_archive_keep(_rel):
+            _ds[:] = []
+            continue
+        for _f in _fs:
+            _victims.append(os.path.join(_r, _f))
+    _n = 0
+    _b = 0
+    _errs = []
+    for _fp in _victims:
+        try:
+            _sz = os.path.getsize(_fp)
+        except OSError:
+            _sz = 0
+        try:
+            os.remove(_fp)
+            _n += 1
+            _b += _sz
+        except Exception as _e:
+            _errs.append({'file': _fp, 'error': repr(_e)[:120]})
+            if len(_errs) >= 12:
+                break
+    for _r, _ds, _fs in os.walk(_dir, topdown=False):
+        _rel = os.path.relpath(_r, _dir).replace(os.sep, '/')
+        if (_rel == '.') or (not _rel) or _srv_archive_keep(_rel):
+            continue
+        try:
+            os.rmdir(_r)
+        except OSError:
+            pass
+    return {'ok': True, 'files': _n, 'bytes': _b, 'errors': _errs}
+
+
+def _srv_mgr_list():
+    """管理列表：注册表全量（含已归档）+ 运行状态 + 目录是否存在（不算体积，保证快）。"""
+    _reg = _srv_registry_raw() or {}
+    _out = []
+    # v7182（用户报障「服务器排列的顺序不对」）：原来 sorted(_reg.keys()) 是字母序，
+    #   与项目既有的地图顺序（Isl→Sco→Cen→…）不一致。统一走 _srv_order_keys。
+    for _ab in _srv_order_keys(_reg.keys()):
+        _r = _reg.get(_ab)
+        if not isinstance(_r, dict):
+            continue
+        _m = _r.get('meta') or {}
+        # 现有 11 台在注册表里**没有 meta**（外观走内置 _SERVER_THEMES_CONST）⇒
+        # 直接读 meta 会让管理列表显示成 "Abe / 无图标 / 无色"。
+        # 这里以派生后的 SERVER_THEMES 为准（它已做 meta→const→默认 的三层回落）。
+        _th = SERVER_THEMES.get(_ab) or {}
+        try:
+            _st = _srv_state(_ab, probe_rcon=False)
+        except Exception:
+            _st = {}
+        _dir = os.path.join(DIRECT_SRV_ROOT, _ab)
+        _out.append({'abbr': _ab,
+                     'name': str(_th.get('name') or _m.get('name') or _ab),
+                     'emoji': str(_th.get('emoji') or ''),
+                     'icon': str(_th.get('icon') or ''),
+                     # v7187：`color` 语义 = **深底可读的显示色（light 优先）**，列表行 MDI 图标靠它着色，
+                     #   不要改它。编辑面板要「主色」必须读下面三个准确字段 ——
+                     #   原来前端拿 `color` 当主色初值，保存时又写回 primary_color ⇒ 主色被逐次漂白成亮色。
+                     'color': str(_th.get('light_color') or _th.get('primary_color') or ''),
+                     'primary_color': str(_th.get('primary_color') or ''),
+                     'light_color': str(_th.get('light_color') or ''),
+                     'dark_color': str(_th.get('dark_color') or ''),
+                     'map': str(_r.get('map') or ''),
+                     'sessionName': str(_r.get('sessionName') or ''),
+                     'port': str(_r.get('port') or ''),
+                     'queryPort': str(_r.get('queryPort') or ''),
+                     'rconPort': str(_r.get('rconPort') or ''),
+                     'maxPlayers': str(_r.get('maxPlayers') or ''),
+                     'flags': list(_r.get('flags') or []),
+                     'enabled': _r.get('enabled') is not False,
+                     'archivedAt': str(_m.get('archivedAt') or ''),
+                     'prunedAt': str(_m.get('prunedAt') or ''),
+                     'prunedBytes': int(_m.get('prunedBytes') or 0),
+                     'running': bool(_st.get('pid')),
+                     'dirExists': os.path.isdir(_dir)})
+    return {'ok': True, 'count': len(_out), 'servers': _out}
+
+
+def _srv_orphans():
+    """扫描 `D:\\ARK Server\\Servers\\` 下**不在注册表**里的服目录（建服失败残留等）。
+
+    注意：**不在这里算体积** —— 遍历 11 台 × 20~50GB 会让接口必然超时（实测 CF 100 秒上限）。
+    需要体积时点「瘦身预演」（`_srv_prune_plan` 只按缓存白名单累加，秒回）。
+    """
+    _reg = _srv_registry_raw() or {}
+    try:
+        _names = sorted(os.listdir(DIRECT_SRV_ROOT))
+    except Exception as _e:
+        return {'ok': False, 'code': 'list_fail', 'error': repr(_e)}
+    _out = []
+    for _n in _names:
+        _p = os.path.join(DIRECT_SRV_ROOT, _n)
+        if not os.path.isdir(_p):
+            continue
+        if _n in _reg:
+            continue
+        if not os.path.isdir(os.path.join(_p, 'ShooterGame')):
+            continue
+        _out.append({'abbr': _n, 'dir': _p,
+                     'hasSaved': os.path.isdir(os.path.join(_p, 'ShooterGame', 'Saved')),
+                     'hasContent': os.path.isdir(os.path.join(_p, 'ShooterGame', 'Content')),
+                     'hasArkApi': os.path.isdir(os.path.join(_p, 'ShooterGame', 'Binaries',
+                                                             'Win64', 'ArkApi'))})
+    return {'ok': True, 'count': len(_out), 'orphans': _out, 'root': DIRECT_SRV_ROOT}
+
+
+def _srv_ini_patch(abbr, want):
+    """原地改写 `GameUserSettings.ini` 的身份字段（Port / RCONPort / SessionName / MaxPlayers×N）。
+
+    注意：值段必须用 `[^\\r\\n]*` 而不是 `\\s*` —— `\\s` 在 Python 里包含换行，
+    会把下一行一起吃掉（v7161 踩过：跨版本的正则把相邻字段删了）。
+    """
+    _p = os.path.join(DIRECT_SRV_ROOT, str(abbr or '').strip(), 'ShooterGame', 'Saved',
+                      'Config', 'WindowsServer', 'GameUserSettings.ini')
+    if not os.path.isfile(_p):
+        return {'ok': False, 'code': 'no_ini',
+                'error': u'找不到 GameUserSettings.ini：%s' % _p}
+    try:
+        _txt = io.open(_p, 'r', encoding='utf-8', errors='replace', newline='').read()
+    except Exception as _e:
+        return {'ok': False, 'code': 'read_fail', 'error': repr(_e)}
+    _orig = _txt
+    _changed = []
+    for _key, _field in (('Port', 'port'), ('RCONPort', 'rconPort'),
+                         ('SessionName', 'sessionName'), ('MaxPlayers', 'maxPlayers')):
+        _v = str((want or {}).get(_field) or '').strip()
+        if not _v:
+            continue
+        _pat = re.compile(r'(^[ \t]*' + _key + r'[ \t]*=[ \t]*)[^\r\n]*', re.M)
+        _new, _n = _pat.subn(lambda m: m.group(1) + _v, _txt)
+        if _n:
+            _txt = _new
+            _changed.append('%s=%s(x%d)' % (_key, _v, _n))
+    if _txt == _orig:
+        return {'ok': True, 'changed': [], 'note': u'无需改动'}
+    try:
+        _bak = _srv_argv_backup_keep(_p, _SRV_ARGV_BACKUP_KEEP, 'ini')
+    except Exception:
+        _bak = ''
+    try:
+        _tmp = _p + '.new'
+        with io.open(_tmp, 'w', encoding='utf-8', newline='') as _fw:
+            _fw.write(_txt)
+        os.replace(_tmp, _p)
+    except Exception as _e:
+        return {'ok': False, 'code': 'write_fail', 'error': repr(_e)}
+    return {'ok': True, 'changed': _changed,
+            'backup': os.path.basename(_bak) if _bak else ''}
+
+
+def _srv_pdb_report(abbrs=None):
+    """只读：统计各服 pdb 占用（**不删除任何文件**）。
+
+    v7184（用户实测纠正）：原 `_srv_clean_pdb` 会删 `*.pdb`（含 1.91 GB 的 `ArkAscendedServer.pdb`），
+    而那正是 AsaApi 偏移表的权威来源（见 `_srv_prune_plan` 的说明）⇒ **整个删除功能已移除**，
+    只保留这个只读统计，让用户看得到占用、不会误删。
+    """
+    _reg = _srv_registry_raw() or {}
+    _list = [a for a in (abbrs if isinstance(abbrs, list) else list(_reg.keys())) if a in _reg]
+    if not _list:
+        _list = list(_reg.keys())
+    _tot = 0
+    _n = 0
+    _per = []
+    _main = 0
+    for _ab in _list:
+        _w64 = os.path.join(DIRECT_SRV_ROOT, _ab, 'ShooterGame', 'Binaries', 'Win64')
+        if not os.path.isdir(_w64):
+            continue
+        _b = 0
+        _c = 0
+        _has_main = False
+        for _r, _ds, _fs in os.walk(_w64):
+            for _f in _fs:
+                if not _f.lower().endswith('.pdb'):
+                    continue
+                try:
+                    _sz = os.path.getsize(os.path.join(_r, _f))
+                except OSError:
+                    _sz = 0
+                _b += _sz
+                _c += 1
+                if _f.lower() == 'arkascendedserver.pdb':
+                    _has_main = True
+                    _main += _sz
+        if _c:
+            _per.append({'abbr': _ab, 'files': _c, 'bytes': _b, 'hasMainPdb': _has_main})
+            _tot += _b
+            _n += _c
+    return {'ok': True, 'files': _n, 'bytes': _tot, 'servers': _per,
+            'mainPdbBytes': _main,
+            'note': u'pdb 是 AsaApi 偏移表的权威来源，只统计不删除'}
+
+
+def _srv_restore_job_start(abbr, actor=''):
+    """恢复任务（异步：11.4GB 分发远超 CF 100 秒上限）。"""
+    _now = time.time()
+    for _k in list(_SRV_MGR_RESTORE_JOBS.keys()):
+        try:
+            if _now - float(_SRV_MGR_RESTORE_JOBS[_k].get('at') or 0) > 3600:
+                _SRV_MGR_RESTORE_JOBS.pop(_k, None)
+        except Exception:
+            _SRV_MGR_RESTORE_JOBS.pop(_k, None)
+    _jid = 'rs%d' % int(_now * 1000)
+    _SRV_MGR_RESTORE_JOBS[_jid] = {'ok': True, 'jobId': _jid, 'abbr': abbr, 'mode': 'restore',
+                                   'state': 'starting', 'stage': u'准备', 'pct': 0,
+                                   'at': _now, 'copied': 0, 'skipped': 0, 'bytes': 0,
+                                   'by': actor}
+    _t = threading.Thread(target=_srv_restore_run, args=(_jid, abbr))
+    try:
+        _t.daemon = True
+    except Exception:
+        pass
+    _t.start()
+    return _SRV_MGR_RESTORE_JOBS[_jid]
+
+
+def _srv_api_tpl_pick(abbr):
+    """恢复时挑一台「config.json 模板来源」服（v7202）。
+
+    为什么需要（v7201 回归）：归档改为白名单式后会把 `ArkApi` 整个删掉，
+    而 `_SRV_API_CFG_TEMPLATES` 那 3 份 config.json（AsaApi 根 / Permissions /
+    ServerOpsKitAPI）在缓存包里**不存在**，只能从现服取模板再改身份字段。
+    原来 `_srv_restore_run` 根本不调 `_srv_api_copy`（因为 v7201 之前归档不删 ArkApi），
+    于是恢复出来的服缺 AsaApiLoader.exe / AsaApi.dll / 全部插件 / Mods。
+
+    挑选顺序：启用服（`SERVERS`，已按定义序）→ 再退回注册表里任何
+    实际存在 `ServerOpsKitAPI/config.json` 的服（含已归档但目录尚在的）。
+    都没有则返回 ''（`_srv_api_copy` 会跳过那几份 config，不阻断）。
+    """
+    _me = str(abbr or '').strip()
+    try:
+        for _ab in _srv_order_keys(SERVERS.keys()):
+            if _ab and _ab != _me:
+                return _ab
+    except Exception:
+        pass
+    try:
+        for _ab in _srv_order_keys((_srv_registry_raw() or {}).keys()):
+            if not _ab or _ab == _me:
+                continue
+            if os.path.isfile(os.path.join(
+                    DIRECT_SRV_ROOT, _ab, 'ShooterGame', 'Binaries', 'Win64',
+                    'ArkApi', 'Plugins', 'ServerOpsKitAPI', 'config.json')):
+                return _ab
+    except Exception:
+        pass
+    return ''
+
+
+def _srv_restore_run(job_id, abbr):
+    _job = _SRV_MGR_RESTORE_JOBS.get(job_id)
+    if _job is None:
+        return
+    _dir = os.path.join(DIRECT_SRV_ROOT, abbr)
+    try:
+        _job.update({'state': 'running', 'stage': u'读取缓存清单', 'pct': 1})
+        _files = _srv_cache_files()
+        if not _files:
+            _job.update({'state': 'fail', 'error': u'缓存为空，无法恢复'})
+            return
+        _job.update({'stage': u'分发本体', 'files': len(_files)})
+        _r1 = _srv_copy_cache_tree(_dir, _files, _job)
+        if _job.get('state') in ('fail', 'cancelled'):
+            return
+        _job.update({'stage': u'重建 acf', 'pct': 92})
+        try:
+            _srv_acf_clone(_dir, abbr)
+        except Exception:
+            pass
+        # v7202（修 v7201 回归 · 用户实测 2026-12-01 00:11 恢复后缺组件）：
+        #   归档改为白名单式后会把 `ArkApi`（含 AsaApiLoader.exe / AsaApi.dll / 插件）
+        #   与 `ShooterGame/Mods`、`ModsUserData` 一并删除，而恢复流程历来只做
+        #   「本体 + acf + 汉化 + 偏移表」（因为 v7201 之前归档不删这两样）⇒ 删了却不装。
+        #   后果：服能用裸 exe 起来但没有插件；且 Config 里 ActiveMods 仍写着策略 MOD，
+        #   实际文件缺失 ⇒ 启动报错/功能异常。
+        #   两处调用与建服 `_srv_create_cache_run` **同源**（缓存路线 + 模板改写身份）。
+        _tpl_rs = _srv_api_tpl_pick(abbr)
+        # v7202b：`map_name` 必须从注册表取 —— 首版传了空串，导致插件 config.json 里
+        #   `auto_parse_ark_path` 被改写成 `...\SavedArks\.ark`（地图名缺失，插件找不到存档）。
+        #   建服侧本来就传 `spec.get('map')`，恢复侧必须同源。
+        _rec_map = ''
+        try:
+            _rec_map = str((((_srv_registry_raw() or {}).get(abbr) or {}) or {}).get('map') or '')
+        except Exception:
+            _rec_map = ''
+        _job.update({'stage': u'安装 API 插件', 'pct': 93, 'tplServer': _tpl_rs,
+                     'mapName': _rec_map})
+        try:
+            _job['api'] = _srv_api_copy(_tpl_rs, _dir, abbr, _rec_map)
+        except Exception as _e_api:
+            _job['api'] = {'ok': False, 'code': 'exc', 'error': repr(_e_api)[:160]}
+            _job.setdefault('warnings', []).append(u'API 插件安装异常：%s' % repr(_e_api)[:120])
+        if not (_job.get('api') or {}).get('ok'):
+            _job.setdefault('warnings', []).append(
+                u'API 插件未装成功：%s'
+                % ((_job.get('api') or {}).get('error') or (_job.get('api') or {}).get('code') or u'未知'))
+        _job.update({'stage': u'安装策略 MOD', 'pct': 95})
+        try:
+            _job['mod'] = _srv_mod_copy(_tpl_rs, _dir, abbr)
+        except Exception as _e_mod:
+            _job['mod'] = {'ok': False, 'code': 'exc', 'error': repr(_e_mod)[:160]}
+            _job.setdefault('warnings', []).append(u'MOD 安装异常：%s' % repr(_e_mod)[:120])
+        if not (_job.get('mod') or {}).get('ok'):
+            _job.setdefault('warnings', []).append(
+                u'MOD 未装成功：%s'
+                % ((_job.get('mod') or {}).get('error') or (_job.get('mod') or {}).get('code') or u'未知'))
+        _job.update({'stage': u'重打汉化', 'pct': 96})
+        try:
+            _srv_zh_copy(_dir)
+        except Exception:
+            pass
+        # v7199：恢复同样要预置 AsaApi 偏移表（本体重铺后 Cache 可能已不在）
+        _job.update({'stage': u'预置 AsaApi 偏移表', 'pct': 97})
+        try:
+            _job['arkcache'] = _srv_arkcache_copy(_dir)
+        except Exception:
+            pass
+        _reg = _srv_registry_raw() or {}
+        _rec = dict(_reg.get(abbr) or {})
+        if _rec:
+            _rec['enabled'] = True
+            _m = dict(_rec.get('meta') or {})
+            _m['restoredAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            _rec['meta'] = _m
+            _srv_reg_add(abbr, _rec)
+            _srv_list_reload()
+        _job.update({'state': 'done', 'stage': u'完成', 'pct': 100,
+                     'copied': _r1.get('copied') or 0,
+                     'skipped': _r1.get('skipped') or 0,
+                     'bytes': _r1.get('bytes') or 0})
+    except Exception as _e:
+        _job.update({'state': 'fail', 'error': repr(_e)[:200]})
 
 
 def _srv_state(server, procmap=None, detail=False, probe_rcon=True):
@@ -20674,14 +23329,39 @@ def _zh_scan_paks(srv):
     return r
 
 
+def _zh_sidecar_path(srv):
+    """汉化版本标记的**唯一事实源**路径（v7196）。
+
+    根因（用户报障「TEST 汉化包不是最新的」）：同一语义曾有两处写入实现 ——
+      · 正规「分发汉化」写 `Servers/<abbr>/.dino_zh.json`（服务器根，§14 C6）
+      · 建服 / 恢复 `_srv_zh_copy()` 写 `<srv>/ShooterGame/Content/Paks/.dino_zh.json`
+    而读取只认服务器根 ⇒ 新建/恢复的服永远被判 `curSrc='unknown'` ⇒ 界面报「不是最新」，
+    即便汉化本体三件套与最新版逐字节一致（实测 TEST 49872281/80574544/39000 与其它 11 台相同）。
+    现在读写一律走本函数，禁止再各自拼路径。
+    """
+    return os.path.join(UPDATE_SERVERS_ROOT, srv, ZH_SIDECAR_NAME)
+
+
+def _zh_sidecar_paths(srv):
+    """sidecar 候选位置（首个 = 唯一事实源，其余为历史错位位置的**只读**回落）。
+
+    v7196：`_srv_zh_copy()` 在 v7196 之前把 sidecar 误写进 Paks 目录。这类遗留文件
+    不应继续制造第二份真相，但也不该让已建好的服继续被判「无版本标记」—— 故只读回落。
+    """
+    return [_zh_sidecar_path(srv),
+            os.path.join(_zh_paks_dir(srv), ZH_SIDECAR_NAME)]
+
+
 def _zh_read_sidecar(srv):
-    p = os.path.join(UPDATE_SERVERS_ROOT, srv, ZH_SIDECAR_NAME)
-    try:
-        with open(p, encoding='utf-8') as f:
-            d = json.load(f) or {}
-        return d if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    for p in _zh_sidecar_paths(srv):
+        try:
+            with open(p, encoding='utf-8') as f:
+                d = json.load(f) or {}
+            if isinstance(d, dict) and d.get('ver'):
+                return d
+        except Exception:
+            continue
+    return {}
 
 
 def _zh_server_status(srv, remote=None):
@@ -21024,7 +23704,7 @@ def _zh_status(include_remote=True, force=False):
         remote = ({'ok': True, 'ver': _lv0, 'src': 'local_cache', 'err': '',
                    'asset': {}, 'items': [], 'probe': {}, 'kind': _ck} if _lv0 else {})
     servers = []
-    for srv in sorted(SERVERS.keys()):
+    for srv in _srv_order_keys(SERVERS.keys()):
         try:
             servers.append(_zh_server_status(srv, remote))
         except Exception:
@@ -23089,7 +25769,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == '/healthz':
-            self._send(200, {'ok': True, 'service': 'dino-backend', 'servers': sorted(SERVERS.keys())})
+            self._send(200, {'ok': True, 'service': 'dino-backend', 'servers': _srv_order_keys(SERVERS.keys())})
         elif path == '/api/plugins/config':
             # v43：插件 config.json 读取（仅主宰者 level>=3；路径类只读项原值返回，本接口本身需 token）
             _qs_pc = parse_qs(parsed.query)
@@ -23376,14 +26056,243 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/webp_map.json':
             # WebP 缩略图映射（前端省流；后端动态维护，一键增量后自动更新）
             self._send(200, _webp_map())
-        elif path == '/api/themes' or path.endswith('/api/states/sensor.asa_server_themes') or path.endswith('/api/services/script/asa_server_themes'):
+        elif path == '/api/themes':
             self._send(200, {'ok': True, 'server_themes': SERVER_THEMES})
-        # 兼容：前端轮询 HA sensor（sensor.refresh_tamed_status / search_wild_status / player_pos_status / track_dino_status）
+        elif path == '/api/servers':
+            # v7100：服务器统一清单（唯一事实源 = srv_registry.json）
+            #   format=js 时返回可直接粘贴进 app_core.js 的 JS 片段（供前端兜底常量再生成）
+            _q_sv = parse_qs(parsed.query)
+            _fmt = str((_q_sv.get('format') or ['json'])[0]).lower()
+            _items = []
+            _reg_now = _srv_registry()
+            # v7182（用户报障「服务器排列的顺序不对」）：原来是 sorted() 字母序 ⇒
+            #   与 `_SERVERS_CONST` 的定义顺序不一致。统一走 _srv_order_keys。
+            for _ab in _srv_order_keys(SERVERS.keys()):
+                _th = SERVER_THEMES.get(_ab) or {}
+                _rg = (_reg_now.get(_ab) or {})
+                _items.append({'abbr': _ab, 'name': _th.get('name') or _ab,
+                               'icon': _th.get('emoji') or '',
+                               # v7176：主题里的 MDI 图标名（去掉 'mdi:' 前缀）。
+                               #   前端 LB_SERVER_MDI 是硬编码 11 台的映射表，新建第 12 台查不到会降级成通用图标；
+                               #   这里把它下发给前端，由 lbLoadThemes 合并进映射表 ⇒ 新服也能拿到自己的图标。
+                               'mdi': str(_th.get('icon') or '').replace('mdi:', '').strip(),
+                               # v7177：主题色（light 优先 = 深底可读）—— 前端合并进 ARKBK_SRV_COLOR，
+                               #   解决「新建服配色查不到 ⇒ 恒回落 #c4b5fd」。
+                               'color': str(_th.get('light_color') or _th.get('primary_color') or ''),
+                               'rconPort': SERVERS.get(_ab),
+                               'port': _rg.get('port'), 'queryPort': _rg.get('queryPort'),
+                               'map': _rg.get('map'), 'enabled': _rg.get('enabled') is not False})
+            if _fmt == 'js':
+                _lines = []
+                for _it in _items:
+                    _lines.append("  {abbr:'%s',name:'%s',icon:'%s'}"
+                                  % (_it['abbr'], str(_it['name']).replace("'", ''),
+                                     str(_it['icon'])))
+                _txt = ('var LB_FALLBACK_SERVERS = [\n' + ',\n'.join(_lines) + '\n];')
+                self._send(200, {'ok': True, 'js': _txt, 'count': len(_items)})
+                return
+            self._send(200, {'ok': True, 'src': SRV_LIST_SRC, 'count': len(_items),
+                             'servers': _items})
+        elif path == '/api/servers/flag_stats':
+            # v7165（用户口径「flag 默认选中应该是动态的，自动计算哪些是大部分服务器选中的」）：
+            #   新建服务器向导的附加参数默认值**不再硬编码**，改为从真实注册表现算：
+            #   · `flags`      = 每个 flag 在多少台服里出现
+            #   · `base`       = 基座固定注入的（前端应标注「始终生效」而非“未选中”）
+            #   · `suggested`  = 出现率 ≥ 50% 且非基座 ⇒ 默认勾选
+            #   这样以后加了第 12 台服、或改了某台的 flags，默认值会自动跟着变。
+            _regf = _srv_registry() or {}
+            _cntf = {}
+            _totf = 0
+            for _abf, _rf in _regf.items():
+                if not isinstance(_rf, dict):
+                    continue
+                _totf += 1
+                _seenf = set()
+                for _xf in (_rf.get('flags') or []):
+                    _sf = str(_xf).strip()
+                    if _sf.startswith('-') and _sf not in _seenf:
+                        _seenf.add(_sf)
+                        _cntf[_sf] = _cntf.get(_sf, 0) + 1
+            _basef = list(_SRV_ARGV_BASE_FLAGS)
+            _sugf = [k for k, v in _cntf.items() if k not in _basef and v * 2 >= _totf]
+            _sugf.sort(key=lambda k: (-_cntf.get(k, 0), k))
+            self._send(200, {'ok': True, 'total': _totf, 'base': _basef,
+                             'flags': _cntf, 'suggested': _sugf})
+        elif path == '/api/servers/diff':
+            # v7100：双源对照 —— 注册表派生 vs 内置常量，任一差异都列出来
+            # v7151：追加 `lastReload`（最近一次热重载时的对照快照，供误改追溯）
+            _reg_d, _reg_src = _srv_list_build()
+            _both = sorted(set(list(_reg_d.keys()) + list(_SERVERS_CONST.keys())))
+            _rows = []
+            for _ab in _both:
+                _a, _b = _reg_d.get(_ab), _SERVERS_CONST.get(_ab)
+                if _a != _b:
+                    _rows.append({'abbr': _ab, 'registry': _a, 'const': _b})
+            self._send(200, {'ok': True, 'src': _reg_src,
+                             'zeroDiff': (not _rows), 'diffs': _rows,
+                             'lastReload': dict(_SRV_RELOAD_DIFF),
+                             'registry': dict(sorted(_reg_d.items())),
+                             'const': dict(sorted(_SERVERS_CONST.items()))})
+        # ===== v7178（根因 · 路由方法错位）：以下都是 **GET** 语义，必须住在 do_GET 里。=====
+        #   背景：`do_GET` 到 26293 行结束，26294 起是 `do_POST`。之前 `/api/servers/create/status`
+        #   和 `/api/servers/reload` 只写在 do_POST 里，而前端轮询用的是 `fetch(url)`（默认 GET）
+        #   ⇒ 实测 404，建服进度条永远拿不到状态。
+        #   注意：`g()` 是 `_do_POST_body` 里的**局部函数**，GET 侧必须用 `parse_qs(parsed.query)`。
+        elif path == '/api/servers/reload':
+            _vq = parse_qs(parsed.query)
+            _u_rl = str((_vq.get('username') or [''])[0])
+            _ok_rl, _err_rl = _harvest_auth(_u_rl, str((_vq.get('nick') or [''])[0]))
+            if not _ok_rl:
+                self._send(401, {'ok': False, 'error': _err_rl})
+                return
+            if _role_level(_u_rl) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _res_rl = _srv_list_reload()
+            try:
+                _admin_log('SRV_LIST reload(GET) by=%s src=%s count=%s'
+                           % (_u_rl, _res_rl.get('src'), _res_rl.get('count')))
+            except Exception:
+                pass
+            self._send(200, _res_rl)
+        elif path == '/api/servers/create/status':
+            _vq = parse_qs(parsed.query)
+            _u_js = str((_vq.get('username') or [''])[0])
+            _ok_js, _err_js = _harvest_auth(_u_js, str((_vq.get('nick') or [''])[0]))
+            if not _ok_js:
+                self._send(401, {'ok': False, 'error': _err_js})
+                return
+            if _role_level(_u_js) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _jid = str((_vq.get('jobId') or [''])[0]).strip()
+            if not _jid:
+                self._send(400, {'ok': False, 'code': 'no_job', 'error': u'需要 jobId'})
+                return
+            _job_s = _SRV_CREATE_JOBS.get(_jid)
+            if not _job_s:
+                self._send(404, {'ok': False, 'code': 'job_not_found',
+                                 'error': u'任务不存在或已过期：%s' % _jid})
+                return
+            _out_s = dict(_job_s)
+            _out_s['ok'] = True
+            self._send(200, _out_s)
+        elif path == '/api/servers/restore/status':
+            _vq = parse_qs(parsed.query)
+            _u_rj = str((_vq.get('username') or [''])[0])
+            _ok_rj, _err_rj = _harvest_auth(_u_rj, str((_vq.get('nick') or [''])[0]))
+            if not _ok_rj:
+                self._send(401, {'ok': False, 'error': _err_rj})
+                return
+            if _role_level(_u_rj) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _jid_r = str((_vq.get('jobId') or [''])[0]).strip()
+            if not _jid_r:
+                self._send(400, {'ok': False, 'code': 'no_job', 'error': u'需要 jobId'})
+                return
+            _job_r = _SRV_MGR_RESTORE_JOBS.get(_jid_r)
+            if not _job_r:
+                self._send(404, {'ok': False, 'code': 'job_not_found',
+                                 'error': u'任务不存在或已过期：%s' % _jid_r})
+                return
+            _out_r = dict(_job_r)
+            _out_r['ok'] = True
+            self._send(200, _out_r)
+        elif path == '/api/servers/mgr':
+            _vq = parse_qs(parsed.query)
+            _u_mg = str((_vq.get('username') or [''])[0])
+            _ok_mg, _err_mg = _harvest_auth(_u_mg, str((_vq.get('nick') or [''])[0]))
+            if not _ok_mg:
+                self._send(401, {'ok': False, 'error': _err_mg})
+                return
+            if _role_level(_u_mg) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            self._send(200, _srv_mgr_list())
+        elif path == '/api/servers/prune_plan':
+            _vq = parse_qs(parsed.query)
+            _u_pp = str((_vq.get('username') or [''])[0])
+            _ok_pp, _err_pp = _harvest_auth(_u_pp, str((_vq.get('nick') or [''])[0]))
+            if not _ok_pp:
+                self._send(401, {'ok': False, 'error': _err_pp})
+                return
+            if _role_level(_u_pp) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _sv_pp = str((_vq.get('server') or [''])[0]).strip()
+            if not _sv_pp:
+                self._send(400, {'ok': False, 'code': 'no_server', 'error': u'需要 server 参数'})
+                return
+            self._send(200, _srv_prune_plan(_sv_pp))
+        elif path == '/api/servers/orphans':
+            _vq = parse_qs(parsed.query)
+            _u_op = str((_vq.get('username') or [''])[0])
+            _ok_op, _err_op = _harvest_auth(_u_op, str((_vq.get('nick') or [''])[0]))
+            if not _ok_op:
+                self._send(401, {'ok': False, 'error': _err_op})
+                return
+            if _role_level(_u_op) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            self._send(200, _srv_orphans())
+        elif path == '/api/servers/pdb_report':
+            # v7184：只读统计 pdb 占用（永不删除，见 _srv_pdb_report 说明）
+            _vq = parse_qs(parsed.query)
+            _u_pd = str((_vq.get('username') or [''])[0])
+            _ok_pd, _err_pd = _harvest_auth(_u_pd, str((_vq.get('nick') or [''])[0]))
+            if not _ok_pd:
+                self._send(401, {'ok': False, 'error': _err_pd})
+                return
+            if _role_level(_u_pd) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            self._send(200, _srv_pdb_report(None))
+        # ===== v7151：网络可达性体检（方案 §11，只读）=====
+        elif path == '/api/net/check':
+            _q_nc = parse_qs(parsed.query)
+            _sv_nc = str((_q_nc.get('server') or [''])[0]).strip()
+            if not _sv_nc or _sv_nc not in SERVERS:
+                self._send(400, {'ok': False, 'error': u'未知服务器：%r' % _sv_nc})
+                return
+            try:
+                _r_nc = _net_check(_sv_nc)
+            except Exception as _e_nc:
+                self._send(500, {'ok': False, 'error': repr(_e_nc)[:200]})
+                return
+            self._send(200, _r_nc)
+        elif path == '/api/net/check/all':
+            _arr_nc = []
+            for _s_nc in _srv_order_keys(SERVERS.keys()):
+                try:
+                    _arr_nc.append(_net_check(_s_nc))
+                except Exception as _e2_nc:
+                    _arr_nc.append({'ok': False, 'server': _s_nc,
+                                    'error': repr(_e2_nc)[:120]})
+            _sum_nc = {'pass': 0, 'warn': 0, 'fail': 0}
+            for _x_nc in _arr_nc:
+                _v_nc = _x_nc.get('verdict') or ('fail' if not _x_nc.get('ok') else 'pass')
+                _sum_nc[_v_nc] = _sum_nc.get(_v_nc, 0) + 1
+            self._send(200, {'ok': True, 'count': len(_arr_nc),
+                             'summary': _sum_nc, 'servers': _arr_nc,
+                             'ts': time.strftime('%Y-%m-%d %H:%M:%S')})
+        # 自建状态缓存（v7100：规范路径；替代 HA 形状的 /api/states/sensor.*）
+        # 注意：不能复用 /api/status/ —— 该前缀已被「按服务器查 RCON 端口」占用
+        elif path.startswith('/api/mem_status/'):
+            _sen = path[len('/api/mem_status/'):].strip('/').strip()
+            # 注意：STATUS_MEM 的写入 key 历史格式为 'sensor.<name>'（mem_status 各调用点沿用），
+            #   这里做前缀兼容查找 —— 两种 key 都能命中，避免新路径查不到旧数据。
+            _sd = STATUS_MEM.get('sensor.' + _sen) or STATUS_MEM.get(_sen)
+            if not _sd:
+                _sd = {'state': 'unknown', 'attributes': {}}
+            self._send(200, _sd)
+        # DEPRECATED(2026-11-30)：HA 形状路径，仅为旧前端页面缓存兼容；下个版本删除
         elif path.endswith('/api/states/sensor.refresh_tamed_status') or path.endswith('/api/states/sensor.search_wild_status') \
                 or path.endswith('/api/states/sensor.player_pos_status') or path.endswith('/api/states/sensor.track_dino_status') \
                 or path.endswith('/api/states/sensor.stop_track_dino_status') or path.endswith('/api/states/sensor.get_dino_status'):
             sen = path.rsplit('/', 1)[-1]
-            s = STATUS_MEM.get(sen)
+            _sen_old = sen[7:] if sen.startswith('sensor.') else sen
+            s = STATUS_MEM.get(sen) or STATUS_MEM.get(_sen_old)
             if not s:
                 s = {'state': 'unknown', 'attributes': {}}
             self._send(200, s)
@@ -23455,7 +26364,7 @@ class Handler(BaseHTTPRequestHandler):
             _server = (_qs.get('server') or [''])[0].strip()
             _fk = ((_qs.get('file') or [''])[0].strip() or 'GUS').upper()
             if _server not in SERVERS:
-                self._send(400, {'ok': False, 'error': 'unknown server', 'servers': sorted(SERVERS.keys())})
+                self._send(400, {'ok': False, 'error': 'unknown server', 'servers': _srv_order_keys(SERVERS.keys())})
                 return
             if _fk not in CFG_FILE_MAP:
                 self._send(400, {'ok': False, 'error': 'unknown file', 'files': sorted(CFG_FILE_MAP.keys())})
@@ -24131,7 +27040,7 @@ class Handler(BaseHTTPRequestHandler):
             _s_st = str((_qs_st.get('server') or [''])[0] or '').strip()
             if _s_st not in SERVERS:
                 self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
-                                 'servers': sorted(SERVERS.keys())})
+                                 'servers': _srv_order_keys(SERVERS.keys())})
                 return
             _pm_s = _srv_procs_by_port_map() if (_qs_st.get('scan') or [''])[0] in ('1', 'true') else None
             self._send(200, {'ok': True, 'state': _srv_state(_s_st, _pm_s, _detail)})
@@ -24170,7 +27079,7 @@ class Handler(BaseHTTPRequestHandler):
             _s_sa = str((_qs_sa.get('server') or [''])[0] or '').strip()
             if _s_sa not in SERVERS:
                 self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
-                                 'servers': sorted(SERVERS.keys())})
+                                 'servers': _srv_order_keys(SERVERS.keys())})
                 return
             _reg_sa = (_srv_registry() or {}).get(_s_sa) or {}
             try:
@@ -25938,6 +28847,530 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, {'ok': True, 'count': len(_notes), 'updated': _doc['updated'], 'doc': _doc})
             return
+        if path == '/api/servers/reload':
+            # v7100：热重载服务器清单（注册表 → SERVERS / SERVER_THEMES / 备份模块）
+            #   注意：不在此处切 SRV_LIST_SRC（切源需重启，避免运行中口径漂移）
+            _u_rl = g('username')
+            _ok_rl, _err_rl = _harvest_auth(_u_rl, g('nick'))
+            if not _ok_rl:
+                self._send(401, {'ok': False, 'error': _err_rl})
+                return
+            if _role_level(_u_rl) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3',
+                                 'error': u'仅主宰者可用'})
+                return
+            _res_rl = _srv_list_reload()
+            try:
+                _admin_log('SRV_LIST reload by=%s src=%s count=%s'
+                           % (_u_rl, _res_rl.get('src'), _res_rl.get('count')))
+            except Exception:
+                pass
+            self._send(200, _res_rl)
+            return
+        # ===== v7151（S2）：新建服务器预演 / 创建（register）/ 归档 =====
+        if path == '/api/servers/plan':
+            _u_pl = g('username')
+            _ok_pl, _err_pl = _harvest_auth(_u_pl, g('nick'))
+            if not _ok_pl:
+                self._send(401, {'ok': False, 'error': _err_pl})
+                return
+            if _role_level(_u_pl) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _ok_s, _abbr_s, _spec_s, _flags_s, _errs_s, _warns_s, _meta_s = _srv_spec_build(body)
+            _mode_s = str(body.get('mode') or 'register').strip().lower()
+            _body_cfg_from = str(body.get('cfgFrom') or '').strip()
+            _plan = {'ok': bool(_ok_s), 'abbr': _abbr_s, 'mode': _mode_s,
+                     'ports': {k: _spec_s.get(k) for k in ('port', 'queryPort', 'rconPort')},
+                     'dir': _meta_s.get('dir'), 'dirExists': _meta_s.get('dirExists'),
+                     'exe': bool(_meta_s.get('exeDll') or _meta_s.get('exeRaw')),
+                     'acf': bool(_meta_s.get('acf')),
+                     'flags': _flags_s, 'errors': list(_errs_s), 'warnings': list(_warns_s),
+                     'managed': ['registry', 'srv_list', 'ark_backup', 'themes', 'net_check']}
+            if _mode_s == 'cache':
+                _cm_s = _srv_cache_meta()
+                _plan['cache'] = _cm_s
+                _plan['modeCache'] = True
+                if not _cm_s.get('hasContent'):
+                    _plan['errors'].append(
+                        u'缓存无实际内容（%s 里没有 Paks）—— 请先在「综合更新」里准备缓存'
+                        % (_cm_s.get('path') or UPDATE_CACHE_PATH))
+                    _plan['ok'] = False
+                if not _cm_s.get('diskOK'):
+                    _plan['errors'].append(
+                        u'磁盘空间不足：需 %.1fGB，可用 %.1fGB'
+                        % (_cm_s.get('needGB') or 0, _cm_s.get('freeGB') or 0))
+                    _plan['ok'] = False
+                if _cm_s.get('needUpgrade'):
+                    _plan['warnings'].append(
+                        u'缓存版本落后于官方最新（needUpgrade=true）—— 建好后建议跑一次综合更新')
+                _plan['cacheFiles'] = len(_srv_cache_files())
+                _plan['steps'] = [u'复制本体 %d 个文件' % _plan['cacheFiles'],
+                                  u'克隆 acf（只改 installdir）',
+                                  u'逐文件自检',
+                                  u'写入注册表']
+                _cfg_from_s = str(_body_cfg_from or '').strip()
+                if _cfg_from_s:
+                    _cf = _srv_cfg_plan(_cfg_from_s, _spec_s)
+                    _plan['cfg'] = _cf
+                    if not _cf.get('ok'):
+                        _plan['errors'].append(_cf.get('error') or u'配置文件来源不可用')
+                        _plan['ok'] = False
+                    else:
+                        _plan['steps'].append(u'从 %s 复制 %d 个配置文件并改写身份字段'
+                                              % (_cfg_from_s, len(_cf.get('files') or [])))
+                # v7190（用户口径「进服公告也要在一开始配好」）：
+                #   公告由 `_srv_cfg_rewrite`（选了源服）或 `_srv_cfg_motd_only`（没选源服）
+                #   写进 GameUserSettings.ini 的 [MessageOfTheDay] 段。
+                if str(_spec_s.get('motd') or '').strip():
+                    _plan['motd'] = str(_spec_s.get('motd')).strip()
+                    _plan['steps'].append(u'写入进服公告：%s' % _plan['motd'])
+                else:
+                    _plan['motd'] = ''
+                    _plan['warnings'].append(u'未填进服公告 —— 将沿用源服原值 / 游戏默认')
+                # v7163：三样自动带上（预演只读）
+                try:
+                    _plan['zh'] = _srv_zh_plan()
+                except Exception as _e_zh:
+                    _plan['zh'] = {'ok': False, 'error': repr(_e_zh)[:120]}
+                if _plan['zh'].get('ok'):
+                    _plan['steps'].append(u'安装汉化包 %s（%d 个文件）'
+                                          % (_plan['zh'].get('ver') or '?', _plan['zh'].get('count') or 0))
+                else:
+                    _plan['warnings'].append(u'汉化包不可用：%s' % (_plan['zh'].get('error') or ''))
+                # v7192：API / MOD **不再依赖"有没有选源服"** —— 缓存是自足的（官方包 + UNC 自研源 / CurseForge 包）。
+                #   `_cfg_from_s` 只作 config.json 模板服，可为空。
+                #   ⚠️ 原来这里被 `if _cfg_from_s:` 包着 ⇒ 不选源服时预演说"不会安装"，
+                #      但真实执行（_srv_create_cache_run）已改成一律装 ⇒ 预演与执行不一致（必须消除）。
+                if True:
+                    try:
+                        _plan['api'] = _srv_api_plan_cache(_cfg_from_s)
+                    except Exception as _e_api:
+                        _plan['api'] = {'ok': False, 'error': repr(_e_api)[:120]}
+                    if _plan['api'].get('ok'):
+                        _plan['steps'].append(
+                            u'安装 API 插件 v%s（%d 个文件 · 缓存路线）'
+                            % (_plan['api'].get('ver') or '?', _plan['api'].get('count') or 0))
+                    else:
+                        _plan['warnings'].append(
+                            u'API 插件缓存不可用：%s' % (_plan['api'].get('error') or ''))
+                    try:
+                        _plan['mod'] = _srv_mod_plan_cache(_abbr_s)
+                    except Exception as _e_mod:
+                        _plan['mod'] = {'ok': False, 'error': repr(_e_mod)[:120]}
+                    if _plan['mod'].get('ok'):
+                        if _plan['mod'].get('pids'):
+                            _plan['steps'].append(
+                                u'安装策略 MOD：%s（%d 个文件 · 缓存路线 fid=%s）'
+                                % (', '.join(_plan['mod'].get('pids') or []),
+                                   _plan['mod'].get('count') or 0,
+                                   ','.join((_plan['mod'].get('dirs') or {}).values())))
+                        else:
+                            _plan['steps'].append(u'策略里无 MOD（跳过）')
+                    else:
+                        _plan['warnings'].append(
+                            u'MOD 缓存不可用：%s' % (_plan['mod'].get('error') or ''))
+                    # v7192（用户口径「缓存不是最新要提醒」）：API 包 / MOD 包的最新性
+                    try:
+                        _cf_api = _plan['api'] if isinstance(_plan.get('api'), dict) else {}
+                        _cf_mod = _plan['mod'] if isinstance(_plan.get('mod'), dict) else {}
+                        # latestBuildId 只有 _upd_cache_status()（/api/update/status 同源）才有；
+                        # _srv_cache_meta 只暴露 buildId/needUpgrade ⇒ 这里补一次（带 TTL，成本极低）
+                        _cm_full = {}
+                        try:
+                            _cm_full = _upd_cache_status() or {}
+                        except Exception:
+                            _cm_full = {}
+                        _fresh = {
+                            'game': {'needUpgrade': bool((_plan.get('cache') or {}).get('needUpgrade')),
+                                     'buildId': (_plan.get('cache') or {}).get('buildId'),
+                                     'latestBuildId': _cm_full.get('latestBuildId')
+                                                      or (_plan.get('cache') or {}).get('buildId')},
+                            'api': {'needUpgrade': bool(_cf_api.get('needUpgrade')),
+                                    'ver': _cf_api.get('ver'), 'latestVer': _cf_api.get('latestVer')},
+                            'mods': _cf_mod.get('fresh') or [],
+                        }
+                        _plan['cacheFresh'] = _fresh
+                        if _fresh['game']['needUpgrade']:
+                            _plan['warnings'].append(
+                                u'游戏本体缓存落后官方最新（缓存 %s / 最新 %s）—— 建议先跑一次「综合更新」'
+                                % (_fresh['game']['buildId'] or '?',
+                                   _fresh['game']['latestBuildId'] or '?'))
+                        if _fresh['api']['needUpgrade']:
+                            _plan['warnings'].append(
+                                u'API 包缓存落后官方最新（缓存 v%s / 最新 v%s）—— 建议先在「综合更新」里下载 API 包'
+                                % (_fresh['api']['ver'] or '?', _fresh['api']['latestVer'] or '?'))
+                        elif _cf_api.get('ok') and not _fresh['api']['latestVer']:
+                            # 拿不到官方最新版本号（Discord 公告不可达）⇒ 明确说"无法确认"，
+                            # 不要让人误以为"已是最新"（静默 = 假安全感）
+                            _plan['warnings'].append(
+                                u'API 包缓存 v%s 已就绪，但拿不到官方最新版本号（Discord 公告不可达）'
+                                u'—— 无法确认是否为最新' % (_fresh['api']['ver'] or '?'))
+                        for _m in (_fresh['mods'] or []):
+                            if _m.get('needUpgrade'):
+                                _plan['warnings'].append(
+                                    u'MOD %s 缓存 fid %s 落后最新 %s —— 建议先在「综合更新」里重新下载 MOD'
+                                    % (_m.get('pid'), _m.get('cachedFid'), _m.get('latestFid')))
+                    except Exception:
+                        pass
+                if not _cfg_from_s:
+                    _plan['warnings'].append(
+                        u'未选配置文件来源：只装 API 插件 / MOD / 汉化包（不含 ini 模板 —— '
+                        u'Permissions 与自研插件的 config.json 会缺省）')
+            elif _mode_s not in ('register', 'auto'):
+                _plan['warnings'].append(u'未知模式：%s（当前支持 register / cache）' % _mode_s)
+            if _ok_s:
+                try:
+                    _tpl_s = _srv_argv_build_template(dict(_spec_s, flags=_flags_s), '')
+                    _plan['template'] = _tpl_s
+                    # v7189（用户口径「div 这里为啥写了 -mods=<按 MOD 策略>」）：
+                    #   原来是硬编码占位符 `<按 MOD 策略>`，纯属预演自造 —— 真实建服/启动走
+                    #   `_srv_direct_plan`，那里用 `_mods_expect_of(server)` 算真实 pid 串。
+                    #   两处口径分裂 ⇒ 预演显示 `-mods=<按 MOD 策略>`，真建出来却是 `-mods=`（空，
+                    #   因为 MODS_POLICY 默认 {'bob':'1005639','common':[]}，只有 Bob 有 MOD）。
+                    #   改为与真实启动**同一份数据源**，预演即真实。
+                    try:
+                        _mods_pv = ','.join([str(x) for x in (_mods_expect_of(_abbr_s) or [])])
+                    except Exception:
+                        _mods_pv = ''
+                    _plan['mods'] = _mods_pv
+                    _plan['argvPreview'] = _srv_argv_render_tpl(
+                        _tpl_s, dict(_spec_s, _mods=_mods_pv))
+                except Exception as _e_pl:
+                    _plan['warnings'].append(u'template 生成失败：%r' % (_e_pl,))
+                if _mode_s != 'cache':
+                    if not (_meta_s.get('exeDll') or _meta_s.get('exeRaw')):
+                        _plan['errors'].append(u'目录缺可执行文件（register 模式要求目录已就绪）')
+                        _plan['ok'] = False
+                    if not _meta_s.get('acf'):
+                        _plan['errors'].append(u'缺 steamapps/appmanifest_2430930.acf')
+                        _plan['ok'] = False
+                else:
+                    if _meta_s.get('dirExists'):
+                        _plan['warnings'].append(u'目标目录已存在（%s）—— 将按断点续跑复制，已完整的文件会跳过' % _meta_s.get('dir'))
+            self._send(200, _plan)
+            return
+        if path == '/api/servers/create':
+            _u_cr = g('username')
+            _ok_cr, _err_cr = _harvest_auth(_u_cr, g('nick'))
+            if not _ok_cr:
+                self._send(401, {'ok': False, 'error': _err_cr})
+                return
+            if _role_level(_u_cr) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            if str(body.get('confirm') or '').strip().upper() != 'CREATE':
+                self._send(400, {'ok': False, 'code': 'need_confirm',
+                                 'error': u"新建需 body.confirm='CREATE'"})
+                return
+            _mode_cr = str(body.get('mode') or 'register').strip().lower()
+            if _mode_cr not in ('register', 'auto', 'cache'):
+                self._send(400, {'ok': False, 'code': 'mode_unsupported',
+                                 'error': u'未知模式：%s（当前支持 register / cache）' % _mode_cr})
+                return
+            _ok_s2, _abbr_cr, _spec_cr, _flags_cr, _errs_cr, _warns_cr, _meta_cr = _srv_spec_build(body)
+            if not _ok_s2:
+                self._send(400, {'ok': False, 'code': 'invalid',
+                                 'errors': _errs_cr, 'warnings': _warns_cr})
+                return
+            if _mode_cr == 'cache':
+                # 缓存模式：只启动后台任务，立刻返回 jobId（11.4GB 复制远超 CF 100 秒上限）
+                _cm_cr = _srv_cache_meta()
+                if not _cm_cr.get('hasContent'):
+                    self._send(400, {'ok': False, 'code': 'no_cache',
+                                     'error': u'缓存无实际内容，无法分发', 'cache': _cm_cr})
+                    return
+                if not _cm_cr.get('diskOK'):
+                    self._send(400, {'ok': False, 'code': 'no_disk',
+                                     'error': u'磁盘空间不足：需 %.1fGB，可用 %.1fGB'
+                                              % (_cm_cr.get('needGB') or 0, _cm_cr.get('freeGB') or 0),
+                                     'cache': _cm_cr})
+                    return
+                _job_cr = _srv_create_cache_start(_abbr_cr, _spec_cr, _flags_cr, _meta_cr,
+                                                  body.get('useDll'), body.get('meta'), _u_cr,
+                                                  str(body.get('cfgFrom') or '').strip())
+                self._send(202, _job_cr)
+                return
+            _res_cr = _srv_create_register(_abbr_cr, _spec_cr, _flags_cr, _meta_cr,
+                                           use_dll=bool(body.get('useDll')),
+                                           meta_ui=body.get('meta'), actor=_u_cr)
+            if _res_cr.get('ok'):
+                _res_cr['reload'] = _srv_list_reload()
+                try:
+                    _res_cr['network'] = _net_check(_abbr_cr)
+                except Exception as _e_nc2:
+                    _res_cr['network'] = {'ok': False, 'error': repr(_e_nc2)[:150]}
+                try:
+                    _admin_log('SRV_CREATE abbr=%s by=%s ports=%s'
+                               % (_abbr_cr, _u_cr,
+                                  '%s/%s/%s' % (_spec_cr.get('port'), _spec_cr.get('queryPort'),
+                                                _spec_cr.get('rconPort'))))
+                except Exception:
+                    pass
+            self._send(200 if _res_cr.get('ok') else 400, _res_cr)
+            return
+        if path == '/api/servers/create/status':
+            _u_js = g('username')
+            _ok_js, _err_js = _harvest_auth(_u_js, g('nick'))
+            if not _ok_js:
+                self._send(401, {'ok': False, 'error': _err_js})
+                return
+            if _role_level(_u_js) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _jid = str(g('jobId') or '').strip()
+            if not _jid:
+                self._send(400, {'ok': False, 'code': 'no_job',
+                                 'error': u'需要 jobId'})
+                return
+            _job_s = _SRV_CREATE_JOBS.get(_jid)
+            if not _job_s:
+                self._send(404, {'ok': False, 'code': 'job_not_found',
+                                 'error': u'任务不存在或已过期：%s' % _jid})
+                return
+            _out_s = dict(_job_s)
+            _out_s['ok'] = True
+            self._send(200, _out_s)
+            return
+        # ===== v7178：服务器管理（列表 / 编辑 / 归档瘦身 / 恢复 / 孤儿 / pdb 统计）=====
+        if path == '/api/servers/mgr':
+            _u_mg = g('username')
+            _ok_mg, _err_mg = _harvest_auth(_u_mg, g('nick'))
+            if not _ok_mg:
+                self._send(401, {'ok': False, 'error': _err_mg})
+                return
+            if _role_level(_u_mg) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            self._send(200, _srv_mgr_list())
+            return
+        if path == '/api/servers/prune_plan':
+            _u_pp = g('username')
+            _ok_pp, _err_pp = _harvest_auth(_u_pp, g('nick'))
+            if not _ok_pp:
+                self._send(401, {'ok': False, 'error': _err_pp})
+                return
+            if _role_level(_u_pp) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _sv_pp = str(g('server') or '').strip()
+            if not _sv_pp:
+                self._send(400, {'ok': False, 'code': 'no_server', 'error': u'需要 server 参数'})
+                return
+            self._send(200, _srv_prune_plan(_sv_pp))
+            return
+        if path == '/api/servers/orphans':
+            _u_op = g('username')
+            _ok_op, _err_op = _harvest_auth(_u_op, g('nick'))
+            if not _ok_op:
+                self._send(401, {'ok': False, 'error': _err_op})
+                return
+            if _role_level(_u_op) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            self._send(200, _srv_orphans())
+            return
+        if path == '/api/servers/pdb_report':
+            # v7184：只读统计（原 clean_pdb 会删偏移表来源，已移除）
+            _u_pd = g('username')
+            _ok_pd, _err_pd = _harvest_auth(_u_pd, g('nick'))
+            if not _ok_pd:
+                self._send(401, {'ok': False, 'error': _err_pd})
+                return
+            if _role_level(_u_pd) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            self._send(200, _srv_pdb_report(body.get('servers')))
+            return
+        if path == '/api/servers/update':
+            _u_up = g('username')
+            _ok_up, _err_up = _harvest_auth(_u_up, g('nick'))
+            if not _ok_up:
+                self._send(401, {'ok': False, 'error': _err_up})
+                return
+            if _role_level(_u_up) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _sv_up = str(body.get('server') or '').strip()
+            if _sv_up not in (_srv_registry_raw() or {}):
+                self._send(404, {'ok': False, 'code': 'no_server',
+                                 'error': u'注册表无该服：%s' % _sv_up})
+                return
+            _patch_up = {}
+            _mi = body.get('meta')
+            if isinstance(_mi, dict):
+                _mm = {}
+                for _k in _SRV_MGR_META_KEYS:
+                    if _k not in _mi:
+                        continue
+                    _v = str(_mi.get(_k) or '').strip()
+                    if _k in ('primary_color', 'light_color', 'dark_color'):
+                        _v = _srv_hex_norm(_v, '')
+                        if not _v:
+                            continue
+                    if _k == 'icon' and _v and not _v.startswith('mdi:'):
+                        _v = 'mdi:' + _v.replace('mdi-', '').replace('mdi:', '')
+                    _mm[_k] = _v
+                if _mm:
+                    _patch_up['meta'] = _mm
+            _sp_up = {}
+            for _k in _SRV_MGR_SPEC_KEYS:
+                if _k in body:
+                    _v2 = str(body.get(_k) or '').strip()
+                    if _v2:
+                        _sp_up[_k] = _v2
+            if 'maxPlayers' in _sp_up:
+                if not _sp_up['maxPlayers'].isdigit() or not (1 <= int(_sp_up['maxPlayers']) <= 200):
+                    self._send(400, {'ok': False, 'code': 'bad_maxplayers',
+                                     'error': u'最大人数必须是 1~200 的数字'})
+                    return
+            if _sp_up:
+                try:
+                    _st_up = _srv_state(_sv_up, probe_rcon=False)
+                except Exception:
+                    _st_up = {}
+                if _st_up.get('pid'):
+                    self._send(409, {'ok': False, 'code': 'running',
+                                     'error': u'改最大人数/会话名需先停服（pid=%s）'
+                                              % _st_up.get('pid')})
+                    return
+                _patch_up.update(_sp_up)
+            if not _patch_up:
+                self._send(400, {'ok': False, 'code': 'nothing',
+                                 'error': u'没有可改的字段（可改：%s / %s）'
+                                          % ('/'.join(_SRV_MGR_META_KEYS),
+                                             '/'.join(_SRV_MGR_SPEC_KEYS))})
+                return
+            _res_up = _srv_reg_patch(_sv_up, _patch_up)
+            if _res_up.get('ok') and _sp_up:
+                _ini_up = _srv_ini_patch(_sv_up, _sp_up)
+                _res_up['ini'] = _ini_up
+                if not _ini_up.get('ok'):
+                    _res_up['warning'] = u'注册表已改，但 ini 未同步：%s' % (_ini_up.get('error') or '')
+            if _res_up.get('ok'):
+                _res_up['reload'] = _srv_list_reload()
+                try:
+                    _admin_log('SRV_UPDATE abbr=%s keys=%s by=%s'
+                               % (_sv_up, ','.join(list(_patch_up.keys())), _u_up))
+                except Exception:
+                    pass
+            self._send(200 if _res_up.get('ok') else 400, _res_up)
+            return
+        if path == '/api/servers/restore':
+            _u_rs = g('username')
+            _ok_rs, _err_rs = _harvest_auth(_u_rs, g('nick'))
+            if not _ok_rs:
+                self._send(401, {'ok': False, 'error': _err_rs})
+                return
+            if _role_level(_u_rs) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            if str(body.get('confirm') or '').strip().upper() != 'RESTORE':
+                self._send(400, {'ok': False, 'code': 'need_confirm',
+                                 'error': u"恢复需 body.confirm='RESTORE'"})
+                return
+            _sv_rs = str(body.get('server') or '').strip()
+            _reg_rs = _srv_registry_raw() or {}
+            if _sv_rs not in _reg_rs:
+                self._send(404, {'ok': False, 'code': 'no_server',
+                                 'error': u'注册表无该服：%s' % _sv_rs})
+                return
+            if (_reg_rs.get(_sv_rs) or {}).get('enabled') is not False:
+                self._send(400, {'ok': False, 'code': 'not_archived',
+                                 'error': u'该服未归档，无需恢复'})
+                return
+            try:
+                _st_rs = _srv_state(_sv_rs, probe_rcon=False)
+            except Exception:
+                _st_rs = {}
+            if _st_rs.get('pid'):
+                self._send(409, {'ok': False, 'code': 'running',
+                                 'error': u'该服在运行（pid=%s）' % _st_rs.get('pid')})
+                return
+            self._send(202, _srv_restore_job_start(_sv_rs, _u_rs))
+            return
+        if path == '/api/servers/restore/status':
+            _u_rj = g('username')
+            _ok_rj, _err_rj = _harvest_auth(_u_rj, g('nick'))
+            if not _ok_rj:
+                self._send(401, {'ok': False, 'error': _err_rj})
+                return
+            if _role_level(_u_rj) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            _jid = str(g('jobId') or '').strip()
+            if not _jid:
+                self._send(400, {'ok': False, 'code': 'no_job', 'error': u'需要 jobId'})
+                return
+            _job_rj = _SRV_MGR_RESTORE_JOBS.get(_jid)
+            if not _job_rj:
+                self._send(404, {'ok': False, 'code': 'job_not_found',
+                                 'error': u'任务不存在或已过期：%s' % _jid})
+                return
+            _out_rj = dict(_job_rj)
+            _out_rj['ok'] = True
+            self._send(200, _out_rj)
+            return
+        if path == '/api/servers/archive':
+            _u_ar = g('username')
+            _ok_ar, _err_ar = _harvest_auth(_u_ar, g('nick'))
+            if not _ok_ar:
+                self._send(401, {'ok': False, 'error': _err_ar})
+                return
+            if _role_level(_u_ar) < 3:
+                self._send(403, {'ok': False, 'code': 'need_level3', 'error': u'仅主宰者可用'})
+                return
+            if str(body.get('confirm') or '').strip().upper() != 'ARCHIVE':
+                self._send(400, {'ok': False, 'code': 'need_confirm',
+                                 'error': u"归档需 body.confirm='ARCHIVE'"})
+                return
+            _sv_ar = str(body.get('server') or '').strip()
+            _reg_ar = _srv_registry_raw()
+            if _sv_ar not in _reg_ar:
+                self._send(404, {'ok': False, 'code': 'no_server',
+                                 'error': u'注册表无该服：%s' % _sv_ar})
+                return
+            try:
+                _stt_ar = _srv_state(_sv_ar, probe_rcon=False)
+            except Exception:
+                _stt_ar = {}
+            if _stt_ar.get('pid'):
+                self._send(409, {'ok': False, 'code': 'running',
+                                 'error': u'该服在运行（pid=%s），请先停服再归档'
+                                          % _stt_ar.get('pid')})
+                return
+            # v7178：先停用（让清单立即移除）；写注册表失败则**一个文件都不删**
+            _rec_ar = dict(_reg_ar[_sv_ar])
+            _rec_ar['enabled'] = False
+            _m_ar = dict(_rec_ar.get('meta') or {})
+            _m_ar['archivedAt'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            _m_ar['archivedBy'] = _u_ar
+            _rec_ar['meta'] = _m_ar
+            _res_ar = _srv_reg_add(_sv_ar, _rec_ar)
+            if not _res_ar.get('ok'):
+                self._send(400, _res_ar)
+                return
+            # 再瘦身（可选）：只删「缓存能补回来的」文件 + 垃圾（**pdb 一律保留**）
+            if bool(body.get('prune')):
+                _pr_ar = _srv_prune_run(_sv_ar,
+                                        del_junk=(body.get('delJunk') is not False))
+                _res_ar['prune'] = _pr_ar
+                if _pr_ar.get('ok'):
+                    try:
+                        _srv_reg_patch(_sv_ar, {'meta': {
+                            'prunedAt': time.strftime('%Y-%m-%d %H:%M:%S'),
+                            'prunedBytes': int(_pr_ar.get('bytes') or 0),
+                            'prunedFiles': int(_pr_ar.get('files') or 0)}})
+                    except Exception:
+                        pass
+            _res_ar['reload'] = _srv_list_reload()
+            try:
+                _admin_log('SRV_ARCHIVE abbr=%s prune=%s by=%s'
+                           % (_sv_ar, bool(body.get('prune')), _u_ar))
+            except Exception:
+                pass
+            self._send(200, _res_ar)
+            return
         if path == '/api/server_config':
             _u = g('username')
             _n = g('nick')
@@ -26390,7 +29823,7 @@ class Handler(BaseHTTPRequestHandler):
             _srv_dc = str(body.get('server') or g('server') or '').strip()
             if _srv_dc not in SERVERS:
                 self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
-                                 'servers': sorted(SERVERS.keys())})
+                                 'servers': _srv_order_keys(SERVERS.keys())})
                 return
             if _act_dc == 'plan':
                 _pl = _srv_direct_plan(_srv_dc)
@@ -26423,7 +29856,7 @@ class Handler(BaseHTTPRequestHandler):
             _s_aw = str(body.get('server') or (qs.get('server') or [''])[0] or '').strip()
             if _s_aw not in SERVERS:
                 self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
-                                 'servers': sorted(SERVERS.keys())})
+                                 'servers': _srv_order_keys(SERVERS.keys())})
                 return
             try:
                 _r_aw = _srv_argv_apply(_s_aw, body, _u_aw)
@@ -26496,7 +29929,7 @@ class Handler(BaseHTTPRequestHandler):
             _s_st = str(body.get('server') or g('server') or '').strip()
             if _s_st not in SERVERS:
                 self._send(400, {'ok': False, 'code': 'bad_server', 'error': u'未知服务器',
-                                 'servers': sorted(SERVERS.keys())})
+                                 'servers': _srv_order_keys(SERVERS.keys())})
                 return
             self._send(200, {'ok': True, 'state': _srv_state(_s_st, None, _detail)})
             return
@@ -26529,7 +29962,7 @@ class Handler(BaseHTTPRequestHandler):
                     _srvl.append(_s2)
             if not _srvl:
                 self._send(400, {'ok': False, 'error': 'no servers', 'code': 'no_servers',
-                                 'servers': sorted(SERVERS.keys())})
+                                 'servers': _srv_order_keys(SERVERS.keys())})
                 return
             # v6058（按推荐补全）：**回档期间该服禁止任何外部动作**（含 start —— start 会进
             #   启动队列，同样要在入口挡住）。原 `_srvctl_acquire(server, action)` 是按
