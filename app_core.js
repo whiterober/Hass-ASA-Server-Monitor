@@ -68560,7 +68560,11 @@ function lbKmsimDraw(){
         var fp = a.id + '|' + (a.mode || '') + '|' + (a.chord || '') + '|' + ((a.keys || []).join('+'));
         if (_cfp[fp]) continue;
         _cfp[fp] = 1;
-        _chg.push({ n:(a.zhPad || a.zh || ''), m:(a.mode || '') });
+        /* v7208（用户口径「模拟视图的改键都不显示组合键」）：
+           根因是这里只存了功能名和方式，把 chord / peer 丢了 ⇒ 标签永远画不出组合键。
+           cp = 组合键的同伴键；与「按按键」的 lbKmActionRowHtml 同口径（取 a.peer，
+           它由 lbKeymapBindMap 预算，已是数据键名；渲染时再经 lbKeymapSkinKey 转设备键名）。 */
+        _chg.push({ n:(a.zhPad || a.zh || ''), m:(a.mode || ''), cp:(a.chord ? (a.peer || '') : '') });
       }
     }
     var sz = lbKmsimSizeOf(dev, sem);   // v7119：优先用字形孔洞实测尺寸，回退手写估值
@@ -68617,7 +68621,9 @@ function lbKmsimTagBox(items, fz){
   var w = 0;
   items.forEach(function(it){
     if (it.more) return;
-    var tw = lbKmsimTagTextW(it.n, _fz) + ((it.m && it.m !== 'chord') ? (_fz + 3) : 0);
+    /* v7208：组合键键帽也要算进宽度 —— v7101 固化的「计算矩形 == 实际矩形」是避让成立的前提 */
+    var tw = lbKmsimTagTextW(it.n, _fz) + ((it.m && it.m !== 'chord') ? (_fz + 3) : 0)
+           + (it.cp ? (_fz + 3) : 0);
     if (tw > w) w = tw;
   });
   if (_lbKmsimHasMore(items)) w = Math.max(w, _fz * 2.6);   // 「+N」兜底宽度
@@ -68711,7 +68717,21 @@ function lbKmsimTagsHtml(groups, hot, W, H){
           if (it.m && it.m !== 'chord'){
             try { var md = lbKmMode(it.m); if (md && md.ic) mi = lbKeyChipHtml(md.ic, Math.round(result.box.fz)); } catch (e) { mi = ''; }
           }
-          return '<span class="lb-kmsim-tag">' + mi + escapeHtml(it.n) + '</span>';
+          /* v7208（用户口径「模拟视图的改键都不显示组合键」）：补组合键键帽。
+             · 只在这个同伴键**不属于当前实体键**时画 —— 否则会出现「LB 的标签里画 LB 自己」
+               （如 L 摇杆的上推键与摇杆本身同属一个实体键）。
+             · 与「按按键」v5350 同款：peer 是数据键名，先经 lbKeymapSkinKey 转当前设备键名。 */
+          var ci = '';
+          if (it.cp){
+            try {
+              var _pph = lbKmPhysOf(it.cp);
+              if (!_pph || _pph.sem !== g.sem){
+                var _pk = lbKeySrc(lbKeymapSkinKey(it.cp) || it.cp);
+                ci = lbKeyChipHtml(_pk, Math.round(result.box.fz), 'lb-km-cbi');
+              }
+            } catch (eCi) { ci = ''; }
+          }
+          return '<span class="lb-kmsim-tag">' + mi + ci + escapeHtml(it.n) + '</span>';
         }).join('')
       + '</div>';
     /* v7106（用户口径「连线能否改成折线？」）：正交折线 —— 按主轴决定水平/垂直优先，
@@ -68813,23 +68833,32 @@ function lbKmsimPanelShow(key){
       if (_sem) _hs = _host.querySelector('.lb-kmsim-hs[data-sem="' + _sem + '"]');
       if (!_hs) _hs = _host.querySelector('.lb-kmsim-hs[data-k="' + key + '"]');
     }
-    if (_hs && _stage){
-      var _hr = _hs.getBoundingClientRect(), _br = _stage.getBoundingClientRect();
-      if (_br.width > 60 && _br.height > 60){
+    if (_hs && _stage && _host){
+      /* v7208（用户口径「移动端模拟视图，选靠左侧的按钮显示不出来键位列表，右侧的能显示」）：
+         根因：v7144 用 getBoundingClientRect() 量热区与容器，再把结果写进 style.left/top。
+         但 `.lb-kmsim.rot`（移动端竖屏让整块 wrap 旋转 -90°）下 getBoundingClientRect
+         返回的是**旋转后的轴对齐包围盒**，而 style.left/top 用的是**未旋转**坐标系
+         ⇒ 两套坐标错位。实测 394×851 竖屏：LB 算出 top=444px，而 stage.clientHeight
+         只有 394px ⇒ 面板被推到画布下方 50px 外，完全看不见；右侧按键算出的值恰好落回
+         画布内，所以「右侧能显示」。
+         修法：改用不受 CSS transform 影响的布局度量（clientWidth/Height + offsetLeft/offsetTop）。
+         canvas 是 left/top:50% + translate(-50%,-50%) 居中 ⇒ 其视觉左上角 = offsetLeft - 宽/2。 */
+      var _W = _stage.clientWidth, _H = _stage.clientHeight;
+      if (_W > 60 && _H > 60){
         p.style.visibility = 'hidden';      // 先量真实尺寸再定位置，避免闪动
         p.style.left = 'auto'; p.style.right = 'auto'; p.style.top = '10px'; p.style.bottom = 'auto';
-        var _pw = p.getBoundingClientRect().width || Math.min(300, _br.width * 0.36);
-        var _ph = p.getBoundingClientRect().height || 180;
-        var _hx = (_hr.left + _hr.width / 2) - _br.left;
-        var _hy = (_hr.top + _hr.height / 2) - _br.top;
+        var _pw = p.offsetWidth || Math.min(300, _W * 0.36);
+        var _ph = p.offsetHeight || 180;
+        var _hx = _host.offsetLeft - _host.offsetWidth / 2 + _hs.offsetLeft;
+        var _hy = _host.offsetTop - _host.offsetHeight / 2 + _hs.offsetTop;
         var _gap = 12;
-        if (_hx >= _br.width / 2){
+        if (_hx >= _W / 2){
           p.style.left = _gap + 'px'; p.style.right = 'auto';           // 热区偏右 ⇒ 停左
         } else {
           p.style.right = _gap + 'px'; p.style.left = 'auto';           // 热区偏左 ⇒ 停右
         }
         var _top = _hy - _ph / 2;
-        var _max = _br.height - _ph - _gap;
+        var _max = _H - _ph - _gap;
         if (_max < _gap) _max = _gap;
         if (_top < _gap) _top = _gap;
         if (_top > _max) _top = _max;

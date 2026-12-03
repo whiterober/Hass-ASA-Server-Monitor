@@ -14302,6 +14302,23 @@ STEAMCMD_EXE = r'D:\ASADedicatedManager\SteamCMDInstall\steamcmd.exe'
 STEAMCMD_CONTENT = os.path.join(r'D:\ASADedicatedManager\SteamCMDInstall', 'steamapps',
                                 'content', 'app_' + UPDATE_APP_ID,
                                 'depot_' + UPDATE_DEPOT_ID)
+# v7205（用户实测「ASM 更新缓存都不用确认」）：`app_update` 的**独立暂存目录**。
+#   为什么不直接用 steamcmd 自己的 steamapps\common：那是 ASM 的安装目录，两套工具共用会互相干扰。
+#   `+force_install_dir <STAGE>` 让 steamcmd 装到本目录，产物在 <STAGE>/steamapps/common/<installdir>。
+STEAMCMD_STAGE = r'D:\ARK Server\_upd_cache\_scstage'
+# `app_update` 会按 app 定义装**全部** depot（含 depot 1004 = Steamworks 通用运行库 64.7 MB，
+#   内容是 _CommonRedist：DirectX/VCRedist 安装包，**专用服务器用不上**，以前也从未进过分发链）
+#   ⇒ 复制进缓存时按目录名排除，避免每台服多出 64.7 MB 垃圾。
+_SRV_CACHE_COPY_SKIP = ('steamapps', '_commonredist')
+# v7205：`+force_install_dir` 产物是**白名单式**复制 —— 只复制本体与清单，其余一概不要。
+#   实测 2026-12-03 15:11 `_scstage` 根目录里除本体外还有 steamcmd 自己的运行库
+#   （steamclient.dll / steamclient64.dll / steamwebrtc*.dll / tier0_s*.dll / vstdlib*.dll）
+#   与 steamapps 暂存目录，黑名单容易漏，改为白名单最安全。
+_SRV_CACHE_STAGE_ALLOW = ('engine', 'shootergame',
+                          'manifest_debugfiles_win64.txt',
+                          'manifest_nonuffsfiles_win64.txt',
+                          'manifest_uffsfiles_win64.txt',
+                          'notices.txt')
 # ===== v7019（用户口径 2026-11-28）：SteamCMD 路径**可配置 + 傻瓜化识别** =====
 #   一个输入框，填「目录」/ 填「steamcmd.exe 完整路径」/ 留空自动探测 都支持（用户口径：要傻瓜化兼容）。
 #   配置键：server_config.json -> steamcmd_path；保存后**即时生效**（每个入口前现解析刷新）。
@@ -15241,11 +15258,21 @@ def _cache_count_files(root):
     return n
 
 
-def _cache_copy_tree(src, dst, skip=('steamapps',)):
-    """把 depot 目录内容复制进缓存目录（跳过 steamapps，保留原 acf）"""
+def _cache_copy_tree(src, dst, skip=('steamapps',), only=None):
+    """把 depot 目录内容复制进缓存目录（跳过 steamapps，保留原 acf）。
+
+    v7205：新增 `only`（**白名单**，小写名字集合）。给了 only 就只复制列出的顶层项，
+    其余一概不复制 —— 因为 `app_update` 的 `+force_install_dir` 产物根目录里除了本体，
+    还混着 steamcmd 自己的运行库（steamclient.dll / tier0_s*.dll / vstdlib*.dll /
+    steamwebrtc*.dll）与 steamapps 暂存目录，绝不能进缓存。
+    """
     n = 0
     for _name in os.listdir(src):
-        if _name.lower() in skip:
+        _low = _name.lower()
+        if only is not None:
+            if _low not in only:
+                continue
+        elif _low in skip:
             continue
         _sp = os.path.join(src, _name)
         _dp = os.path.join(dst, _name)
@@ -15295,7 +15322,16 @@ def _sc_dl_ok(buf):
         low = u'\n'.join(buf).lower()
     except Exception:
         return False
-    return ('depot download complete' in low) or ('download complete :' in low)
+    # v7205：`app_update` 的完成标记与 `download_depot` **不同**，必须两种都认。
+    #   实测 2026-12-03 15:17:23 `+app_update` 成功时打印：
+    #     Update state (0x0) unknown, progress: 0.00 (0 / 0)
+    #     Success! App '2430930' fully installed.
+    #     Unloading Steam API...OK
+    #   而 `download_depot` 打印 `Depot download complete : "..." (manifest ...)`。
+    #   只认后者 ⇒ app_update 明明成功却判「完成标记=无」而中止（缓存不更新）。
+    return (('depot download complete' in low)
+            or ('download complete :' in low)
+            or ('fully installed' in low))
 
 
 def _sc_noise_lines():
@@ -15363,7 +15399,7 @@ def _sc_login_failed(buf):
     return False
 
 
-def _cache_pull_run(srvuser, manifest, buildid, cred_user):
+def _cache_pull_run(srvuser, manifest, buildid, cred_user, mode=''):
     """后台：steamcmd download_depot → 落 D:\\Cache → 写 acf"""
     _steamcmd_apply_config()   # v7019：按配置现解析路径（改配置即时生效）
     key = 'cachepull|%s' % manifest
@@ -15378,34 +15414,43 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
 
     try:
         _pwd = _steam_cred_get(cred_user)
-        if not _pwd:
-            _t(u'缺少 Steam 密码', 100, 'fail',
-               u'账号 %s 没有缓存密码，请先在浮窗里填写并保存' % cred_user)
-            return
+        # v7204（用户报障「自动更新缓存需要手机确认，ASM 都不用」）：
+        #   不再强制要求密码 —— 匿名优先（见下方匿名优先段）。
+        #   只有匿名失败需要回落账号密码时才用得上；届时缺密码才报错。
         if not os.path.isfile(STEAMCMD_EXE):
             _t(u'SteamCMD 不存在', 100, 'fail', STEAMCMD_EXE)
             return
         _t(u'正在请求 Steam…', 3)
         # v6417：下载前先清空 SteamCMD 暂存区（download_depot 只增量补，不删旧文件）
+        # v7205：app_update 的独立暂存目录也一并清（否则会基于上次的旧产物增量，
+        #        残留文件可能混进缓存）。清空后每轮都是干净全新下载，实测约 84 秒 / 12 GB。
         try:
             _pn0, _ = _cache_purge_dir(STEAMCMD_CONTENT)
-            if _pn0:
-                _t(u'已清理下载暂存区 %d 项' % _pn0, 4)
+            _pn1, _ = _cache_purge_dir(STEAMCMD_STAGE)
+            if _pn0 or _pn1:
+                _t(u'已清理下载暂存区 %d 项' % (_pn0 + _pn1), 4)
+            # v7206：暂存区会被外部清理（收尾一次释放 11.47 GB），不能假设它一直存在。
+            #   `+force_install_dir` 虽然会自建目录，但那是 steamcmd 的隐含行为，
+            #   换版本就可能变 —— 这里显式建好，删除暂存区后功能不受影响。
+            os.makedirs(STEAMCMD_STAGE, exist_ok=True)
         except Exception:
             _sexc('cache_pull_purge_staging')
         _last = [0.0]
         _SCLOG = os.path.join(os.path.dirname(STEAMCMD_EXE), 'logs', 'console_log.txt')
 
-        def _run_sc(login_args):
-            """跑一次 steamcmd download_depot，返回 (rc, 输出行list)
+        def _run_sc(args):
+            """跑一次 steamcmd，返回 (rc, 输出行list)。`args` = `+quit` 之前的**全部**参数。
+
+            v7205：签名由「login 参数」改为「完整参数」，这样同一套日志跟踪/进度解析
+              既能跑 `+download_depot`（指定版本）也能跑 `+app_update`（匿名拉最新）。
+              两者的进度行格式一致（`progress: X (a/b)`），现有正则通用。
 
             v6428（用户口径「我点了好几次批准，任务条还在等待」）实测根因：
               **steamcmd 把 stdout 写进管道时是块缓冲**，readline() 长时间拿不到新行
               ⇒ 任务条文案停更在「等批准」，而实际早已登录成功并在下载 3.8 GB。
               ⇒ 改为读 `logs/console_log.txt` 增量（steamcmd 自己实时落盘，不受管道缓冲影响）。
             """
-            _cmd = [STEAMCMD_EXE] + list(login_args) + [
-                '+download_depot', UPDATE_APP_ID, UPDATE_DEPOT_ID, str(manifest), '+quit']
+            _cmd = [STEAMCMD_EXE] + list(args) + ['+quit']
             try:
                 _pos = os.path.getsize(_SCLOG) if os.path.isfile(_SCLOG) else 0
             except Exception:
@@ -15458,8 +15503,9 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
                     _t(u'Steam 登录超时 —— 手机请先关闭代理/VPN，再到 App「确认」列表批准', 14)
                 elif ('logged in ok' in _low) or ('logged in user' in _low):
                     _t(u'Steam 登录成功，准备下载…', 20)
-                elif 'depot download complete' in _low:
+                elif ('depot download complete' in _low) or ('fully installed' in _low):
                     # v6429：下载完成标记 —— 此后 steamcmd 只剩自更新/退出，不能再算失败
+                    # v7205：`app_update` 的标记是 `Success! App '2430930' fully installed.`
                     _ok_at[0] = time.time()
                     _t(u'下载完成，正在收尾…', 86)
                 elif 'missing license' in _low:
@@ -15549,12 +15595,86 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
                 pass
             return _rc, _b
 
-        # v6429（用户口径「anonymous 优先逻辑要去掉」）：
-        #   一律用**自己的账号**登录 —— anonymous 对本 depot 无订阅权限，
-        #   还会把真实的登录问题掩盖成「权限不足」。
-        _t(u'⚠ 即将登录 Steam —— 若账号开了 Steam Guard：请**先关闭手机的代理/VPN**，'
-           u'再打开手机 Steam App，在「确认 / 批准」列表里点「批准」登录（约 60 秒内有效）', 10)
-        _rc, _buf = _run_sc(['+login', str(cred_user), _pwd])
+        # ===== v7204（用户报障「自动更新缓存需要手机确认，ASM 都不用」）=====
+        # 根因（实测 steamcmd 日志铁证）：
+        #   · ASM 用的是 `Connecting anonymously to Steam Public...`
+        #     11/26 05:29:35 匿名登录 → 05:30:12 开始下 12,062,027,139 字节
+        #     → 05:30:59 `Success! App '2430930' fully installed.`（84 秒，零人工确认）
+        #   · 我们在 v6429 改成了 `+login <账号> <密码>` ⇒ 每次都触发 Steam Guard
+        #     设备批准（12/03 14:06:49 `Logging in using username/password` → 14:07:51 才 OK，
+        #     中间 62 秒在等手机点批准；12:20~12:27、13:19~13:28 各有一串重试失败）。
+        #   · `console_log.txt` 全文统计：匿名 15 次（ASM）/ 密码 205 次（我们）。
+        # v6429 当时写的「anonymous 对本 depot 无订阅权限」被上述 `Success! App '2430930'
+        # fully installed.` 直接推翻 —— ARK 服务端 app 2430930 是独立的免费 app，匿名可下。
+        #
+        # 现在的策略：**匿名优先，失败再回落账号密码**。
+        #   匿名覆盖「更新缓存 / 自动更新缓存 / 拉最新版」（99% 场景，零确认）；
+        #   回滚到某个历史 manifest 时若匿名不可用（非 public 分支），才需要账号 + 一次手机批准。
+        def _stage_content():
+            r"""`app_update` 的产物目录。
+
+            v7205（实测纠正）：steamcmd 的 `+force_install_dir` 会把 app 内容**直接铺到
+            指定目录根**（不像 Steam 客户端那样放 `steamapps/common/<installdir>/`）。
+            实测 2026-12-03 15:11：`_scstage\` 下直接是 `Engine\` + `ShooterGame\` +
+            `Manifest_*.txt` + steamcmd 运行库 dll；`steamapps\` 里只有 downloading/temp。
+            ⇒ 先查 stage 根，再兜底查 `steamapps/common/<installdir>`（兼容旧行为）。
+            """
+            if os.path.isdir(os.path.join(STEAMCMD_STAGE, 'ShooterGame')):
+                return STEAMCMD_STAGE
+            _root = os.path.join(STEAMCMD_STAGE, 'steamapps', 'common')
+            try:
+                for _d in os.listdir(_root):
+                    _p = os.path.join(_root, _d)
+                    if os.path.isdir(_p) and os.path.isdir(os.path.join(_p, 'ShooterGame')):
+                        return _p
+            except Exception:
+                pass
+            return u''
+
+        # ===== v7205（用户报障「自动更新缓存需要手机确认，ASM 都不用」）=====
+        # 实测（2026-12-03 14:58:54）：
+        #   · 匿名 + `download_depot` → `Depot download failed : missing license for depot
+        #     (No subscription)` ⇒ **匿名下不了 depot**
+        #   · 匿名 + `app_update` → **可行**（11/26 05:29 铁证：匿名登录 7 秒后开始下载
+        #     12,062,027,139 字节，84 秒后 `Success! App '2430930' fully installed.`，零确认）
+        #   ⇒ ASM 之所以从不要确认，是因为它用 `app_update`（公共下载权限），不是靠"账号已授权"。
+        #   ⇒ 所以「拉最新版」改用 `app_update`（匿名）；「拉指定历史 manifest」仍用
+        #     `download_depot` + 账号（app_update 无法指定版本）。
+        _mode = str(mode or '').strip().lower()
+        if not _mode:
+            try:
+                _lman = str((_steam_latest_build() or {}).get('manifest') or '')
+                _mode = 'latest' if (_lman and str(manifest) == _lman) else 'pin'
+            except Exception:
+                _mode = 'pin'
+        _src_dir = STEAMCMD_CONTENT
+        if _mode == 'latest':
+            _t(u'匿名下载最新版（app_update，无需 Steam Guard 确认）…', 10)
+            _rc, _buf = _run_sc(['+login', 'anonymous',
+                                 '+force_install_dir', STEAMCMD_STAGE,
+                                 '+app_update', UPDATE_APP_ID, '-validate'])
+            if _rc == 0:
+                _t(u'匿名下载成功（无需手机确认）', 20)
+                _sd = _stage_content()
+                if _sd:
+                    _src_dir = _sd
+                else:
+                    _t(u'下载完成但找不到安装目录', 100, 'fail',
+                       u'已下载但 <STAGE>/steamapps/common 下没有含 ShooterGame 的目录')
+                    return
+            # 匿名失败 ⇒ 落到下方统一的失败处理
+        else:
+            # 指定版本（回滚）：必须账号 + download_depot
+            if not _pwd:
+                _t(u'该操作需要 Steam 账号密码', 100, 'fail',
+                   (u'「拉取指定版本」用的是 download_depot，必须用**拥有该 app 的账号**登录\n'
+                    u'（匿名账号会报 `missing license for depot`）。\n'
+                    u'账号 %s 没有缓存密码 —— 请先在浮窗里填写并保存密码后重试。' % cred_user))
+                return
+            _t(u'指定版本需账号登录 —— 若账号开了 Steam Guard：请**先关闭手机的代理/VPN**，'
+               u'再打开手机 Steam App，在「确认 / 批准」列表里点「批准」登录（约 60 秒内有效）', 12)
+            _rc, _buf = _run_sc(['+login', str(cred_user), _pwd,
+                                 '+download_depot', UPDATE_APP_ID, UPDATE_DEPOT_ID, str(manifest)])
         # v6425（用户口径「等待授权不要报失败而是等待才对啊」）：
         #   steamcmd 登录超时通常是「在等手机 App 批准」。这不是失败，是**还没批**。
         #   ⇒ 保持任务 run（不写 fail），自动重新拉起 steamcmd 再等一轮。
@@ -15563,7 +15683,8 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
         # v6430（用户实测「报错后手机才弹批准」）：手机推送常晚于单轮 105 秒，
         #   轮间距缩短到 10 秒 —— 让批准弹窗到达时尽快有一轮 steamcmd 在线接住。
         _GUARD_GAP = 10
-        while (_rc != 0 and _guard_round < _GUARD_MAX and _sc_wait_auth(_buf)):
+        # v7205：等批准只对 pin 模式（账号登录）有意义；latest 走匿名，不会等批准。
+        while (_mode == 'pin' and _rc != 0 and _guard_round < _GUARD_MAX and _sc_wait_auth(_buf)):
             _guard_round += 1
             # 倒计时（每 5 秒刷一次任务条，让用户看到确实在等而不是卡死）
             _seg = _GUARD_GAP // 5
@@ -15605,19 +15726,19 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
                          u'错过了就要重新点一次「开始拉取」再批。\n\n')
             _t(u'Steam 登录/下载失败', 100, 'fail', _hint + _sc_err_lines(_buf, 10)[:900])
             return
-        if not os.path.isdir(STEAMCMD_CONTENT):
-            _t(u'下载目录不存在', 100, 'fail', STEAMCMD_CONTENT + u'\n' + _tail[:300])
+        if not os.path.isdir(_src_dir):
+            _t(u'下载目录不存在', 100, 'fail', _src_dir + u'\n' + _tail[:300])
             return
         # v6417：清空缓存前先校验下载内容，避免「rc=0 但目录空」把缓存清成空
         # v6431（用户实测 2026-11-09）：steamcmd 报 `221 files` 是**下载条目数**，
         #   落盘实际只有 152 个（条目合并/共享），但 11.41 GB 内容完全正确、日志有
         #   `Depot download complete`。硬编码 500 会把好数据判成坏数据 ⇒ 缓存永远落不了地。
         #   ⇒ 权威判据改为 steamcmd 自己的完成标记；文件数/大小只做兜底底线。
-        _got = _cache_count_files(STEAMCMD_CONTENT)
+        _got = _cache_count_files(_src_dir)
         _size_gb = 0.0
         try:
             _tb = 0
-            for _r2, _d2, _f2 in os.walk(STEAMCMD_CONTENT):
+            for _r2, _d2, _f2 in os.walk(_src_dir):
                 for _fn2 in _f2:
                     try:
                         _tb += os.path.getsize(os.path.join(_r2, _fn2))
@@ -15652,7 +15773,15 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
         # ② 清空 D:\Cache（保留 steamapps 与其中 acf）
         _t(u'清空缓存目录…', 84)
         try:
-            _dn1, _df1 = _cache_purge_dir(UPDATE_CACHE_PATH, keep=('steamapps',))
+            # v7205（实测 2026-12-03 15:22 丢失两个清单文件）：
+            #   `app_update` 产物里**不含** Steam 的安装清单
+            #   （Manifest_NonUFSFiles_Win64.txt / Manifest_UFSFiles_Win64.txt / Manifest_DebugFiles_Win64.txt），
+            #   那是 download_depot 才有的。它们虽不被 ASA 服务端读取，但现役服与新服都有，
+            #   缓存缺了会让「新服比老服少 2 个文件」⇒ 清空时一并保留（stage 有新版则复制时覆盖）。
+            _keep_top = ('steamapps', 'Manifest_NonUFSFiles_Win64.txt',
+                         'Manifest_UFSFiles_Win64.txt', 'Manifest_DebugFiles_Win64.txt',
+                         'NOTICES.txt')
+            _dn1, _df1 = _cache_purge_dir(UPDATE_CACHE_PATH, keep=_keep_top)
             _dn2, _df2 = _cache_purge_dir(
                 os.path.join(UPDATE_CACHE_PATH, 'steamapps', 'downloading'))
             _t(u'已清空缓存 %d 项（暂存 %d 项）' % (_dn1, _dn2), 86)
@@ -15666,7 +15795,11 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
             return
         # ③ 再复制
         _t(u'回写缓存目录…（复制文件）', 88)
-        _n = _cache_copy_tree(STEAMCMD_CONTENT, UPDATE_CACHE_PATH)
+        # v7205（用户实测「怎么出现了2条同时在更新」）：app_update 会按 app 定义装**全部**
+        #   depot（含 depot 1004 = Steamworks 通用运行库 64.7 MB，内容是 _CommonRedist：
+        #   DirectX/VCRedist 安装包，**专用服务器用不上**，以前也从未进过分发链）。
+        #   这里用**白名单**只复制本体 + 清单，steamcmd 运行库与 steamapps 暂存目录一概不进缓存。
+        _n = _cache_copy_tree(_src_dir, UPDATE_CACHE_PATH, only=_SRV_CACHE_STAGE_ALLOW)
         _t(u'回写完成，正在写 acf…（%d 个文件）' % _n, 94)
         try:
             _t2 = open(_acf, encoding='utf-8', errors='replace').read()
@@ -15682,15 +15815,40 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user):
         except Exception:
             pass
         _t(u'完成：已拉到该版本（复制 %d 个文件）' % _n, 100, 'ok')
+        # v7206（收尾实测）：暂存区是纯临时区，内容与 UPDATE_CACHE_PATH 完全重复
+        #   （实测各约 11.4 GB）。原实现只在拉取**开始**时清空、结束时不清理
+        #   ⇒ 11.47 GB 常驻占用，从 v7205 上线一直没释放。
+        #   现在成功后立即清掉；失败分支走不到这里，现场留给排查。
+        #   此处仍在 _CACHE_PULL_LOCK 内，不会被新拉取穿插。
+        try:
+            _cache_purge_dir(STEAMCMD_STAGE)
+        except Exception:
+            _sexc('cache_pull_purge_stage_done')
     except Exception as e:
         _sexc('cachepull')
         try:
             _t(u'异常', 100, 'fail', repr(e)[:400])
         except Exception:
             pass
+    finally:
+        # v7205：无论成功/失败/提前 return，都必须释放并发锁
+        try:
+            _CACHE_PULL_LOCK.release()
+        except Exception:
+            pass
 
 
-def _cache_pull_start(srvuser, manifest, buildid, cred_user):
+# v7205（用户实测「怎么出现了2条同时在更新」）：**并发互斥锁**。
+#   两个拉取任务同时跑会互相清对方的暂存区（_cache_purge_dir）
+#   ⇒ 实测 2026-12-03 15:09:51 下载被打断在 78.85%，且出现两条任务条。
+#   现在同一时刻只允许一个拉取任务，第二个请求直接返回 busy。
+_CACHE_PULL_LOCK = threading.Lock()
+
+
+def _cache_pull_start(srvuser, manifest, buildid, cred_user, mode=''):
+    if not _CACHE_PULL_LOCK.acquire(blocking=False):
+        return {'ok': False, 'code': 'busy',
+                'error': u'已有缓存拉取任务在跑，请等它结束后再试（避免互相清暂存区）'}
     key = 'cachepull|%s' % manifest
     try:
         _utask_put(key, 'Cache', 'update', srvuser,
@@ -15699,9 +15857,17 @@ def _cache_pull_start(srvuser, manifest, buildid, cred_user):
     except Exception:
         pass
     th = threading.Thread(target=_cache_pull_run,
-                          args=(srvuser, str(manifest), str(buildid or ''), str(cred_user)),
+                          args=(srvuser, str(manifest), str(buildid or ''), str(cred_user),
+                                str(mode or '')),
                           daemon=True)
-    th.start()
+    try:
+        th.start()
+    except Exception as _e_th:
+        try:
+            _CACHE_PULL_LOCK.release()
+        except Exception:
+            pass
+        return {'ok': False, 'code': 'start_fail', 'error': repr(_e_th)[:160]}
     return {'ok': True, 'key': key}
 
 
@@ -16060,11 +16226,13 @@ def _updcache_auto_once(src='loop'):
         return _set('skip', u'磁盘余量不足（%.2fGB < %.0fGB）' % (free_gb, float(cfg['diskMinGB'])))
 
     cred = _updcache_auto_cred()
-    if not cred:
-        return _set('skip', u'没有可用的 Steam 账号（先在 Steam 账号里保存一次密码）')
+    # v7204（匿名优先）：没有账号密码**不再跳过** —— ARK 服务端 app 2430930 用匿名即可下载
+    #   （实测 11/26 05:29 匿名登录 → 05:30:59 `Success! App '2430930' fully installed.`）。
+    #   账号密码只在匿名不可用时才需要（见 `_cache_pull_run` 的回落段）。
+    #   原实现 `if not cred: return skip` 会让「从没配过 Steam 账号」的机器永远无法自动更新缓存。
 
     try:
-        out = _cache_pull_start('auto', lm or lb, lb, cred)
+        out = _cache_pull_start('auto', lm or lb, lb, cred, 'latest')
     except Exception as e:
         return _set('skip', u'起任务失败：%r' % (e,), False)
     UPDCACHE_AUTO['lastBuild'] = lb
@@ -24564,6 +24732,22 @@ def _utask_virtual_cache():
         return _UPD_VIRT_MEM['val']
     _v = None
     try:
+        # v7205（用户实测「怎么出现了2条同时在更新」）：**真实任务优先**。
+        #   v6212 造虚拟条的年代，缓存更新由 ASAM 外部工具执行（我们只能读它的日志），
+        #   所以需要伪装一条进度条。现在 `_cache_pull_run` 自己有真实任务
+        #   （key = `cachepull|<manifest>`，由 `_t()` 推进）⇒ 虚拟条会变成**同一次下载的
+        #   第二份显示**，且两者的百分比口径不同（一个按阶段估算、一个按字节），
+        #   用户看到的就是「2 条同时在更新、进度还不一致」。
+        #   ⇒ 有真实拉取任务在跑时，不再注入虚拟条。
+        for _it in (_UTASK.get('items') or []):
+            try:
+                if (str(_it.get('key') or '').startswith('cachepull|')
+                        and str(_it.get('phase') or '') in ('run', 'queue')):
+                    _UPD_VIRT_MEM['at'] = _now
+                    _UPD_VIRT_MEM['val'] = None
+                    return None
+            except Exception:
+                continue
         p = _upd_steam_progress()
         _ph = str(p.get('phase') or '')
         _idle_n = int(p.get('idleSec') or -1)

@@ -96,3 +96,6 @@ cf_config.json
 # 2026-11-29：备份目录可能出现账号密钥，禁止入库（已跟踪的老文件不受影响）
 bak/**/server_config.json
 bak/**/*secret*.json
+
+# v7209：构建静态表来源（3.85 MB 第三方数据，不入库；_sync_repack2.py 已支持工作区内/外两处候选）
+ARKStatsExtractor-dev/
