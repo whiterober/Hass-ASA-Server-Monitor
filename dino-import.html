@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -11,7 +11,7 @@
 <title>粑粑服搞事系统</title>
 <!-- v978：MDI 字体本地化（原 jsDelivr 外链会阻塞渲染——链路抖动时整页 JS 不执行）；CDN 仅作兵底 -->
 <link rel="stylesheet" href="/mdi/materialdesignicons.min.css" onerror="(function(){var l=document.createElement('link');l.rel='stylesheet';l.href='https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css';document.head.appendChild(l);})()">
-<link rel="stylesheet" href="/app.css?v=v20261105-6100">
+<link rel="stylesheet" href="/app.css?v=v20261205-7238">
 <script>
 /* v6113：外链硬依赖失败兜底 —— app_data / app_core 任一加载失败时，不再显示「转 20s 后空白页」 */
 window.lbAssetFail = function(name){
@@ -25,7 +25,7 @@ window.lbAssetFail = function(name){
   }catch(e){}
 };
 </script>
-<script src="/app_data.js?v=v20261105-6101" onerror="lbAssetFail('app_data.js')"></script>
+<script src="/app_data.js?v=v20261205-7238" onerror="lbAssetFail('app_data.js')"></script>
 
 </head>
 <body>
@@ -118,10 +118,10 @@ window.lbAssetFail = function(name){
 </div>
 
 <script>
-var LB_VERSION = 'v20261204-7208';   // v7208：模拟视图面板定位改用布局坐标（修移动端左侧按键点不开）+ 改键标签补组合键键帽
+var LB_VERSION = 'v20261205-7238';   // v7238：行内不再显示 mode 文字
 var LB_DEBUG = /[?&]debug=1/.test(location.search);   // 2026-11-05 P2-4：诊断日志开关，默认关闭；需要排查时给页面加 ?debug=1
 </script>
-<script src="/app_core.min.js?v=v20261127-6928" onerror="lbAssetFail('app_core.min.js')"></script>
+<script src="/app_core.min.js?v=v20261205-7238" onerror="lbAssetFail('app_core.min.js')"></script>
 <!-- 解析结果浮窗 -->
 <div id="previewOverlay" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.9)" onclick="if(event.target===this)closePreviewOverlay()">
   <div id="previewPopup" style="position:absolute;inset:16px;background:#1a1a24;border:1px solid #2a2a3a;border-radius:12px;display:flex;flex-direction:column;overflow:hidden">

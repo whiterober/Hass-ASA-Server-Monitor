@@ -6803,20 +6803,42 @@ def _srv_stop_mode():
 
 
 def _srv_stop_doexit(server, budget=None, timeout=15):
-    u"""优雅停机：RCON `DoExit` → 轮询 RCON 端口关闭。
+    u"""优雅停机：RCON `DoExit` → 轮询 RCON 端口关闭 → 再等**进程真正退出**。
     返回 {ok, via, waited, rtext}；via ∈ doexit / doexit_failed / doexit_timeout。
-    成功判据双保险：①回执（正常为 `Exiting...`）②端口关闭（最终判据）。"""
+    成功判据三连：①回执（正常为 `Exiting...`）②RCON 端口关闭 ③进程已不存在（事实）。
+    v7089（2026-12-04 实测根因）：只判到②不够 —— ASA 关端口后还要存世界、卸载 IoStore，
+      `.ucas`/`.utoc` 的 mmap 仍被持有，此刻复制汉化的 os.replace 必报 WinError 5。
+      证据：同一批失败的 7 台里，`.pak`（非常驻 mmap）全部替换成功，
+      `.ucas`/`.utoc`（IoStore 容器）全部失败；且事后单独重跑 replace 0.0s 即通过。"""
     _budget = float(SRVCTL_STOP_BUDGET if budget is None else budget)
+    _proc_budget = 90          # 端口关闭后，额外等进程退出的预算（秒）
     _t0 = time.time()
     _ok, _txt = _rcon_exec(server, 'DoExit', timeout=timeout)
     if not _ok:
         return {'ok': False, 'via': 'doexit_failed', 'waited': 0.0, 'rtext': str(_txt)[:200]}
-    while time.time() - _t0 < _budget:
+    _port_gone = False
+    _port_at = 0.0
+    while True:
+        _el = time.time() - _t0
+        if _port_gone:
+            if _el > _port_at + _proc_budget:
+                break
+        elif _el > _budget:
+            break
         try:
-            if not _arkbk_rcon_alive(server, timeout=2).get('rconReachable'):
-                _srv_proc_cache_bust()   # v7042：端口已关 ⇒ 旧进程表不能再用
-                return {'ok': True, 'via': 'doexit',
-                        'waited': round(time.time() - _t0, 1), 'rtext': str(_txt)[:200]}
+            if not _port_gone:
+                if not _arkbk_rcon_alive(server, timeout=2).get('rconReachable'):
+                    _port_gone = True
+                    _port_at = _el
+                    _srv_proc_cache_bust()   # v7042：端口已关 ⇒ 旧进程表不能再用
+            else:
+                # ③ 事实判据：查询可信(ok=True) 且该端口无进程 ⇒ 才算真停完
+                _m3, _ok3 = _srv_procs_by_port_map_ex(max_age=0)
+                _pk3 = str(SERVERS.get(server) or '')
+                if _ok3 and _pk3 and _pk3 not in _m3:
+                    _srv_proc_cache_bust()
+                    return {'ok': True, 'via': 'doexit',
+                            'waited': round(_el, 1), 'rtext': str(_txt)[:200]}
         except Exception:
             pass
         time.sleep(2)
@@ -12950,7 +12972,9 @@ def _zh_exec_apply(srv, st=None):
                     shutil.copy2(sp, tmp)
                 except Exception as e:
                     return False, u'写入失败 %s：%s' % (dstn, e)
-            # v6255：清只读 + 重试 3 次 × 500ms（与本体分发同一套加固）
+            # v6255：清只读；v7089：**等到文件真能被替换**（判据 = os.replace 真的成功）
+            #   原实现只盲试 3 次 × 500ms = 1.5s，远短于 ASA 退出后 unmap IoStore 容器的耗时，
+            #   导致「首轮必失败、靠整批重试碰运气」（2026-12-04 七台实测：.pak 成功、.ucas/.utoc 全失败）。
             try:
                 if os.path.exists(dp):
                     try:
@@ -12958,19 +12982,24 @@ def _zh_exec_apply(srv, st=None):
                     except Exception:
                         pass
                 _le = None
-                for _t3 in range(3):
+                _dl = time.time() + ZH_REPLACE_BUDGET
+                _n3 = 0
+                while True:
                     try:
                         os.replace(tmp, dp)
                         _le = None
                         break
                     except (PermissionError, OSError) as _e3:
                         _le = _e3
-                        if _t3 < 2:
-                            time.sleep(0.5)
+                        _n3 += 1
+                        if time.time() >= _dl:
+                            break
+                        time.sleep(1.0)
                 if _le is not None:
                     raise _le
             except Exception as e:
-                return False, u'覆盖失败 %s：%s' % (dstn, e)
+                return False, u'覆盖失败 %s（等 %ds / 试 %d 次）：%s' \
+                    % (dstn, ZH_REPLACE_BUDGET, _n3, e)
             if os.path.getsize(dp) != need:
                 return False, u'校验失败 %s（%d != %d）' % (dstn, os.path.getsize(dp), need)
             n_ok += 1
@@ -13481,6 +13510,18 @@ def _restart_step_fail(srv, st, why):
         _restart_push(srv)
         return
     _stopped_now = bool(st.get('stoppedByMe'))
+    if _stopped_now:
+        # v7089：`stoppedByMe` 只代表「我们发过 kill」，不代表进程真没了。
+        #   探测到进程仍在 ⇒ 其实没停干净 ⇒ 回 stopseg 重新停服，别直接冲 sync 撞 WinError 5。
+        try:
+            _m4, _ok4 = _srv_procs_by_port_map_ex(max_age=0)
+            _pk4 = str(SERVERS.get(srv) or '')
+            if _ok4 and _pk4 and _pk4 in _m4:
+                _stopped_now = False
+                _restart_log('STILL-ALIVE %s 进程仍在(pid=%s) ⇒ 按未停服处理'
+                             % (srv, _m4.get(_pk4)))
+        except Exception:
+            pass
     st['attempts'] = int(st.get('attempts') or 0) + 1
     st['err'] = str(why or '')
     # v6273（用户口径 2026-11-08）：**任务中途已停服的服，重试时跳过存档屏障直接起服** ——
@@ -23212,6 +23253,676 @@ def _arkbk_dry_default():
 ZH_CACHE_ROOT = r'D:\Cache-zh'
 ZH_PAKS_REL = os.path.join('ShooterGame', 'Content', 'Paks')
 ZH_SIDECAR_NAME = '.dino_zh.json'
+# v7089：落盘 os.replace 的等待预算（秒）。判据是「replace 真的成功」这件事实，
+#   不是盲试固定次数 —— ASA 退出后 unmap IoStore 容器需要时间，短窗必失败。
+ZH_REPLACE_BUDGET = 60
+
+
+# ===== v7217：Steam Input 配置（Controller Configs）只读解析 + 改键清单 =====
+#   格式事实（实测 A:\Steam\...\2399830\FXA9962303569.vdf）：
+#     · Valve KeyValues1 **文本**，UTF-8，无 BOM；值内用 \\ 与 \" 转义
+#     · 根节点 "controller_mappings"，同键可重复（33 个 group）⇒ 解析时转 list
+#     · activators 的值**可能是 list**（径向/触控菜单里 Full_Press 会重复 N 次）
+#   配置项：STEAM_CFG_ROOT（扫描起点，支持分号分隔多个候选，自动取第一个有内容的）
+#           STEAM_CFG_APPID（默认 2399830 = ASA）
+STEAM_CFG_ROOT = os.environ.get('STEAM_CFG_ROOT') or r'A:\Steam;D:\Steam;C:\Steam;E:\Steam;F:\Steam'
+STEAM_CFG_APPID = str(os.environ.get('STEAM_CFG_APPID') or '2399830')
+
+
+def _steam_roots(root=None):
+    u"""候选 Steam 根目录列表（支持分号分隔）"""
+    raw = root or STEAM_CFG_ROOT
+    out = []
+    for x in str(raw).split(';'):
+        x = x.strip()
+        if x and x not in out:
+            out.append(x)
+    return out
+
+_STEAM_ESC = {'n': '\n', 't': '\t', '\\': '\\', '"': '"'}
+# Steam 物理部件 -> 面板键名 / 显示名 / 判定可靠度
+_STEAM2PANEL = {
+    'button_a': ('xbox_button_a', 'A', 'auto'),
+    'button_b': ('xbox_button_b', 'B', 'auto'),
+    'button_x': ('xbox_button_x', 'X', 'auto'),
+    'button_y': ('xbox_button_y', 'Y', 'auto'),
+    'dpad_north': ('xbox_dpad_up', 'DPAD \u2191', 'auto'),
+    'dpad_south': ('xbox_dpad_down', 'DPAD \u2193', 'auto'),
+    'dpad_east': ('xbox_dpad_right', 'DPAD \u2192', 'auto'),
+    'dpad_west': ('xbox_dpad_left', 'DPAD \u2190', 'auto'),
+    'left_bumper': ('xbox_lb', 'LB', 'auto'),
+    'right_bumper': ('xbox_rb', 'RB', 'auto'),
+    'button_back_left': ('xbox_elite_paddle_top_left', 'L4', 'infer'),
+    'button_back_left_upper': ('xbox_elite_paddle_bottom_left', 'L5', 'infer'),
+    'button_back_right': ('xbox_elite_paddle_top_right', 'R4', 'infer'),
+    'button_back_right_upper': ('xbox_elite_paddle_bottom_right', 'R5', 'infer'),
+    'button_escape': ('xbox_button_options', 'OPTIONS', 'infer'),
+    'button_menu': ('xbox_button_view', 'VIEW', 'infer'),
+}
+_STEAM_IDENTITY = {
+    'button_a': 'A', 'button_b': 'B', 'button_x': 'X', 'button_y': 'Y',
+    'dpad_north': 'DPAD_UP', 'dpad_south': 'DPAD_DOWN',
+    'dpad_east': 'DPAD_RIGHT', 'dpad_west': 'DPAD_LEFT',
+    'left_bumper': 'SHOULDER_LEFT', 'right_bumper': 'SHOULDER_RIGHT',
+    'button_escape': 'START', 'button_menu': 'SELECT',
+}
+_STEAM_CLICK = {
+    'JOYSTICK_LEFT': ('xbox_stick_l_press', u'\u5de6\u6447\u6746\u6309\u4e0b'),
+    'JOYSTICK_RIGHT': ('xbox_stick_r_press', u'\u53f3\u6447\u6746\u6309\u4e0b'),
+    'TRIGGER_LEFT': ('xbox_lt', 'LT'),
+    'TRIGGER_RIGHT': ('xbox_rt', 'RT'),
+    'SHOULDER_LEFT': ('xbox_lb', 'LB'),
+    'SHOULDER_RIGHT': ('xbox_rb', 'RB'),
+}
+_STEAM_MODE_LABEL = {
+    'four_buttons': u'\u56db\u952e\u7ec4', 'dpad': u'\u65b9\u5411',
+    'joystick_move': u'\u6447\u6746', 'trigger': u'\u6273\u673a',
+    'switches': u'\u80cc\u952e\u7ec4', 'absolute_mouse': u'\u7edd\u5bf9\u9f20\u6807',
+    'mouse_region': u'\u9f20\u6807\u533a\u57df', 'mouse_joystick': u'\u9f20\u6807\u6447\u6746',
+    'scrollwheel': u'\u6eda\u8f6e', '2dscroll': u'\u6eda\u52a8',
+    'flickstick': u'\u5feb\u901f\u7529\u67aa', 'radial_menu': u'\u5f84\u5411\u83dc\u5355',
+    'gyro_to_joystick': u'\u9640\u87ba\u4eea\u2192\u6447\u6746',
+    'gyro_to_mouse': u'\u9640\u87ba\u4eea\u2192\u9f20\u6807',
+    'gyro_to_joystick_deflection': u'\u9640\u87ba\u4eea\u504f\u8f6c',
+}
+
+# v7225：物理源中文名 —— 事实源 = preset.group_source_bindings 的 source 段
+#   带左右是重点（50=right_trackpad / 52=left_trackpad）
+_STEAM_SOURCE_LABEL = {
+    'switch': u'\u80cc\u952e',
+    'button_diamond': u'\u6309\u952e\u533a',
+    'dpad': u'\u5341\u5b57\u952e',
+    'joystick': u'\u5de6\u6447\u6746',
+    'right_joystick': u'\u53f3\u6447\u6746',
+    'left_trigger': 'LT',
+    'right_trigger': 'RT',
+    'left_trackpad': u'\u5de6\u89e6\u6478\u677f',
+    'right_trackpad': u'\u53f3\u89e6\u6478\u677f',
+    'gyro': u'\u9640\u87ba\u4eea',
+}
+# v7226（用户口径「你没显示出键位图标 就说明你根本没复用现有对应表」）：
+#   物理源 -> 项目**已有**键名（LB_KEYFONT / LB_KEYSVG 里全都有），
+#   前端直接走 lbKmKeyViews 渲染键帽，不造任何新图标/新样式。
+#   验证依据：app.css 有 .lbk-steam_trackpad_L:before / _R:before；LB_KEYSVG 有 steamdeck_gyro / steam_dpad_all
+_STEAM_SOURCE_KEY = {
+    'dpad': 'steamdeck_dpad_all',   # v7227（用户口径「你为啥没有用 steam 2 代手柄的图标？」）：steam_dpad_all 是 1 代
+    'joystick': 'steamdeck_stick_l_press',
+    'right_joystick': 'steamdeck_stick_r_press',
+    'left_trigger': 'xbox_lt',
+    'right_trigger': 'xbox_rt',
+    'left_trackpad': 'steam_trackpad_L',
+    'right_trackpad': 'steam_trackpad_R',
+    'gyro': 'steamdeck_gyro',
+}
+
+# v7228（用户口径「vdf里肯定有组合键，只是你没找到」）根因：
+#   chord 的修饰键存在 activator.settings 的 `gyro_ratchet_button_mask` 里，
+#   且是**位掩码**（不是 chord_button 选择器 ID）。位定义来自 Steam 客户端
+#   `k_eGamepadButtonBitMask`（已由开源项目 universal-steam-input-layout
+#   resources/Neptune Chorded Button Ids.md 核对）。
+#   本机实测：#3/#7 = 8 = bit3 = LB；#9 = 4398046511104 = 2^42 = bit42 = R4。
+_STEAM_MASK_BUTTON = {
+    0: ('xbox_rt', 'RT'), 1: ('xbox_lt', 'LT'),
+    2: ('xbox_rb', 'RB'), 3: ('xbox_lb', 'LB'),
+    4: ('xbox_button_y', 'Y'), 5: ('xbox_button_b', 'B'),
+    6: ('xbox_button_x', 'X'), 7: ('xbox_button_a', 'A'),
+    8: ('xbox_dpad_up', u'DPAD \u2191'), 9: ('xbox_dpad_right', u'DPAD \u2192'),
+    10: ('xbox_dpad_left', u'DPAD \u2190'), 11: ('xbox_dpad_down', u'DPAD \u2193'),
+    12: ('xbox_button_back', 'VIEW'), 13: ('xbox_guide', 'STEAM'),
+    14: ('xbox_button_start', 'OPTIONS'),
+    15: ('xbox_elite_paddle_bottom_left', 'L5'),
+    16: ('xbox_elite_paddle_bottom_right', 'R5'),
+    17: ('steam_trackpad_L', u'\u5de6\u89e6\u6478\u677f\u6309\u4e0b'),
+    18: ('steam_trackpad_R', u'\u53f3\u89e6\u6478\u677f\u6309\u4e0b'),
+    19: ('steam_trackpad_L', u'\u5de6\u89e6\u6478\u677f'),
+    20: ('steam_trackpad_R', u'\u53f3\u89e6\u6478\u677f'),
+    22: ('xbox_stick_l_press', u'\u5de6\u6447\u6746\u6309\u4e0b'),
+    24: ('xbox_rt', 'RT'), 25: ('xbox_lt', 'LT'),
+    26: ('xbox_stick_r_press', u'\u53f3\u6447\u6746\u6309\u4e0b'),
+    30: ('steamdeck_stick_l_press', u'\u5de6\u6447\u6746\u63a8\u5411'),
+    31: ('steamdeck_stick_r_press', u'\u53f3\u6447\u6746\u63a8\u5411'),
+    41: ('xbox_elite_paddle_top_left', 'L4'),
+    42: ('xbox_elite_paddle_top_right', 'R4'),
+    46: ('steamdeck_stick_l_press', u'\u5de6\u6447\u6746\u89e6\u6478'),
+    47: ('steamdeck_stick_r_press', u'\u53f3\u6447\u6746\u89e6\u6478'),
+    50: ('steamdeck_button_quickaccess', 'QUICK ACCESS'),
+}
+
+
+def _steam_chord_from_mask(settings):
+    u"""从 chord activator 的 settings 解出修饰键，返回 (panelKey, label)。
+       mask 可含多位（Steam requireany 语义：任按其一即可），展示取最低位。"""
+    try:
+        mask = int(str((settings or {}).get('gyro_ratchet_button_mask') or '0'))
+    except Exception:
+        return ('', '')
+    if mask <= 0:
+        return ('', '')
+    for bit in range(0, 64):
+        if mask & (1 << bit):
+            hit = _STEAM_MASK_BUTTON.get(bit)
+            if hit:
+                return hit
+            return ('', u'\u6309\u4f4f#%d' % bit)
+    return ('', '')
+
+
+
+
+# v7231（用户口径「十字键、触摸板 这些方向映射 你根本没有显示图标；
+#   每个方向都有对应图标的啊？」）：输入方向 -> 项目图标键名。
+#   十字键用 steamdeck_dpad_*（完整四向）；触摸板项目只有 up/down_outline + 单侧 right，
+#   east/west 回落整块图标（配 inputLabel 文字）。
+_STEAM_INPUT_KEY = {
+    'dpad': {
+        'dpad_north': 'steamdeck_dpad_up', 'dpad_south': 'steamdeck_dpad_down',
+        'dpad_east': 'steamdeck_dpad_right', 'dpad_west': 'steamdeck_dpad_left',
+        # v7233（用户口径「径向菜单 也是对应 十字键（带方向的）你却没有显示」）：
+        #   touch_menu_button_1~4 = 径向菜单四个扇区（顺时针 上/右/下/左）
+        'touch_menu_button_1': 'steamdeck_dpad_up',
+        'touch_menu_button_2': 'steamdeck_dpad_right',
+        'touch_menu_button_3': 'steamdeck_dpad_down',
+        'touch_menu_button_4': 'steamdeck_dpad_left',
+    },
+    # v7234（用户口径「这些里面为啥没 LR？」「这些操作键明确没配对」）：
+    #   项目字体表里**本来就有**带 L/R 的完整四方向图标
+    #   （steamdeck_trackpad_l_up/l_down/l_left/l_right 与 r_ 系列），
+    #   之前只用了无 L/R 的通用 up/down_outline + all 回落。
+    'left_trackpad': {
+        'dpad_north': 'steamdeck_trackpad_l_up_outline',
+        'dpad_south': 'steamdeck_trackpad_l_down_outline',
+        'dpad_east': 'steamdeck_trackpad_l_right_outline',
+        'dpad_west': 'steamdeck_trackpad_l_left_outline',
+        # v7235（用户口径「all 这种不是表示直接点击的意思吧」 + 选「不显示图标」）：
+        #   edge（边缘绑定）项目无专用图标，all（四角箭头）语义不符 ⇒ 不给图标
+    },
+    'right_trackpad': {
+        'dpad_north': 'steamdeck_trackpad_r_up_outline',
+        'dpad_south': 'steamdeck_trackpad_r_down_outline',
+        'dpad_east': 'steamdeck_trackpad_r_right_outline',
+        'dpad_west': 'steamdeck_trackpad_r_left_outline',
+    },
+    'gyro': {
+        'dpad_north': 'steamdeck_gyro', 'dpad_south': 'steamdeck_gyro',
+        'dpad_east': 'steamdeck_gyro', 'dpad_west': 'steamdeck_gyro',
+    },
+}
+
+
+def _steam_input_key(src, input_name):
+    u"""输入方向 -> 项目图标键名（无对应返回 ''）"""
+    if not src or not input_name:
+        return ''
+    return (_STEAM_INPUT_KEY.get(str(src)) or {}).get(str(input_name)) or ''
+
+
+def _steam_action_text(typ, arg, raw):
+    u"""controller_action 的人话描述（无法映射成键帽时展示）"""
+    a = str(arg or '').strip()
+    up = a.upper()
+    p = a.split()
+    if str(typ) == 'controller_action':
+        if up.startswith('MOUSE_POSITION') and len(p) >= 3:
+            return u'\u9f20\u6807\u79fb\u5230 (%s, %s)' % (p[1], p[2])
+        if up.startswith('MOUSE_DELTA') and len(p) >= 3:
+            return u'\u9f20\u6807\u79fb\u52a8 (%s, %s)' % (p[1], p[2])
+        if up.startswith('MOUSE_WHEEL'):
+            return u'\u9f20\u6807\u6eda\u8f6e'
+        return u'\u5185\u90e8\u52a8\u4f5c\uff1a' + a
+    return raw
+
+
+# v7217b：Steam 输出 -> 面板键名（**复用键位配置的键帽渲染**，前端直接喂 lbKmKeyViews）
+#   Steam 侧大小写不统一（`A` / `dpad_up` / `DPAD_UP` / `SHOULDER_LEFT` / `shoulder_right`），
+#   比较一律 upper()。键名取值必须是项目 LB_KEYFONT_SETS 里真实存在的名字。
+_STEAM_XINPUT = {
+    'A': 'xbox_button_a', 'B': 'xbox_button_b', 'X': 'xbox_button_x', 'Y': 'xbox_button_y',
+    'DPAD_UP': 'xbox_dpad_up', 'DPAD_DOWN': 'xbox_dpad_down',
+    'DPAD_LEFT': 'xbox_dpad_left', 'DPAD_RIGHT': 'xbox_dpad_right',
+    'SHOULDER_LEFT': 'xbox_lb', 'SHOULDER_RIGHT': 'xbox_rb',
+    'TRIGGER_LEFT': 'xbox_lt', 'TRIGGER_RIGHT': 'xbox_rt',
+    'JOYSTICK_LEFT': 'xbox_stick_l_press', 'JOYSTICK_RIGHT': 'xbox_stick_r_press',
+    'START': 'xbox_button_start', 'SELECT': 'xbox_button_back',
+    'GUIDE': 'xbox_guide', 'LOGO': 'xbox_guide',
+}
+_STEAM_KEYPRESS = {
+    'SPACE': 'keyboard_space', 'ENTER': 'keyboard_enter', 'RETURN': 'keyboard_enter',
+    'ESCAPE': 'keyboard_escape', 'TAB': 'keyboard_tab', 'BACKSPACE': 'keyboard_backspace',
+    'LEFT_ALT': 'keyboard_alt_left', 'RIGHT_ALT': 'keyboard_alt_right',
+    'LEFT_SHIFT': 'keyboard_shift_left', 'RIGHT_SHIFT': 'keyboard_shift_right',
+    'LEFT_CONTROL': 'keyboard_ctrl_left', 'RIGHT_CONTROL': 'keyboard_ctrl',
+    'DASH': 'keyboard_minus', 'MINUS': 'keyboard_minus', 'EQUALS': 'keyboard_equals',
+    'SEMICOLON': 'keyboard_semicolon', 'APOSTROPHE': 'keyboard_apostrophe',
+    'COMMA': 'keyboard_comma', 'PERIOD': 'keyboard_period',
+    'SLASH': 'keyboard_slash_forward', 'BACKSLASH': 'keyboard_slash_back',
+    'LEFT_BRACKET': 'keyboard_bracket_open', 'RIGHT_BRACKET': 'keyboard_bracket_close',
+    'GRAVE': 'keyboard_tilde', 'TILDE': 'keyboard_tilde',
+    'KEYPAD_PLUS': 'keyboard_numpad_plus', 'KEYPAD_MINUS': 'keyboard_numpad_subtract',
+    'KEYPAD_ASTERISK': 'keyboard_asterisk', 'KEYPAD_PERIOD': 'keyboard_period',
+    'KEYPAD_SLASH': 'keyboard_slash_forward', 'KEYPAD_ENTER': 'keyboard_numpad_enter',
+    'UP': 'keyboard_arrow_up', 'DOWN': 'keyboard_arrow_down',
+    'LEFT': 'keyboard_arrow_left', 'RIGHT': 'keyboard_arrow_right',
+    'INSERT': 'keyboard_insert', 'DELETE': 'keyboard_delete',
+    'HOME': 'keyboard_home', 'END': 'keyboard_end',
+    'PAGEUP': 'keyboard_page_up', 'PAGEDOWN': 'keyboard_page_down',
+    'PAUSE': 'keyboard_pause', 'PRINTSCREEN': 'keyboard_printscreen',
+}
+_STEAM_MOUSE_BTN = {'LEFT': 'mouse_left', 'RIGHT': 'mouse_right',
+                    'MIDDLE': 'mouse_scroll', 'BACK': 'mouse_side_back',
+                    'FORWARD': 'mouse_side_forward'}
+_STEAM_MOUSE_WHEEL = {'SCROLL_UP': 'mouse_scroll_up', 'SCROLL_DOWN': 'mouse_scroll_down'}
+# v7220：input 名 -> 中文（触摸板/十字共用 dpad_north 这类名字，靠它区分「北/南/东/西/边缘/按下」）
+_STEAM_INPUT_LABEL = {
+    'dpad_north': u'\u2191', 'dpad_south': u'\u2193',
+    'dpad_east': u'\u2192', 'dpad_west': u'\u2190',
+    'edge': u'\u8fb9\u7f18', 'click': u'\u6309\u4e0b',
+    'button_a': 'A', 'button_b': 'B', 'button_x': 'X', 'button_y': 'Y',
+    'button_menu': 'MENU', 'button_escape': 'ESC',
+    'left_bumper': 'LB', 'right_bumper': 'RB',
+    'button_back_left': 'L4', 'button_back_right': 'R4',
+    'button_back_left_upper': 'L5', 'button_back_right_upper': 'R5',
+    'touch_menu_button_1': u'\u83dc\u53551', 'touch_menu_button_2': u'\u83dc\u53552',
+    'touch_menu_button_3': u'\u83dc\u53553', 'touch_menu_button_4': u'\u83dc\u53554',
+    'scroll_wheel_list_0': u'\u6eda\u8f6e',
+}
+
+
+def _steam_input_label(name):
+    return _STEAM_INPUT_LABEL.get(str(name or ''), str(name or ''))
+
+
+# v7221：Steam activator -> 面板操作方式 mode（交给 lbKmMode / lbKmKeyFrags 出图标）
+#   面板 mode 取值见 LB_KM_MODE_ORD：'' / soft / long / double / start / release / chord
+_STEAM_ACT_MODE = {
+    'Full_Press': '', 'Long_Press': 'long', 'Double_Press': 'double',
+    'Release': 'release', 'chord': 'chord',
+}
+
+
+def _steam_key_name(btype, arg):
+    u"""Steam binding -> 面板键名（LB_KEYFONT_SETS 里的真实名字）；无法映射返回 ''"""
+    a = str(arg or '').strip().upper()
+    if not a:
+        return ''
+    if btype == 'xinput_button':
+        return _STEAM_XINPUT.get(a, '')
+    if btype == 'key_press':
+        if len(a) == 1 and a.isalpha():
+            return 'keyboard_' + a.lower()
+        if len(a) == 1 and a.isdigit():
+            return 'keyboard_' + a
+        if a.startswith('KEYPAD_') and a[7:].isdigit():
+            return 'keyboard_numpad_' + a[7:]
+        if a.startswith('F') and a[1:].isdigit() and 1 <= int(a[1:]) <= 12:
+            return 'keyboard_f' + a[1:]
+        return _STEAM_KEYPRESS.get(a, '')
+    if btype == 'mouse_button':
+        return _STEAM_MOUSE_BTN.get(a, '')
+    if btype == 'mouse_wheel':
+        return _STEAM_MOUSE_WHEEL.get(a, '')
+    return ''
+
+
+def _steam_kv_parse(text):
+    u"""KeyValues 文本 -> 嵌套 dict（同键重复转 list，保持出现顺序）"""
+    tok = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in ' \t\r\n':
+            i += 1
+        elif c == '/' and text.startswith('//', i):
+            k = text.find('\n', i)
+            i = n if k < 0 else k + 1
+        elif c in '{}':
+            tok.append(c)
+            i += 1
+        elif c == '"':
+            j = i + 1
+            buf = []
+            while j < n:
+                ch = text[j]
+                if ch == '\\' and j + 1 < n:
+                    nx = text[j + 1]
+                    buf.append(_STEAM_ESC.get(nx, nx))
+                    j += 2
+                    continue
+                if ch == '"':
+                    break
+                buf.append(ch)
+                j += 1
+            tok.append(''.join(buf))
+            i = j + 1
+        else:
+            i += 1
+    pos = 0
+
+    def _blk():
+        nonlocal pos
+        out = {}
+        while pos < len(tok):
+            k = tok[pos]
+            if k == '}':
+                pos += 1
+                return out
+            pos += 1
+            if pos < len(tok) and tok[pos] == '{':
+                pos += 1
+                v = _blk()
+            elif pos < len(tok):
+                v = tok[pos]
+                pos += 1
+            else:
+                v = ''
+            if k in out:
+                if not isinstance(out[k], list):
+                    out[k] = [out[k]]
+                out[k].append(v)
+            else:
+                out[k] = v
+        return out
+    return _blk()
+
+
+def _steam_as_list(v):
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def _steam_split_binding(val):
+    u"""'<type> <arg>, <p2>, <p3>' -> (type, arg)"""
+    head = str(val or '').split(',')[0].strip()
+    if ' ' in head:
+        t, _, a = head.partition(' ')
+        return t.strip(), a.strip()
+    return head, ''
+
+
+def _steam_parse_file(path):
+    u"""-> {meta, groups[{id,mode,settings,inputs[{input,activators[{activator,bindings[]}]}]}]}"""
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        root = (_steam_kv_parse(f.read()) or {}).get('controller_mappings') or {}
+    meta = {
+        'version': root.get('version'), 'revision': root.get('revision'),
+        'title': root.get('title'), 'description': root.get('description'),
+        'creator': root.get('creator'), 'progenitor': root.get('progenitor'),
+        'export_type': root.get('export_type'), 'controller_type': root.get('controller_type'),
+    }
+    groups = []
+    for gi, g in enumerate(_steam_as_list(root.get('group'))):
+        if not isinstance(g, dict):
+            continue
+        gem = {'index': gi, 'id': g.get('id'), 'mode': g.get('mode'),
+               'name': g.get('name') or '', 'settings': g.get('settings') or {}, 'inputs': []}
+        for inp, iv in (g.get('inputs') or {}).items():
+            if not isinstance(iv, dict):
+                continue
+            iem = {'input': inp, 'activators': []}
+            for an, av in (iv.get('activators') or {}).items():
+                for ai, av1 in enumerate(_steam_as_list(av)):
+                    if not isinstance(av1, dict):
+                        continue
+                    label = an if len(_steam_as_list(av)) == 1 else '%s[%d]' % (an, ai)
+                    bl = []
+                    for b in _steam_as_list((av1.get('bindings') or {}).get('binding')):
+                        bt, ba = _steam_split_binding(b)
+                        bl.append({'raw': str(b).strip(), 'type': bt, 'arg': ba})
+                    # v7228：ctivator 的 settings 里藏着 chord 修饰键掩码
+                    _ast = av1.get('settings') or {}
+                    if isinstance(_ast, list):
+                        _am = {}
+                        for _ad in _ast:
+                            if isinstance(_ad, dict):
+                                _am.update(_ad)
+                        _ast = _am
+                    iem['activators'].append({'activator': label, 'bindings': bl, 'settings': _ast})
+            gem['inputs'].append(iem)
+        groups.append(gem)
+    # v7225：preset.group_source_bindings 是物理源唯一事实源，一并带出
+    _preset = root.get('preset') or {}
+    if not isinstance(_preset, dict):
+        _preset = {}
+    return {'meta': meta, 'groups': groups,
+            'preset': {'id': _preset.get('id'), 'name': _preset.get('name'),
+                       'group_source_bindings': _preset.get('group_source_bindings') or {}}}
+
+
+def _steam_source_map(preset):
+    u"""gid -> {'src','state'}。事实源 = preset.group_source_bindings
+       （如 '50' -> 'right_trackpad active'、'63' -> 'gyro inactive'）"""
+    out = {}
+    binds = (preset or {}).get('group_source_bindings') or {}
+    if isinstance(binds, list):
+        merged = {}
+        for d in binds:
+            if isinstance(d, dict):
+                merged.update(d)
+        binds = merged
+    if not isinstance(binds, dict):
+        return out
+    for gid, raw in binds.items():
+        toks = str(raw or '').split()
+        if not toks:
+            continue
+        out[str(gid)] = {'src': toks[0], 'state': ' '.join(toks[1:])}
+    return out
+
+
+def _steam_is_identity(inp, arg):
+    u"""该条 binding 是否「未改键」（输出就是该物理键自身应有的输出）"""
+    a = str(arg or '').strip().upper()
+    if inp == 'click':
+        return a in _STEAM_CLICK
+    want = _STEAM_IDENTITY.get(inp)
+    return bool(want) and a == want
+
+
+
+
+def _steam_dpad_is_touchpad(g):
+    u"""dpad source 的组是否实际是**触摸板的 dpad 模式**（不是物理十字键）。
+       v7232（用户口径「td td td td td td 这些我确认都是左触摸板」）：
+         controller_triton（Steam Controller 2 代）把左触摸板配成 dpad 模式时，
+         preset 仍写 'dpad' source。唯一判据是触摸板特征 settings；
+         物理十字键组（如模板 #1）settings 为空。"""
+    # v7233（用户口径「径向菜单 我证实了 是属于十字键的；其他那些才是触摸板的」）：
+    #   touch_menu_button_* 不再作为触摸板判据 —— #54（径向菜单）属十字键。
+    st = g.get('settings') or {}
+    return bool(('requires_click' in st) or st.get('deadzone') or st.get('layout')
+                or st.get('edge_binding_radius') or st.get('edge_binding_invert'))
+
+
+def _steam_group_phys(g, srcinfo=None):
+    u"""返回 (panelKey, label, conf)；conf ∈ source / auto / infer。
+       v7225（用户口径「触摸板 你为啥没写 左右？」「滚轮66是啥？手柄哪来的？」）：
+         物理源优先用 preset.group_source_bindings（事实源）。旧做法靠 settings 猜，导致
+         左右触摸板分不清、陀螺仪组被误标「触摸板」、右触摸板的
+         scrollwheel 层被标成「滚轮」像手柄硬件。无映射时才退回旧推断。"""
+    gid = g.get('id')
+    _src = (srcinfo or {}).get('src') or ''
+    if _src and _STEAM_SOURCE_LABEL.get(_src):
+        # v7228（用户口径「同一个按键里的键位应该都显示在一个组里，不应该有多个触摸板组」）：
+        #   标签不再带 #gid —— 同一物理源的多个 group（如 #50/#66/#67 都是右触摸板）合并一组
+        # v7232：dpad + 触摸板特征 = 左触摸板的 dpad 模式（非物理十字键）
+        if _src == 'dpad' and _steam_dpad_is_touchpad(g):
+            return ('steam_trackpad_L', u'左触摸板', 'source')
+        return (_STEAM_SOURCE_KEY.get(_src) or None,
+                _STEAM_SOURCE_LABEL[_src], 'source')
+    mode, st = g.get('mode'), (g.get('settings') or {})
+    for iv in g['inputs']:
+        for av in iv['activators']:
+            if av['activator'] != 'Full_Press':
+                continue
+            for b in av['bindings']:
+                a = str(b['arg'] or '').strip().upper()
+                inp = iv['input']
+                if inp == 'click' and a in _STEAM_CLICK:
+                    k, lb = _STEAM_CLICK[a]
+                    return (k, lb, 'auto')
+                if inp.startswith('dpad_') and st:
+                    continue          # 带 deadzone/layout 的是触摸板，不能当物理十字
+                if _STEAM_IDENTITY.get(inp) == a:
+                    hit = _STEAM2PANEL.get(inp)
+                    if hit:
+                        return hit
+    # 兜底：按 mode + settings 给可读标签
+    if mode == 'trigger':
+        ot = str(st.get('output_trigger') or '')
+        if ot == '1':
+            return ('xbox_lt', 'LT', 'infer')
+        if ot == '2':
+            return ('xbox_rt', 'RT', 'infer')
+    # v7225：dpad / 2dscroll 不再按 settings 猜物理源（左右分不清 + 陀螺仪误判的根源），
+    #   无 source 映射时统一落到下面的 mode 标签。
+    if mode == 'radial_menu':
+        nm = g.get('name') or ''
+        return (None, u'\u5f84\u5411\u83dc\u5355' + ((u'\u300c%s\u300d' % nm) if nm else '') + u' #%s' % g.get('id'), '')
+    return (None, u'%s #%s' % (_STEAM_MODE_LABEL.get(mode, mode or '?'), g.get('id')), '')
+
+
+def _steam_find_configs(root=None, appid=None):
+    u"""扫 <root>/steamapps/common/Steam Controller Configs/<账号>/config/<appid>/
+       root 支持分号分隔多候选，返回第一个有命中的结果"""
+    appid = str(appid or STEAM_CFG_APPID)
+    for one in _steam_roots(root):
+        base = os.path.join(one, 'steamapps', 'common', 'Steam Controller Configs')
+        if not os.path.isdir(base):
+            continue
+        try:
+            sids = os.listdir(base)
+        except Exception:
+            continue
+        hit = {}
+        for sid in sorted(sids):
+            cdir = os.path.join(base, sid, 'config', appid)
+            if not os.path.isdir(cdir):
+                continue
+            files = []
+            try:
+                names = os.listdir(cdir)
+            except Exception:
+                continue
+            for fn in sorted(names):
+                if not fn.lower().endswith('.vdf'):
+                    continue
+                fp = os.path.join(cdir, fn)
+                try:
+                    m = _steam_parse_file(fp)['meta']
+                except Exception as e:
+                    files.append({'name': fn, 'path': fp, 'error': repr(e)[:120]})
+                    continue
+                files.append({
+                    'name': fn, 'path': fp,
+                    'bytes': os.path.getsize(fp) if os.path.isfile(fp) else 0,
+                    'revision': int(m.get('revision') or 0),
+                    'controller_type': m.get('controller_type'),
+                    'export_type': m.get('export_type'),
+                    'is_autosave': 'Autosave' in str(m.get('description') or ''),
+                })
+            hit[sid] = {'config_dir': cdir, 'files': files}
+        if hit:
+            return hit
+    return {}
+
+
+def _steam_binding_phys(g, input_name, av, group_fb):
+    u"""单条 binding 的物理部件。
+       · `switches` 组一个 group 装了多个独立物理键（菜单/ESC/LB/RB/L4·L5·R4·R5）
+         ⇒ 必须按 input 名逐条判定，「同组一致」在这里不成立
+       · `click` 靠输出的 JOYSTICK_*/TRIGGER_* 判定是哪一根
+       · 其余（four_buttons / dpad / joystick_move / trigger）用组级反推兜底"""
+    mode = g.get('mode')
+    if mode == 'switches':
+        hit = _STEAM2PANEL.get(input_name)
+        if hit:
+            return hit
+    if input_name == 'click':
+        for b in av['bindings']:
+            a = str(b['arg'] or '').strip().upper()
+            if a in _STEAM_CLICK:
+                k, lb = _STEAM_CLICK[a]
+                return (k, lb, 'auto')
+    return group_fb
+
+
+def _steam_changed_keys(root=None, appid=None):
+    u"""改键清单：只返回「输出 ≠ 该键自身默认输出」的条目（按 group 归组，带物理键反推）"""
+    found = _steam_find_configs(root, appid)
+    if not found:
+        return {'ok': False,
+                'error': u'未找到 Steam 配置目录（已试：%s）' % '; '.join(_steam_roots(root)),
+                'root': '; '.join(_steam_roots(root)), 'items': []}
+    sid = sorted(found.keys())[0]
+    files = [f for f in found[sid]['files'] if 'error' not in f]
+    if not files:
+        return {'ok': False, 'error': u'目录里没有可解析的 .vdf', 'root': root or STEAM_CFG_ROOT,
+                'account': sid, 'items': []}
+    auto = [f for f in files if f.get('is_autosave')]
+    active = max(auto or files, key=lambda f: f.get('revision') or 0)
+    parsed = _steam_parse_file(active['path'])
+    # v7225：物理源改读 preset.group_source_bindings（事实源），不再靠 settings 猜
+    _srcmap = _steam_source_map(parsed.get('preset'))
+    items, total, ident_n = [], 0, 0
+    for g in parsed['groups']:
+        _gsrc = _srcmap.get(str(g.get('id'))) or {}
+        # v7233：逐组判断 —— dpad + 触摸板特征才是左触摸板；
+        #   #9（requires_click）→ 左触摸板，#54（径向菜单）→ 十字键（用户已证实）
+        if (_gsrc.get('src') == 'dpad') and _steam_dpad_is_touchpad(g):
+            _gsrc = {'src': 'left_trackpad', 'state': _gsrc.get('state') or ''}
+        group_fb = _steam_group_phys(g, _gsrc)
+        gmode = g.get('mode')
+        # v7225：物理源已在 physLabel 里（带左右），modeLabel 只描述 mode 本身
+        _mode_zh = _STEAM_MODE_LABEL.get(gmode, gmode or '')
+        # v7221：同组 click 的键名 —— 作为 chord（组合）的第二键
+        _click_key = ''
+        for _iv2 in g['inputs']:
+            if _iv2['input'] != 'click':
+                continue
+            for _av2 in _iv2['activators']:
+                if _av2['activator'] != 'Full_Press':
+                    continue
+                for _b2 in _av2['bindings']:
+                    _k2 = _steam_key_name(_b2['type'], _b2['arg'])
+                    if _k2:
+                        _click_key = _k2
+        for iv in g['inputs']:
+            for av in iv['activators']:
+                pk, plabel, pconf = _steam_binding_phys(g, iv['input'], av, group_fb)
+                _ck, _cl = ('', '')
+                if av['activator'] == 'chord':
+                    _ck, _cl = _steam_chord_from_mask(av.get('settings'))
+                for b in av['bindings']:
+                    total += 1
+                    is_id = _steam_is_identity(iv['input'], b['arg']) and av['activator'] == 'Full_Press'
+                    if is_id:
+                        ident_n += 1
+                        continue
+                    items.append({
+                        'gid': str(g.get('id')),
+                        'modeLabel': _mode_zh,
+                        'physKey': pk, 'physLabel': plabel, 'physConf': pconf,
+                        'input': iv['input'], 'inputLabel': _steam_input_label(iv['input']),
+                        'activator': av['activator'],
+                        'mode': _STEAM_ACT_MODE.get(av['activator'], ''),
+                        'chordKey': ((_ck or _click_key) if av['activator'] == 'chord' else ''),
+                        'chordLabel': _cl,
+                        'physSrc': (_gsrc.get('src') or ''),
+                        'inputKey': _steam_input_key((_gsrc.get('src') or ''), iv['input']),
+                        'outputText': _steam_action_text(b['type'], b['arg'], b['raw']),
+                        'output': b['raw'], 'type': b['type'], 'arg': b['arg'],
+                        'keyName': _steam_key_name(b['type'], b['arg']),
+                        'writable': b['type'] in ('key_press', 'xinput_button',
+                                                  'mouse_button', 'mouse_wheel'),
+                    })
+    return {
+        'ok': True, 'root': '; '.join(_steam_roots(root)), 'account': sid,
+        'file': active['name'], 'path': active['path'],
+        'revision': parsed['meta'].get('revision'),
+        'controllerType': parsed['meta'].get('controller_type'),
+        'totalAll': total, 'identityCount': ident_n,
+        'changedCount': len(items), 'items': items,
+    }
 ZH_PKG_WHITELIST = ('ShooterGame-Windows_P.pak',
                     'ShooterGame-Windows_P.ucas',
                     'ShooterGame-Windows_P.utoc')
@@ -26498,6 +27209,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(401, {'ok': False, 'error': _err})
                 return
             self._send(200, {'ok': True, 'data': _load_user_prefs(username)})
+        elif path == '/api/steamcfg/keys':
+            # v7217：Steam Input 配置只读解析 —— 返回「配置文件里改过的键位」清单
+            #   鉴权与 /api/user_prefs 同级；只读，不写任何文件
+            qs = parse_qs(parsed.query)
+            username = (qs.get('username') or [''])[0].strip()
+            nick = (qs.get('nick') or [''])[0].strip()
+            ok_auth, _err = _harvest_auth(username, nick)
+            if not ok_auth:
+                self._send(401, {'ok': False, 'error': _err})
+                return
+            try:
+                _rootq = (qs.get('root') or [''])[0].strip()
+                self._send(200, _steam_changed_keys(_rootq or None))
+            except Exception as _es:
+                _sexc('steamcfg')
+                self._send(500, {'ok': False, 'error': '%s: %s' % (type(_es).__name__, _es),
+                                 'items': []})
         elif path == '/api/rules/locks':
             # v7055（P3-3）：读锁定表（前端打开规则浮窗时拉一次）
             _qs_rl = parse_qs(parsed.query)

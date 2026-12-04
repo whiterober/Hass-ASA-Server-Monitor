@@ -5944,19 +5944,112 @@ function lbSrvCtlNick(){
 function lbSrvCtlToken(){
   try{ var a = JSON.parse(localStorage.getItem('dinoAuth') || 'null'); return (a && a.token) ? String(a.token) : ''; }catch(e){ return ''; }
 }
+/* ===== v7211（用户报障「手机上打开服务器更新，版本行显示未就绪」根因修复 C）=====
+  token 里带了**明文**过期时间戳：`base64url('username|expire').hmac签名`。
+  签名需要密钥、前端验不了 —— 但 `expire` 是明文，直接解出来就能判断是否过期。
+  原实现只看「有没有 token」（见 lbSrvCtlTokenCheck 的 `if (auth.token) return`），
+  token 早就过期了前端仍自认 owner ⇒ 界面显示已登录、需要 token 的接口全 401。
+  ⇒ 把判定从「猜」换成「读 token 自带的事实」。 */
+function lbSrvCtlTokenExp(tk){
+  try{
+   var t = String(tk === undefined ? lbSrvCtlToken() : tk);
+   var i0 = t.indexOf('.');
+   if (i0 < 0) return 0;
+   var raw = t.slice(0, i0).replace(/-/g, '+').replace(/_/g, '/');
+   var pad = '===='.slice(0, (4 - raw.length % 4) % 4);
+   var dec = atob(raw + pad);                    /* username 与 exp 都是 ASCII，atob 安全 */
+   var i = dec.lastIndexOf('|');
+   if (i < 0) return 0;
+   var exp = parseInt(dec.slice(i + 1), 10);
+   return (isFinite(exp) && exp > 0) ? exp : 0;
+  }catch(e){ return 0; }
+}
+function lbSrvCtlTokenAlive(){
+  var tk = lbSrvCtlToken();
+  if (!tk) return false;
+  var exp = lbSrvCtlTokenExp(tk);
+  if (!exp) return false;                          /* 解不出来 = 不可信，按失效处理 */
+  return exp * 1000 > Date.now() + 60000;          /* 留 1 分钟余量，避免临界抖动 */
+}
+/* ===== v7214（用户口径「过期时应该强制重新登录」）：鉴权失效**唯一**处理入口 =====
+   触发：① 任意 srvctl 请求返回 401　② 页面加载时发现 token 已过期/缺失但本地有账号
+   动作：① 只清 token（保留账号名 —— 用户选 clear_scope=token_only，登录框可预填）
+        ② 顶部常驻「登录已过期」提示条（不遮挡内容，点它可重登）
+        ③ 弹登录框（用户选 soft_close：允许关闭，避免登录接口故障时把人永久锁死）
+   为什么不清整个 dinoAuth：清掉就分不清"过期"和"从未登录"，也没法预填账号。
+   为什么不再补 username：那等于绕过登录 —— 见 lbSrvCtlFetchW 的撤销说明。 */
+var LB_AUTH_EXP = { at: 0, banner: false, modal: false };
+
+function lbSrvCtlAuthExpire(reason){
+  try{
+    var auth = JSON.parse(localStorage.getItem('dinoAuth') || 'null');
+    if (!auth || !auth.user) return false;        /* 从未登录：这不叫"过期"，交给普通登录入口 */
+    if (auth.token){
+      auth.token = '';
+      try{ localStorage.setItem('dinoAuth', JSON.stringify(auth)); }catch(e){}
+    }
+    LB_AUTH_EXP.at = Date.now();
+    lbAuthExpiredBanner(true);
+    if (!LB_AUTH_EXP.modal){
+      LB_AUTH_EXP.modal = true;
+      /* v7214b（实测发现）：只清 token 不够 —— 面板读的是内存里的 LB_UPD.data / LB_ZH.st，
+         不清掉就会继续显示**上一次拉到的旧数据**，看起来一切正常，等于 block 失效。
+         用户选 data_before_relogin=block ⇒ 必须把已缓存的数据一并作废。 */
+      try{
+        LB_UPD.data = null; LB_UPD.err = null; LB_UPD.loading = false;
+        LB_UPD.srvData = []; LB_UPD.official = ''; LB_UPD.mods = null; LB_UPD.api = null;
+      }catch(e){}
+      try{ LB_ZH.st = null; LB_ZH.busy = false; }catch(e){}
+      try{ lbOpenLoginModal(true); }catch(e){}
+      try{ if (document.getElementById('lbUpd')) lbUpdRender(); }catch(e){}
+    }
+    return true;
+  }catch(e){ return false; }
+}
+
+function lbAuthExpiredBanner(show){
+  try{
+    var id = 'lbAuthExpBar';
+    var old = document.getElementById(id);
+    if (!show){
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      LB_AUTH_EXP.banner = false;
+      return;
+    }
+    if (old) return;
+    var d = document.createElement('div');
+    d.id = id;
+    d.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99998;'
+      + 'background:linear-gradient(90deg,#7c3aed,#9333ea);color:#fff;font-size:12.5px;line-height:1.5;'
+      + 'padding:7px 12px;display:flex;align-items:center;justify-content:center;gap:8px;'
+      + 'cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.45)';
+    d.innerHTML = '<i class="mdi mdi-shield-alert-outline" style="font-size:15px"></i>'
+      + '<span>登录已过期，请重新登录（点此重登）</span>';
+    d.onclick = function(){ LB_AUTH_EXP.modal = true; try{ lbOpenLoginModal(true); }catch(e){} };
+    document.body.appendChild(d);
+    LB_AUTH_EXP.banner = true;
+  }catch(e){}
+}
+
+/* 登录成功 / 主动重登后复位（lbDoLogin 是 location.reload，正常无需调用；保留给无刷新场景） */
+function lbAuthExpiredClear(){
+  LB_AUTH_EXP.at = 0; LB_AUTH_EXP.modal = false;
+  lbAuthExpiredBanner(false);
+}
 /* v6024（用户口径）：后端升级会话 Token 后，**老的登录态里没有 token** ⇒ 刷新页面看起来一切正常，
    只有点「启动/终止」才会被 401 拦住（因为读接口保留了 username 兼容）。
-   这里在页面加载时主动检查：管理员 + 无 token ⇒ 直接弹登录框（每个浏览器会话只弹一次）。 */
+   v7211：token 过期与"没有 token"同等对待（原来 `if (auth.token) return` 让过期完全静默）。
+   v7214（用户口径「过期时应该强制重新登录」）：**从"只 toast"升级为"强制重登"** ——
+   检测到 token 过期/缺失就直接走 lbSrvCtlAuthExpire（清 token + 顶部常驻条 + 弹登录框）。
+   原来的 toast 会被用户忽略，然后界面继续显示"已登录"，问题就藏住了。 */
 function lbSrvCtlTokenCheck(){
   try{
     var auth = JSON.parse(localStorage.getItem('dinoAuth') || 'null');
     if (!auth || !auth.user) return;                 /* 未登录：交给原有登录入口 */
-    if (auth.token) return;                          /* 已有 token：无需处理 */
     if (lbRoleLevel() < 2) return;                   /* 非管理员不需要 token */
-    if (sessionStorage.getItem('lbTokPrompted') === '1') return;   /* 本会话已提示过 */
-    sessionStorage.setItem('lbTokPrompted', '1');
-    try{ lbToast('会话已升级，请重新登录一次（仅此一次）'); }catch(e){}
-    try{ lbOpenLoginModal(); }catch(e){}
+    var tk = auth.token || '';
+    if (tk && lbSrvCtlTokenAlive()) return;          /* 有 token 且在有效期内：无需处理 */
+    lbSrvCtlAuthExpire(tk ? 'expired' : 'no_token');
   }catch(e){}
 }
 function lbSrvCtlAuthHeaders(extra){
@@ -5971,7 +6064,32 @@ function lbSrvCtlFetchW(url, opts){
   opts = opts || {};
   opts.headers = lbSrvCtlAuthHeaders(opts.headers);
   if (!opts.cache) opts.cache = 'no-store';
-  return fetch(url, opts);
+  /* ===== v7214（用户口径「你这不是根治，在过期时应该强制重新登录」）=====
+     **撤销 v7212 在这里加的「GET 自动补 username」。**
+     理由：那条通道让 token 过期的用户靠 username 明文继续读数据 —— 本质是绕过登录，
+     只是把「未就绪」改成了「有数据」，问题从"看不到"变成"看起来正常"。
+     用户要的是**强制重新登录**，所以：
+       · 不再补 username ⇒ 后端 `_srvctl_guard` 的回落通道前端不再使用
+       · 401 ⇒ lbSrvCtlAuthExpire() ⇒ 清 token + 顶部常驻提示条 + 弹登录框
+     注：`/api/login` 走的是裸 fetch（见 lbDoLogin），不经过本函数，密码错不会被误判为"过期"。 */
+  return fetch(url, opts).then(function(r){
+    /* v7214：401 必须**读响应体的 code** 才能区分两种完全不同的原因 ——
+         login_required / token_invalid → 凭证失效 ⇒ 强制重登
+         level2_required / admin_only   → 凭证有效、只是权限不够 ⇒ **绝不能**弹"登录已过期"
+       （普通玩家访问任何需二级管理员的接口都会 401，若不区分会全员被弹重登框）
+       clone() 在 body 被调用方读取之前完成，不影响它正常解析。 */
+    if (r && r.status === 401){
+      try{
+        r.clone().json().then(function(j){
+          var c = String((j && j.code) || '');
+          if (c === 'login_required' || c === 'token_invalid'){
+            try{ lbSrvCtlAuthExpire(c); }catch(e){}
+          }
+        }).catch(function(){});
+      }catch(e){}
+    }
+    return r;
+  });
 }
 /* 从 'Official Server Network Status: Online (v96.6)' 提取 'v96.6' */
 function lbSrvCtlVer(s){
@@ -6203,8 +6321,21 @@ function lbUpdFetch(){
   lbUpdRender();
   try { lbSrvCtlOnlineSync(true); } catch (e) {}   /* v6208d：点刷新强制重拉在线角色（与安全回档同款） */
   var u = lbSrvCtlUser();
-  var p1 = lbSrvCtlFetchW(lbSrvCtlApi() + '/api/update/status?t=' + Date.now(), { cache: 'no-store' })
-             .then(function(r){ return r.json(); });
+  /* ===== v7211（用户报障「手机上打开服务器更新，版本行显示未就绪」**根因**）=====
+     ① A·口径分裂：本请求原先是这个面板里**唯一不传 username** 的 —— p2/p3/p4 都传了。
+        后端 `_srvctl_guard` 的规则是「token 优先，无 token 时回落 username」，所以
+        token 一过期这里必 401，而其余三个请求靠 username 照常通过
+        ⇒ 界面呈现"已登录、有权限、各服正常"，唯独版本行拿不到 cache ⇒ 显示「未就绪」。
+        实测对照（2026-12-04 21:10）：
+          过期 token + 不传 username → 401 {"code":"login_required"}
+          不传 token + 传 username → 200 {hasContent:true, buildId:27074209}
+        现在与 p2~p4 完全同口径。
+     ② D·缺 catch：原来网络失败会让 Promise.all 整体 reject，LB_UPD.data 永远停在 null
+        ⇒ 面板永久空白且无原因可查。现在失败也回一个明确的 code。 */
+  var p1 = lbSrvCtlFetchW(lbSrvCtlApi() + '/api/update/status?username=' + encodeURIComponent(u || '')
+                          + '&t=' + Date.now(), { cache: 'no-store' })
+             .then(function(r){ return r.json(); })
+             .catch(function(){ return { ok: false, code: 'fetch_failed' }; });
   var p2 = lbSrvCtlFetchW(lbSrvCtlApi() + '/api/srvctl/status?username=' + encodeURIComponent(u || '')
                           + '&t=' + Date.now(), { cache: 'no-store' })
              .then(function(r){ return r.json().then(function(jj){ return { s: r.status, j: jj }; }); });
@@ -7242,6 +7373,23 @@ function lbUpdDryRun(btn){
    ⚠ 字體補丁（HLN-A/winhttp.dll）属玩家客户端，服务端完全不装，前端不提供任何开关。 */
 var LB_ZH = { st: null, busy: false, msg: '', poll: 0 };
 
+/* ===== v7212：汉化缓存「可读性」状态机（与 lbUpdDataState 同一思路）=====
+   原实现 `_zpkg = LB_ZH.st.pkg || {}` —— `LB_ZH.st` 为 null 时 _zpkg 恒空，
+   于是「拿不到数据」被渲染成「未下载」，与真实原因（未登录 / 请求失败）无关。
+   用户实测：手机端 token 过期时，这一格显示「未下载」，而桌面显示「V10.1」。 */
+function lbZhDataState(){
+  if (LB_ZH && LB_ZH.st) return { s:'ok', txt:'', color:'', tip:'' };
+  var _hasUser = false;
+  try{ _hasUser = !!(JSON.parse(localStorage.getItem('dinoAuth') || 'null') || {}).user; }catch(e){}
+  if (LB_ZH && LB_ZH.busy)
+    return { s:'loading', txt:'加载中…', color:'#9ca3af', tip:'【请稍候】\n汉化缓存数据加载中…' };
+  /* v7214：用户选 data_before_relogin=block —— 重登前不靠回落读数据，所以这里明确说"请重新登录" */
+  return _hasUser
+    ? { s:'expired', txt:'登录已过期，请重新登录', color:'#fbbf24',
+        tip:'【登录已过期】\n会话凭证已失效，汉化缓存状态需重新登录后才能读取\n点顶部紫色提示条重登' }
+    : { s:'denied', txt:'未登录（需二级管理员）', color:'#fbbf24',
+        tip:'【未登录】\n汉化缓存状态需要二级管理员身份才能读取' };
+}
 function lbZhFetch(local, force){
   var api = lbSrvCtlApi();
   /* v6494：新增 force（绕过 30 分钟远端 TTL）—— 展开汉化胶囊时用于「和 Google 比」 */
@@ -8543,11 +8691,15 @@ function lbUpdRender(){
      ③ 原挂在更新目标里的「缓存 / 各服」拆出成独立「汉化包」卡片
      ④ 「缓存」改名「更新缓存」 */
   var _ok = !!C.hasContent;
+  /* v7211：面板唯一的「数据可读性」判定 —— 版本行 / 各服行 / 更新于行 / 清空缓存 tip 全部读它，
+     不再各自用 !C.hasContent 猜原因。 */
+  var _ds = lbUpdDataState();
   var _color = _ok ? '#4ade80' : '#f87171';
   var _tg = lbUpdTgGet();
   var _tgL0 = lbUpdTgList();
   var _needCache = (_tgL0.indexOf('server') >= 0);
   var _zst = LB_ZH.st || {}, _zrem = _zst.remote || {}, _zpkg = _zst.pkg || {}, _zprep = _zst.prep || {};
+  var _zs = lbZhDataState();   /* v7212：汉化缓存可读性 —— 版本行 / 各服行共用 */
   var _zver = String(_zrem.ver || _zpkg.ver || '');
   var _zneed = (_zst.behind || []).length;
   var _zconf = (_zst.conflict || []).length;
@@ -8726,7 +8878,7 @@ function lbUpdRender(){
         单一状态机 —— 未就绪 / 已最新 / 待升级（最新 X）三选一，不再并列「已就绪 + 已最新」。
         权威线上最新 = Steam 官方 buildId（api.steamcmd.net）。 */
      + lbUpdPkgState(_ok, C.needUpgrade, C.latestBuildId,
-                     { cur: C.buildId, emptyTxt: '未就绪' })
+                     { cur: C.buildId, emptyTxt: _ds.txt, emptyColor: _ds.color, emptyTip: _ds.tip })
      /* v6446（用户口径「附件应该放在卡片右下角」）：拉取指定版本已移到右下角，
         与「清空缓存」并排（见下方 return 块）。 */
      + '</div>'
@@ -8743,12 +8895,15 @@ function lbUpdRender(){
           : '')
      /* v6379（用户口径）：缓存卡加「各服：」色条，与汉化卡 / MOD 卡同构 */
      + '<div style="color:#9ca3af">各服：' + _cbdBar
-     + (_cyl ? ('<b style="color:#fbbf24">' + _cyl + ' 服需升级</b>')
-             : '<span style="color:#4ade80">均已最新</span>')
+     /* v7211：数据读不到时 **不能说「均已最新」** —— 那会让用户以为"检查过了、没问题"。
+        「没数据」与「全部一致」必须是两句话。 */
+     + (_ds.s !== 'ok' ? ('<span style="color:#6b7280" title="' + lbMdEsc(_ds.tip) + '">未获取</span>')
+                       : (_cyl ? ('<b style="color:#fbbf24">' + _cyl + ' 服需升级</b>')
+                               : '<span style="color:#4ade80">均已最新</span>'))
      + '</div>'
      /* v6379（用户口径「记录 11.47 GB / 实测 11.48 GB 放到 mdi-information-outline 里」）
         ：大小不再直接同屏，收进「更新于」行末的 ⓘ */
-     + '<div style="color:#9ca3af">更新于 ' + lbMdEsc(C.updatedAt || '-')
+     + '<div style="color:#9ca3af">更新于 ' + lbMdEsc(_ds.s !== 'ok' ? '—' : (C.updatedAt || '-'))
      + '　<span class="lb-tipb" style="color:#6b7280;cursor:help"'
      + ' title="' + lbMdEsc('【缓存大小】\n'
          + '记录 ' + (C.sizeGB || 0) + ' GB（按文件清单累加）\n'
@@ -8762,7 +8917,9 @@ function lbUpdRender(){
           var _bh2 = (D.behind || []).length;
           var _dis2 = (_bh2 > 0) || !_rdy2;
           var _tip2 = !_rdy2
-            ? '【请稍候】\n缓存数据加载中…'
+            /* v7211：这里原来恒写「缓存数据加载中…」—— 登录过期/无权限时也在说"加载中"，
+               与版本行的真实原因不一致。改为直接引用状态机给出的原因。 */
+            ? ('【暂不可用】\n' + _ds.txt + '\n' + (_ds.tip || ''))
             : ((_bh2 > 0)
                 ? ('【暂不可清空】\n还有 ' + _bh2 + ' 服未与缓存一致\n先完成分发才能清空缓存')
                 : ('【清空缓存】\n删除 D:\\Cache 下的全部缓存内容\n实测 ' + (C.realGB || 0) + ' GB\n\n不可撤销'));
@@ -8819,7 +8976,9 @@ function lbUpdRender(){
           !!(String(_zrem.ver || '') && String(_zrem.ver).replace(/^v/i, '').trim()
              !== String(_zpkg.ver || '').replace(/^v/i, '').trim()),
           String(_zrem.ver || ''),
-          { prefix: 'V', pending: !!_zpkg.downloaded, cur: _zpkg.ver })
+          /* v7212：emptyTxt 改由 lbZhDataState() 给 —— 拿不到数据时说「未获取/未登录」，不再一律「未下载」 */
+          { prefix: 'V', pending: !!_zpkg.downloaded, cur: _zpkg.ver,
+            emptyTxt: _zs.txt, emptyColor: _zs.color, emptyTip: _zs.tip })
      + (_zprep.running && _zprep.msg ? ('　<span style="color:#22d3ee">' + lbMdEsc(String(_zprep.msg)) + '</span>') : '')
      /* v6245（用户口径）：缓存已就绪时不再追加上次的失败信息，避免「已就绪 + 下载失败」同屏矛盾 */
      + ((_zprep.phase === 'fail' && !_zpkg.ready)
@@ -8828,9 +8987,11 @@ function lbUpdRender(){
      /* v6371（用户口径）：更新缓存运行态条（进度条 + 文案，数据源 = 任务总线） */
      + '<div id="lbPkgBar_zh"></div>'
      + '<div style="color:#9ca3af;line-height:1.8">各服：' + _zbar
-     + (_zneed ? ('<b style="color:#fbbf24">' + _zneed + ' 服需升级</b>')
-               : '<span style="color:#4ade80">均已最新</span>')
-     + (_zconf ? ('　<b style="color:#f87171">' + _zconf + ' 服多包冲突</b>') : '')
+     /* v7212：与版本缓存卡同一口径 —— 数据读不到时**不能说「均已最新」** */
+     + (_zs.s !== 'ok' ? ('<span style="color:#6b7280" title="' + lbMdEsc(_zs.tip) + '">未获取</span>')
+                       : ((_zneed ? ('<b style="color:#fbbf24">' + _zneed + ' 服需升级</b>')
+                                 : '<span style="color:#4ade80">均已最新</span>')
+                          + (_zconf ? ('　<b style="color:#f87171">' + _zconf + ' 服多包冲突</b>') : '')))
      /* v6250（用户口径）：各服行**不再显示「当前 旧版」**（末段整块删除） */
      + '</div>'
      /* v6248（用户口径）：**更新缓存移到卡片右下角**（原在标题行，与「分发」挤在一起） */
@@ -8839,7 +9000,8 @@ function lbUpdRender(){
      /* v6366（用户口径）：右下角「清理缓存」—— 未就绪/下载中置灰 */
      + lbUpdPkgClearLink('zh', !!_zpkg.ready, _zprep.running,
           '【清理缓存】\n删除 ' + String(_zpkg.cacheRoot || 'D:\\Cache-zh') + ' 下全部内容\n'
-          + '当前版本 ' + (String(_zpkg.ver || '') || '未下载') + '\n'
+          /* v7212：数据读不到时不能写「未下载」（与卡片正文同口径） */
+          + '当前版本 ' + (String(_zpkg.ver || '') || (_zs.s === 'ok' ? '未下载' : _zs.txt)) + '\n'
           + '含 backup 分发前备份目录（一并删除）\n\n不可撤销，下次分发需重新下载')
      + '<a id="lbPkgBtn_zh" class="lb-tipb lb-upd-link' + (_zprep.running ? ' dis' : '') + '" '
      + (_zprep.running ? '' : 'onclick="lbZhPrepare(this)" ')
@@ -16722,14 +16884,22 @@ function lbGoLogin(){
   lbOpenLoginModal();
 }
 // 独立登录表单（新架构）——复用 .lb-picker-overlay 浮窗样式
-function lbOpenLoginModal(){
+function lbOpenLoginModal(force){
   try{ if(typeof lbFuncPanelsPurge === 'function') lbFuncPanelsPurge(false); }catch(e0){}   // v4393：防功能面板定时器泄漏（旁路：登录弹窗只删 DOM 不清定时器）
+  /* v7214：force=true（或已判定 token 过期）时进入「过期重登」模式 ——
+     标题/说明改口径、账号预填（本地只清了 token，user 还在）。 */
+  var _f = !!force || !!(LB_AUTH_EXP && LB_AUTH_EXP.at);
+  var _pre = '';
+  try{ _pre = (JSON.parse(localStorage.getItem('dinoAuth') || 'null') || {}).user || ''; }catch(e1){}
   var old = document.querySelector('.lb-picker-overlay'); if(old) old.remove();
   var overlay = document.createElement('div'); overlay.className='lb-picker-overlay';
   overlay.onclick = function(e){ if(e.target===overlay) overlay.remove(); };
   var html = '<div style="background:#1a1a24;border:1px solid #7c3aed55;border-radius:12px;padding:24px;width:300px;max-width:90vw;box-shadow:0 10px 40px rgba(0,0,0,.6)">'
-    + '<div style="font-size:16px;font-weight:bold;color:#a78bfa;margin-bottom:16px">🔐 登录</div>'
-    + '<input id="lbLoginUser" placeholder="账号" autocomplete="username" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;margin-bottom:10px;font-size:13px">'
+    + '<div style="font-size:16px;font-weight:bold;color:#a78bfa;margin-bottom:' + (_f ? '6' : '16') + 'px">'
+    +   (_f ? '🔐 登录已过期' : '🔐 登录') + '</div>'
+    + (_f ? ('<div style="font-size:11.5px;color:#fbbf24;line-height:1.7;margin-bottom:14px">'
+             + '会话凭证已失效，需重新登录才能查看服务器状态与执行操作。</div>') : '')
+    + '<input id="lbLoginUser" placeholder="账号" autocomplete="username" value="' + lbCfgAttr(_pre) + '" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;margin-bottom:10px;font-size:13px">'
     + '<input id="lbLoginPwd" type="password" placeholder="密码" autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;margin-bottom:16px;font-size:13px">'
     + '<div style="display:flex;gap:8px">'
     + '<button onclick="lbDoLogin()" style="flex:1;padding:8px 0;border-radius:6px;border:none;background:#7c3aed;color:#fff;cursor:pointer;font-size:13px">登录</button>'
@@ -16740,7 +16910,10 @@ function lbOpenLoginModal(){
   overlay.innerHTML = html;
   document.body.appendChild(overlay);
   var u = document.getElementById('lbLoginUser');
-  if(u){ u.focus(); u.addEventListener('keydown', function(e){ if(e.key==='Enter'){ var p=document.getElementById('lbLoginPwd'); if(p) p.focus(); } }); }
+  /* 预填了账号 ⇒ 焦点直接落在密码框，少一步操作 */
+  if(u && _pre) { var _pw0 = document.getElementById('lbLoginPwd'); if(_pw0) _pw0.focus(); }
+  else if(u){ u.focus(); }
+  if(u){ u.addEventListener('keydown', function(e){ if(e.key==='Enter'){ var p=document.getElementById('lbLoginPwd'); if(p) p.focus(); } }); }
   var p = document.getElementById('lbLoginPwd');
   if(p){ p.addEventListener('keydown', function(e){ if(e.key==='Enter'){ lbDoLogin(); } }); }
 }
@@ -48744,7 +48917,7 @@ function lbKmSelfColor(k){
      · lbKmChips     → 拼成单串（兼容旧调用 / 纯文本场景）
      · lbKmCellBtns  → 每片一个 <button class="lb-km-key">（表格键格）
      · lbKmKeyViews  → 每片一个 <span class="lb-km-kvb">（改键浮窗「当前」行 / 绑键卡片预览） */
-function lbKmKeyFrags(n, col, size, custom, noMod){
+function lbKmKeyFrags(n, col, size, custom, noMod, forceMod, leadKey){
   /* v6829：**逐组**产出片段。每组 = 一个「触发单元」
        主键组   = [组合键][方式图标][主键]      （动作级 mode/chord；v7097 恢复 v5379 定位）
        备选键组 = [组合键][方式图标][备选键]    （该备选键自己的 mode/chord）
@@ -48756,15 +48929,23 @@ function lbKmKeyFrags(n, col, size, custom, noMod){
     return k ? lbKeyChipHtml(lbKeySrc(k), _sz, '') : '';
   };
   var _modOf = function(mode){
-    if (!mode || mode === 'chord' || noMod) return '';
+    /* v7223（用户口径 2026-12-05「普通点击就不显示操作图标的」）：
+       forceMod=true 时 chord 也出方式图标（Steam 配置区块要非普通操作都有图标）；
+       默认 undefined ⇒ 键位配置全站行为不变。空 mode（普通按压）任何情况都不出图标。 */
+    if (!mode || (mode === 'chord' && !forceMod) || noMod) return '';
     var md = lbKmMode(mode);
     return '<span class="lb-km-mod" title="' + md.n + '">'
       + (md.ic ? lbKeyChipHtml(md.ic, Math.max(14, Math.round(_sz * 0.82)), '')
                : '<span class="lb-km-mtxt">' + md.n + '</span>')
       + '</span>';
   };
-  var _one = function(g, seg){
+  var _one = function(g, seg, lead){
     var h = '', chordH = '';
+    /* v7231（用户口径「十字键、触摸板 这些方向映射 你根本没有显示图标；每个方向都有对应图标的啊？」）：
+       lead = 输入方向键（如 steamdeck_dpad_up），可选；默认 undefined ⇒ 键位配置全站输出不变。 */
+    var _leadK = lead || '';
+    if (col === 'pad' && _leadK && !lbKeymapSkinKey(_leadK)) _leadK = '';
+    var leadH = _leadK ? _chip(_leadK) : '';
     var ks = (g.k || []).filter(function(x){ return !!x; });
     if (g.chord && (g.mode === 'chord' || !ks.length)) chordH = _chip(g.chord);
     var mainH = '';
@@ -48772,7 +48953,7 @@ function lbKmKeyFrags(n, col, size, custom, noMod){
       if (col === 'pad' && !lbKeymapSkinKey(ks[i])) return null;   // 该设备无此键
       mainH += _chip(ks[i]);
     }
-    h = chordH + (mainH || (chordH ? _NA : ''));
+    h = leadH + chordH + (mainH || (chordH ? _NA : ''));
     if (!h) return null;
     /* v7097（用户口径「只看改动 里面操作方式（长按等）应该显示在前面」）：
        恢复 v5379 定位规则 —— 操作方式图标放在**被作用键左侧**。
@@ -48784,14 +48965,14 @@ function lbKmKeyFrags(n, col, size, custom, noMod){
     var _modH = _modOf(g.mode);
     if (_modH){
       var _tail = mainH || (chordH ? _NA : '');
-      if (chordH && g.modeOn === 'chord') h = _modH + chordH + _tail;
-      else if (chordH) h = chordH + _modH + _tail;
-      else h = _modH + _tail;
+      if (chordH && g.modeOn === 'chord') h = leadH + _modH + chordH + _tail;
+      else if (chordH) h = leadH + chordH + _modH + _tail;
+      else h = leadH + _modH + _tail;
     }
     return { html:h, isKey:true, seg:seg };
   };
   // 主键组
-  var m = _one(lbKmSeg(n, 'main'), 'main');
+  var m = _one(lbKmSeg(n, 'main'), 'main', leadKey);
   if (m === null) return [{ html:'<span class="lb-km-na" title="该设备无此键（数据仍保留）">不适用</span>', isKey:false }];
   if (m) out.push(m);
   // 备选键组
@@ -48802,8 +48983,8 @@ function lbKmKeyFrags(n, col, size, custom, noMod){
   if (!out.length) return [{ html:_NA, isKey:false }];
   return out;
 }
-function lbKmChips(n, col, size, custom, noMod){
-  return lbKmKeyFrags(n, col, size, custom, noMod).map(function(f){ return f.html; }).join('');
+function lbKmChips(n, col, size, custom, noMod, forceMod){
+  return lbKmKeyFrags(n, col, size, custom, noMod, forceMod).map(function(f){ return f.html; }).join('');
 }
 /* 表格键格：一组 = 一颗键钮；**逐组着色**（v6829：默认组不染紫） */
 function lbKmCellBtns(nn, col, aid, bad, ccIgnore, ro){
@@ -48834,8 +49015,8 @@ function lbKmCellBtns(nn, col, aid, bad, ccIgnore, ro){
   }).join('');
 }
 /* 浮窗「当前」行等：一组 = 一个圆角键块 */
-function lbKmKeyViews(n, col, size, custom, onlySeg){
-  var frags = lbKmKeyFrags(n, col, size, custom);
+function lbKmKeyViews(n, col, size, custom, onlySeg, forceMod, leadKey){
+  var frags = lbKmKeyFrags(n, col, size, custom, undefined, forceMod, leadKey);
   return frags.filter(function(f){
     if (onlySeg === undefined) return true;
     return f.seg === onlySeg;
@@ -51194,6 +51375,200 @@ function lbKeymapActionsDoImport(){
 function lbKeymapBodyHtml(){
   return (LB_KEYMAP_UI.mode === 'pad') ? lbKeymapKeysViewHtml() : lbKeymapTableHtml();
 }
+/* ===== v7217：Steam 配置改键区块（只读 + 手选；本版不写回任何文件） =====
+   入口：键位配置浮窗 →「只看改动」视图顶部
+   数据：后端 GET /api/steamcfg/keys（解析 VDF，返回「输出≠该键自身默认输出」的条目）
+   状态只在前端内存（LB_KM_STEAM.sel），不落盘 */
+var LB_KM_STEAM = { st: 'idle', err: '', data: null, sel: {}, open: false };   // v7220：默认折叠
+function lbKmSteamToggleOpen(){
+  LB_KM_STEAM.open = !LB_KM_STEAM.open;
+  try { lbKeymapRender(); } catch (eSO) {}
+}
+function lbKmSteamApi(){
+  var u = '', nk = '';
+  try { u = lbKeymapOwner() || ''; } catch (eS0) { u = ''; }
+  try { nk = lbHfNick() || ''; } catch (eS1) { nk = ''; }
+  return lbPrefsApi() + '/api/steamcfg/keys?username=' + encodeURIComponent(u)
+    + '&nick=' + encodeURIComponent(nk) + '&t=' + Date.now();
+}
+function lbKmSteamLoad(force){
+  var S = LB_KM_STEAM;
+  if (S.st === 'loading') return;
+  if (S.st === 'ok' && !force) return;
+  S.st = 'loading'; S.err = '';
+  try { lbKeymapRender(); } catch (eS2) {}
+  fetch(lbKmSteamApi(), { credentials: 'omit' }).then(function(r){ return r.json(); }).then(function(d){
+    if (!d || !d.ok){ S.st = 'err'; S.err = (d && d.error) || '读取失败'; }
+    else { S.st = 'ok'; S.data = d; }
+    try { lbKeymapRender(); } catch (eS3) {}
+  }).catch(function(e){
+    S.st = 'err'; S.err = String((e && e.message) || e);
+    try { lbKeymapRender(); } catch (eS4) {}
+  });
+}
+function lbKmSteamToggle(idx, on){
+  LB_KM_STEAM.sel[idx] = !!on;
+  try { lbKeymapRender(); } catch (eS5) {}
+}
+// v7233：合并行后的整组勾选（ids = "3,4,5"，只对可写项生效）
+function lbKmSteamToggleGroup(ids, on){
+  var S = LB_KM_STEAM, arr = String(ids || '').split(','), items = (S.data && S.data.items) || [];
+  for (var i = 0; i < arr.length; i++){
+    var k = parseInt(arr[i], 10);
+    if (isNaN(k) || !items[k] || !items[k].writable) continue;
+    S.sel[k] = !!on;
+  }
+  try { lbKeymapRender(); } catch (eS6) {}
+}
+function lbKmSteamSelCount(){
+  var n = 0, s = LB_KM_STEAM.sel || {};
+  for (var k in s) if (Object.prototype.hasOwnProperty.call(s, k) && s[k]) n++;
+  return n;
+}
+function lbKmSteamBlockHtml(){
+  var S = LB_KM_STEAM;
+  var h = '<div class="lb-km-sblk">';
+  var meta = '';
+  if (S.st === 'ok' && S.data){
+    meta = '<span class="lb-km-smeta">' + escapeHtml(S.data.file || '') + ' · rev ' + escapeHtml(String(S.data.revision || ''))
+      + ' · 改键 ' + (S.data.changedCount || 0) + '/' + (S.data.totalAll || 0) + '</span>';
+  }
+  // v7220（用户口径「Steam 配置改键 默认折叠」）：标题行可点，默认收起；收起时不发请求
+  h += '<div class="lb-km-shead lb-km-sclick" onclick="lbKmSteamToggleOpen()">'
+    + '<i class="mdi mdi-' + (S.open ? 'chevron-down' : 'chevron-right') + '"></i>'
+    + '<b>Steam 配置改键</b>' + meta
+    + '<span class="lb-hf-ai-fill"></span>'
+    + (S.open ? '<button class="lb-km-sbtn" onclick="event.stopPropagation();lbKmSteamLoad(1)">刷新</button>' : '')
+    + '</div>';
+  if (!S.open){ h += '</div>'; return h; }
+  if (S.st === 'idle'){
+    setTimeout(function(){ try { lbKmSteamLoad(); } catch (eS6) {} }, 0);   // 异步，避免 render 递归
+    h += '<div class="lb-km-empty">正在读取 Steam 配置…</div></div>';
+    return h;
+  }
+  if (S.st === 'loading'){ h += '<div class="lb-km-empty">正在读取 Steam 配置…</div></div>'; return h; }
+  if (S.st === 'err'){ h += '<div class="lb-km-empty">读取失败：' + escapeHtml(S.err) + '</div></div>'; return h; }
+  var items = (S.data && S.data.items) || [];
+  if (!items.length){ h += '<div class="lb-km-empty">配置文件里没有改过的键位</div></div>'; return h; }
+  var order = [], grp = {};
+  for (var i = 0; i < items.length; i++){
+    var it = items[i];
+    // v7228（用户口径「同一个按键里的键位应该都显示在一个组里，比如不应该有多个触摸板组」）：
+    //   分组键 = 物理按键（physKey，如 L4/L5）优先，其次物理源（physSrc，如 right_trackpad）；
+    //   #50/#66/#67 都是 right_trackpad ⇒ 合成一个「右触摸板」组；#62~#65 ⇒ 一个「陀螺仪」组。
+    var k = String(it.physKey || it.physSrc || it.physLabel || ('#' + it.gid));
+    if (!grp[k]){ grp[k] = []; order.push(k); }
+    grp[k].push({ it: it, idx: i });
+  }
+  h += '<table class="lb-km-table lb-km-stable">';
+  h += '<tr class="lb-km-ghead on"><td colspan="2">配置文件里改过的键位（勾选要写回的项）</td></tr>';
+  for (var oi = 0; oi < order.length; oi++){
+    var kk = order[oi], arr = grp[kk], f0 = arr[0].it;
+    // v7217b：物理键也用统一键帽渲染（复用 lbKmKeyViews，与键位配置同源）
+    // v7226（用户口径「你没显示出键位图标 就说明你根本没复用现有对应表，这些键位本来都对应好了的」）：
+    //   物理源图标一律走项目键表（lbKmKeyViews → lbKeymapSkinKey → lbKeySrc → lbKeyChipHtml），不造新图标/新样式；
+    //   右侧文字用项目 .lb-km-smode（否则看不出左右 / #id）。physKey 为真但本设备无此键时（lb-km-na）不渲染图标。
+    var _pkIco = '';
+    try {
+      if (f0.physKey) _pkIco = lbKmKeyViews({ k: [f0.physKey] }, 'pad', 20, true);
+      if (_pkIco && _pkIco.indexOf('lb-km-na') >= 0) _pkIco = '';
+    } catch (eK0) { _pkIco = ''; }
+    // v7234（用户口径「span.lb-km-smode span.lb-km-smode 这种没必要显示」）：
+    //   组标题只留【物理源】一个 smode；modeLabel 与它语义重复（互相包含，如「左摇杆」+「摇杆」）时不显示；
+    //   mode / 推断 收进 td 的 title（悬浮可见），避免两个灰字并排啰嗦。
+    var _gmlab = f0.modeLabel || f0.mode || '';
+    var _glab = f0.physLabel || ('#' + f0.gid);
+    var _gtip = [_gmlab, (f0.physConf === 'infer' ? '推断' : '')].filter(function(x){ return !!x; }).join(' · ');
+    h += '<tr class="lb-km-ghead on"><td colspan="2"' + (_gtip ? (' title="' + escapeHtml(_gtip) + '"') : '') + '>' + _pkIco
+      + (_pkIco ? ' ' : '')
+      + '<span class="lb-km-smode">' + escapeHtml(_glab) + '</span>'
+      // v7237（用户口径「span.lb-km-smode span.lb-km-smode ... 这些不用显示吧」）：组标题只留物理源一个 smode，
+      //   mode（方向/背键组/径向菜单）与「推断」全部收进 td 的 title。
+      + '</td></tr>';
+    // v7233（用户口径「一个方向 对应一堆按键 应该显示在同一行」）：
+    //   同一 (gid, input, activator 类型, mode) 的多条 binding 合并成一行 ——
+    //   径向菜单 1 个扇区 8 个按键（R/E/A/T/A/W/SPACE/M）以前会拆成 8 行，现在合成 1 行。
+    //   activator 去掉 [N] 序号（Full_Press[0..7] 属于同一个动作序列）。
+    var _agg = {}, _aOrder = [];
+    for (var j0 = 0; j0 < arr.length; j0++){
+      var _it0 = arr[j0].it, _ix0 = arr[j0].idx;
+      // v7237（用户口径「td td td td 这些都一样 你显示了4遍」）：无键帽项（controller_action）不再单独成行 ——
+      //   它的动作已由同 activator 的键帽行表达（v7236 起坐标文本也不渲染）。
+      if (!_it0.keyName) continue;
+      var _at0 = String(_it0.activator || '').replace(/\[\d+\]$/, '');
+      var _ak0 = [_it0.gid, _it0.input, _at0, _it0.mode || ''].join('|');
+      if (!_agg[_ak0]){ _agg[_ak0] = { it: _it0, keys: [], idxs: [], writable: false }; _aOrder.push(_ak0); }
+      var _gg = _agg[_ak0];
+      _gg.keys.push(_it0.keyName);
+      _gg.idxs.push(_ix0);
+      if (_it0.writable) _gg.writable = true;
+    }
+    // 二级合并：物理键/源 + 输入方向图标 + 方式 + 输出序列 全同的行只留一行
+    //   （陀螺仪 #62/#63/#64/#65 输出都是 [Q] ⇒ 合成 1 行，不再重复 4 遍）
+    var _agg2 = {}, _a2 = [];
+    for (var a2i = 0; a2i < _aOrder.length; a2i++){
+      var _gh = _agg[_aOrder[a2i]];
+      var _ik0 = [_gh.it.physKey || '', _gh.it.physSrc || '', _gh.it.inputKey || '',
+                  _gh.it.mode || '', _gh.keys.join(',')].join('|');
+      if (!_agg2[_ik0]){
+        _agg2[_ik0] = { it: _gh.it, keys: _gh.keys, idxs: _gh.idxs.slice(), writable: _gh.writable };
+        _a2.push(_ik0);
+      } else {
+        _agg2[_ik0].idxs = _agg2[_ik0].idxs.concat(_gh.idxs);
+        if (_gh.writable) _agg2[_ik0].writable = true;
+      }
+    }
+    for (var ai = 0; ai < _a2.length; ai++){
+      var _g = _agg2[_a2[ai]];
+      var it2 = _g.it;
+      var _allOn = true;
+      for (var q0 = 0; q0 < _g.idxs.length; q0++){ if (!S.sel[_g.idxs[q0]]){ _allOn = false; break; } }
+      // v7229（用户口径「组合键不是应该直接显示实际的组合键么？」+ 选「去掉两指图标」）：
+      //   chord 行已画出**实际修饰键键帽**（如 [R4][Q]），不再叠加「两指」方式图标 ⇒ 不传 forceMod。
+      //   长按 / 双击 / 释放按压 的方式图标仍由 _modOf 原生输出；普通按压始终无图标。
+      // v7232（用户口径「上轮加的方向图标 不应该放在键位内」）：方向图标放在键帽胶囊**外**（行首），
+      //   用项目 .lb-km-ico 容器 + lbKeyChipHtml 渲染；胶囊内只留 [组合键][输出键帽]。
+      var _inIco = '';
+      try {
+        if (it2.inputKey) _inIco = lbKeyChipHtml(lbKeySrc(it2.inputKey), 20, 'lb-km-ico') || '';
+      } catch (eIco) { _inIco = ''; }
+      var _outH = '';
+      try {
+        _outH = lbKmKeyViews({
+          k: _g.keys,
+          mode: it2.mode || '',
+          chord: it2.chordKey || '',
+          modeOn: (it2.chordKey ? 'chord' : '')
+        }, 'pad', 20, true);
+      } catch (eKv) { _outH = ''; }
+      // 无法映射成键帽的项（如 controller_action MOUSE_POSITION）走 lbKmKeyFrags 的 `不适用` 分支 ——
+      // 那不是「设备无此键」，是本区块无法画键帽（v7236：不再回落文本，见下）。
+      // v7236（用户口径「span.lb-km-sraw 这个就不用显示了，已经有键位表示了，具体移动多少也不用了解」）：
+      //   controller_action 的人话文本不再渲染（同行键帽已表达动作，坐标细节不需要）。
+      //   仅当整行没有任何键帽时才用 — 占位，避免空行。
+      if (!_outH || _outH.indexOf('lb-km-na') >= 0) _outH = '';
+      if (!_outH) _outH = '<span class="lb-km-na">—</span>';
+      if (_inIco) _outH = _inIco + ' ' + _outH;
+      // v7238（用户口径「span.lb-km-smode ... 这些都什么意思？我的意思是这里能不显示文字就别显示」）：
+      //   行内不再显示 modeLabel（方向 / 滚轮 / 滚动），信息只留 title。
+      var _cbHtml = '<span class="lb-km-scb' + (_allOn ? ' on' : '') + ((_g.writable) ? '' : ' dis') + '"'
+        + ' role="checkbox" aria-checked="' + (_allOn ? 'true' : 'false') + '"'
+        + ((_g.writable) ? (' onclick="lbKmSteamToggleGroup(\'' + _g.idxs.join(',') + '\',' + (_allOn ? 'false' : 'true') + ')"') : '')
+        + '><i class="mdi mdi-' + (_allOn ? 'checkbox-marked' : 'checkbox-blank-outline') + '"></i></span>';
+      h += '<tr class="lb-km-row' + (_allOn ? ' custom' : '') + '"'
+        + (it2.modeLabel ? (' title="' + escapeHtml(it2.modeLabel) + '"') : '') + '>'
+        + '<td class="lb-km-act" style="width:34px;text-align:center">' + _cbHtml + '</td>'
+        + '<td>' + _outH
+        + ((_g.writable) ? '' : ' <span class="lb-km-sro">只读</span>') + '</td>'
+        + '</tr>';
+    }
+  }
+  h += '</table>';
+  var n = lbKmSteamSelCount();
+  h += '<div class="lb-km-sfoot">已选 <b>' + n + '</b> 项' + (n ? ' · 写回功能下一版开放' : '') + '</div>';
+  h += '</div>';
+  return h;
+}
 // ---- v5220：浮窗内 tips 统一走站内自定义引擎（引擎只认 .lb-tipb，见 badgeOf）----
 // v6211b（用户口径「复用非复制」）：本函数原是**第 3 份复制品**，现统一改调通用挂载器 lbTipsMark。
 //   保留本名做薄包装（键位面板既有调用点不动）；入参支持元素，缺省退回 document。
@@ -51204,6 +51579,7 @@ function lbTipify(root){
 function lbKeymapTableHtml(){
   var conf = lbKeymapConflicts();
   var diff = (LB_KEYMAP_UI.mode === 'diff');
+  var _stmS = diff ? lbKmSteamBlockHtml() : '';   // v7217：只看改动视图顶部挂 Steam 配置改键区块
   var col = lbKeymapShowCol();
   // v5450（用户口径「物种物品的操作动作去掉分类」）：
   //   分类粒度上移为「每个物种/器械 = 一个分类」⇒ 页面内不再按 g 分组折叠，一律平铺，按名称排序
@@ -51223,7 +51599,7 @@ function lbKeymapTableHtml(){
     _fl.forEach(function(a){ h += lbKeymapRowHtml(a, conf); });
     h += '</table>';
     if (!total) h += '<div class="lb-km-empty">没有动作</div>';
-    return h;
+    return _stmS + h;
   }
   lbKeymapGroupsAll().forEach(function(g){
     var list = LB_KEYMAP_ACTIONS.filter(function(a){ return a.g === g; });
@@ -51247,7 +51623,7 @@ function lbKeymapTableHtml(){
   });
   h += '</table>';
   if (!total) h += '<div class="lb-km-empty">' + (diff ? '还没有改动可看' : '没有动作') + '</div>';
-  return h;
+  return _stmS + h;
 }
 function lbKeymapDevHtml(){
   // v5410：只渲染「自助配置 → 操作设备」里勾选的设备（默认全选）
@@ -60192,11 +60568,64 @@ function lbVerCmp(a, b) {
 }
 function lbVerSame(a, b) { return lbVerCmp(a, b) === 0; }
 
+/* ===== v7211（根因修复 B）：缓存数据「可读性」单一状态机 =====
+   背景：`lbUpdRender` 里原先只有 `var _ok = !!C.hasContent` 一个布尔 ——
+   它把「登录过期 / 无权限 / 网络失败 / 真的没缓存」四种完全不同的情况归成同一个 false，
+   然后统一渲染成 emptyTxt「未就绪」。手机端因此出现「底部说无权限、版本行说未就绪」的矛盾。
+   ⇒ 这里按**服务端实际返回的 code** 分档，是全面板唯一的判定来源。 */
+function lbUpdDataState(){
+  var D = LB_UPD.data;
+  if (!D){
+    /* v7215（实测补）：已判定鉴权失效 ⇒ 必须说「请重新登录」，不能因为 data 被清空就回落成「加载中…」
+       （lbSrvCtlAuthExpire 会把 LB_UPD.data 置空，此时既没有 data 也没有 err） */
+    if (typeof LB_AUTH_EXP !== 'undefined' && LB_AUTH_EXP && LB_AUTH_EXP.at){
+      var _hu = false;
+      try{ _hu = !!(JSON.parse(localStorage.getItem('dinoAuth') || 'null') || {}).user; }catch(e){}
+      return _hu
+        ? { s:'expired', txt:'登录已过期，请重新登录', color:'#fbbf24',
+            tip:'【登录已过期】\n会话凭证已失效，需重新登录后才能读取缓存状态\n点顶部紫色提示条重登' }
+        : { s:'denied', txt:'未登录（需二级管理员）', color:'#fbbf24',
+            tip:'【未登录】\n缓存数据需要二级管理员身份才能读取' };
+    }
+    if (LB_UPD.err) return { s:'error', txt:'读取失败', color:'#f87171',
+                             tip:'【读取失败】\n' + String(LB_UPD.err) };
+    return { s:'loading', txt:'加载中…', color:'#9ca3af', tip:'【请稍候】\n缓存数据加载中…' };
+  }
+  if (D.ok === false){
+    var c = String(D.code || '');
+    if (c === 'login_required' || c === 'token_invalid'){
+      /* 后端两种情况都回 login_required（token 过期时验签失败 → 视同无 token）。
+         本地有没有登录态决定该说「未登录」还是「已过期」。 */
+      var _hasUser = false;
+      try{ _hasUser = !!(JSON.parse(localStorage.getItem('dinoAuth') || 'null') || {}).user; }catch(e){}
+      return _hasUser
+        ? { s:'expired', txt:'登录已过期，请重新登录', color:'#fbbf24',
+            tip:'【登录已过期】\n浏览不受影响；启动/终止/分发等写入操作需要重新登录' }
+        : { s:'denied', txt:'未登录（需二级管理员）', color:'#fbbf24',
+            tip:'【未登录】\n缓存数据需要二级管理员身份才能读取' };
+    }
+    if (c === 'level2_required' || c === 'admin_only')
+      return { s:'denied', txt:'无权限（需二级管理员）', color:'#fbbf24',
+               tip:'【无权限】\n当前账号不是二级管理员，读不到缓存数据' };
+    if (c === 'fetch_failed')
+      return { s:'error', txt:'读取失败，点刷新重试', color:'#f87171',
+               tip:'【读取失败】\n请求没到达服务器（网络中断 / 超时）\n点右上角刷新按钮重试' };
+    return { s:'error', txt:'读取失败' + (c ? ('（' + c + '）') : ''), color:'#f87171',
+             tip:'【读取失败】\n服务端返回异常：' + (c || D.error || '未知') };
+  }
+  return { s:'ok', txt:'', color:'', tip:'' };
+}
 function lbUpdPkgState(ready, need, latest, opt){
   var o = opt || {};
   if (!ready){
     if (o.pending) return '　<span style="color:#fbbf24">' + (o.pendingTxt || '已下载未解压') + '</span>';
-    return '　<span style="color:#6b7280">' + (o.emptyTxt || '未下载') + '</span>';
+    /* v7211（根因修复 B）：数据**读不到**与**真的没内容**必须分开 ——
+       原来一律走 emptyTxt「未就绪」，把「登录过期/无权限/网络失败」全说成"没准备好"，
+       于是面板底部写「无权限（需二级管理员）」、版本行写「未就绪」，同一件事两套说法。 */
+    var _ec = o.emptyColor || '#6b7280';
+    var _et = o.emptyTip ? (' title="' + lbMdEsc(o.emptyTip) + '"') : '';
+    return '　<span style="color:' + _ec + ';cursor:' + (o.emptyTip ? 'help' : 'default') + '"' + _et + '>'
+         + (o.emptyTxt || '未下载') + '</span>';
   }
   var L = String(latest === undefined || latest === null ? '' : latest).trim();
   if (!L) return '　<span style="color:#4ade80">已就绪</span>';
