@@ -4520,6 +4520,47 @@ code,kbd,samp{font-family:inherit}
 .lb-km-scb.dis:hover{background:none;color:#4b5563}
 /* v7217b：Steam 区块补充（activator 中文 + 未识别键原文） */
 .lb-km-sraw{font-size:11px;color:#c9c9d6}   /* v7231（用户口径「td 为什么要用红色？」）：去红，与正文同色 */
+/* v7257（用户口径「要标识出 哪些配置改键里已经和界面里是一致的」）：
+   已一致 = 绿（手柄列已经就是这套组合键）；待写回 = 紫（提示要动它）；chip 已一致加绿描边 + 对勾 */
+.lb-km-sok{font-size:10px;color:#4ade80;margin-left:6px;white-space:nowrap}
+.lb-km-sok .mdi{font-size:12px;vertical-align:-1px;margin-right:2px}
+.lb-km-swb{font-size:10px;color:#a78bfa;margin-left:6px;white-space:nowrap}
+.lb-km-swb .mdi{font-size:12px;vertical-align:-1px;margin-right:2px}
+.lb-km-sfok{border-color:rgba(74,222,128,.55)!important;color:#a7f3c0!important}
+.lb-km-sfok:hover{background:rgba(74,222,128,.16)!important}
+/* v7259：登录框「自动登录」勾选行（密码只存浏览器密码管理器，本项目不落库） */
+.lb-login-auto{display:flex;align-items:center;gap:7px;font-size:11.5px;color:#8b8b9a;
+  margin:0 0 14px;cursor:pointer;user-select:none;line-height:1.4}
+.lb-login-auto input{width:13px;height:13px;margin:0;flex:0 0 auto;accent-color:#7c3aed;cursor:pointer}
+.lb-login-auto:hover{color:#c4b5fd}
+/* v7260（用户口径「span.lb-km-scb / span.lb-km-swb 合并成同一个控件」+「这些要右对齐」）：
+   行尾唯一控件 = 勾选框 + 一致性状态；已全部一致 → 绿「已一致」不可点，
+   其余 → 可点勾选框（图标示勾选态）+ 短状态文字（待写回 / N/M 已一致） */
+.lb-km-sone-td{width:1%;white-space:nowrap;text-align:right;vertical-align:middle;padding-right:2px}
+.lb-km-sone{display:inline-flex;align-items:center;gap:4px;font-size:10px;line-height:1;
+  padding:4px 7px;border-radius:6px;white-space:nowrap;user-select:none;
+  transition:color .12s,background .12s}
+.lb-km-sone .mdi{font-size:14px;line-height:1}
+.lb-km-sone.ok{color:#4ade80;cursor:default}
+.lb-km-sone.cb{color:#a78bfa;cursor:pointer}
+.lb-km-sone.cb:hover{background:rgba(167,139,250,.16);color:#c4b5fd}
+.lb-km-sone.cb.on{color:#c4b5fd;background:rgba(167,139,250,.18)}
+.lb-km-sone.cb.dis{opacity:.35;cursor:not-allowed;color:#4b5563;background:none}
+/* v7262（用户口径「这些我都不知道哪些键一致啊？」+「快捷轮盘那种 无需显示对应的功能」）：
+   ① 行内功能名按一致性着色（已一致 = 绿 + 小勾）
+   ② 「N/M 已一致」可展开明细行；tips 也带完整清单
+   ③ 快捷轮盘（径向菜单）= 快捷输入，不对应功能 ⇒ 灰标签、不可勾选 */
+.lb-km-sfn-ok{color:#4ade80}
+.lb-km-sfn-ok .mdi{font-size:11px;vertical-align:-1px;margin-right:2px}
+.lb-km-sone.qk{color:#7c7c8a;cursor:default}
+.lb-km-sone.exp{padding:4px;color:#6b6b78;cursor:pointer}
+.lb-km-sone.exp:hover{color:#c4b5fd;background:rgba(167,139,250,.16)}
+.lb-km-exprow td{background:rgba(167,139,250,.05);padding:6px 10px 8px;font-size:11px;line-height:1.75;color:#b9b9cc}
+.lb-km-exp-line{margin:1px 0}
+.lb-km-exp-tag{display:inline-block;min-width:72px;margin-right:8px;font-size:10px}
+.lb-km-exp-tag.ok{color:#4ade80}
+.lb-km-exp-tag.no{color:#a78bfa}
+.lb-km-exp-tag .mdi{font-size:11px;vertical-align:-1px;margin-right:2px}
 .lb-km-stable .lb-km-kvb{margin-right:2px}
 /* v7220：Steam 区块默认折叠（标题行可点）+ 行内 input 方向标签 */
 .lb-km-sclick{cursor:pointer;user-select:none}

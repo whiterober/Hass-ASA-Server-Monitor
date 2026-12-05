@@ -23292,10 +23292,18 @@ _STEAM2PANEL = {
     'dpad_west': ('xbox_dpad_left', 'DPAD \u2190', 'auto'),
     'left_bumper': ('xbox_lb', 'LB', 'auto'),
     'right_bumper': ('xbox_rb', 'RB', 'auto'),
-    'button_back_left': ('xbox_elite_paddle_top_left', 'L4', 'infer'),
-    'button_back_left_upper': ('xbox_elite_paddle_bottom_left', 'L5', 'infer'),
-    'button_back_right': ('xbox_elite_paddle_top_right', 'R4', 'infer'),
-    'button_back_right_upper': ('xbox_elite_paddle_bottom_right', 'R5', 'infer'),
+    # v7247（用户口径「L4、5；R4、5 你是不是读反了？找到读反的根因」）根因：
+    #   Steam 的背键命名规则是「无后缀 = 下方(Lower)，`_upper` = 上方(Upper)」，
+    #   不是「无后缀 = 主键 = 上排」。证据链：
+    #     ① Valve 官方 basicui_neptune.vdf：button_back_left -> game_action Default RearLeftLower
+    #        button_back_left_upper -> game_action Default RearLeftUpper（右侧同构 Lower/Upper）
+    #     ② Valve 官方 SDL3：L4 = LEFT_PADDLE1（上排）、L5 = LEFT_PADDLE2（下排）
+    #     ③ 项目语义表：elite_paddle_top_left -> L4、elite_paddle_bottom_left -> L5
+    #   ⇒ button_back_left(下)=L5 / button_back_left_upper(上)=L4 / right 同构
+    'button_back_left': ('xbox_elite_paddle_bottom_left', 'L5', 'infer'),
+    'button_back_left_upper': ('xbox_elite_paddle_top_left', 'L4', 'infer'),
+    'button_back_right': ('xbox_elite_paddle_bottom_right', 'R5', 'infer'),
+    'button_back_right_upper': ('xbox_elite_paddle_top_right', 'R4', 'infer'),
     'button_escape': ('xbox_button_options', 'OPTIONS', 'infer'),
     'button_menu': ('xbox_button_view', 'VIEW', 'infer'),
 }
@@ -23454,6 +23462,30 @@ def _steam_input_key(src, input_name):
     if not src or not input_name:
         return ''
     return (_STEAM_INPUT_KEY.get(str(src)) or {}).get(str(input_name)) or ''
+
+
+
+# v7250（写回前置）：Steam 输入方向图标名 -> **面板 pad 键池**里的等价键名。
+#   面板 pad 键池是 Xbox 布局（29 键），触摸板方向 / 陀螺仪在面板里没有对应键
+#   ⇒ 这些项写回时无法表达，返回空由前端标记跳过。
+_STEAM_ICON2PANEL = {
+    'steamdeck_dpad_up': 'xbox_dpad_up',
+    'steamdeck_dpad_down': 'xbox_dpad_down',
+    'steamdeck_dpad_left': 'xbox_dpad_left',
+    'steamdeck_dpad_right': 'xbox_dpad_right',
+}
+
+
+def _steam_panel_key(input_key, src=''):
+    u"""输入方向图标名 -> 面板 pad 键名（不可表达返回 ''）
+
+    ⚠ 必须**物理源就是十字键**才映射。触摸板 / 陀螺仪配成 dpad 模式时
+    输入名同样是 dpad_north/south/...，但面板键池里没有触摸板方向键 ——
+    硬映射成 xbox_dpad_up 会把「右触摸板」写成「十字键上」，触发源完全变了。
+    """
+    if str(src or '') != 'dpad':
+        return u''
+    return _STEAM_ICON2PANEL.get(str(input_key or ''), u'')
 
 
 def _steam_action_text(typ, arg, raw):
@@ -23640,9 +23672,10 @@ def _steam_split_binding(val):
 
 
 def _steam_parse_file(path):
-    u"""-> {meta, groups[{id,mode,settings,inputs[{input,activators[{activator,bindings[]}]}]}]}"""
+    u"""-> {meta, groups[...], preset, text}"""
     with open(path, 'r', encoding='utf-8', errors='replace') as f:
-        root = (_steam_kv_parse(f.read()) or {}).get('controller_mappings') or {}
+        f_text = f.read()
+    root = (_steam_kv_parse(f_text) or {}).get('controller_mappings') or {}
     meta = {
         'version': root.get('version'), 'revision': root.get('revision'),
         'title': root.get('title'), 'description': root.get('description'),
@@ -23683,9 +23716,11 @@ def _steam_parse_file(path):
     _preset = root.get('preset') or {}
     if not isinstance(_preset, dict):
         _preset = {}
+    # v7243：带出原始文本（供「vdfSrc」切片，不重新读文件）
     return {'meta': meta, 'groups': groups,
             'preset': {'id': _preset.get('id'), 'name': _preset.get('name'),
-                       'group_source_bindings': _preset.get('group_source_bindings') or {}}}
+                       'group_source_bindings': _preset.get('group_source_bindings') or {}},
+            'text': f_text}
 
 
 def _steam_source_map(preset):
@@ -23709,13 +23744,134 @@ def _steam_source_map(preset):
     return out
 
 
-def _steam_is_identity(inp, arg):
-    u"""该条 binding 是否「未改键」（输出就是该物理键自身应有的输出）"""
+
+# ===== v7243：VDF 原文块索引（为每条改键提供「vdfSrc」源码片段）=====
+_RE_VDF_KEY = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
+_RE_VDF_KV = re.compile(r'^"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"$')
+
+
+def _steam_index_blocks(text):
+    u"""逐行扫描 VDF，返回所有「键 + {}」块的行范围与直属 id。
+       只依赖花括号层级，不依赖缩进（Tab/空格均可）。"""
+    lines = text.splitlines()
+    stack, blocks, pending, pending_line = [], [], None, -1
+    for i, raw in enumerate(lines):
+        s = raw.strip()
+        if not s or s.startswith('//'):
+            continue
+        if s == '{':
+            # v7243：块起点取「键名行」而不是「{ 行」，否则片段会丢掉 `"chord"` 这行
+            _st = pending_line if (pending is not None and pending_line >= 0) else i
+            stack.append({'key': pending, 'start': _st, 'end': i, 'id': None})
+            pending = None
+            pending_line = -1
+            continue
+        if s == '}':
+            if stack:
+                b = stack.pop()
+                b['end'] = i
+                blocks.append(b)
+            continue
+        m = _RE_VDF_KV.match(s)
+        if m:
+            if m.group(1) == 'id' and stack:
+                stack[-1]['id'] = m.group(2)
+            continue
+        m = _RE_VDF_KEY.match(s)
+        if m:
+            pending = m.group(1)
+            pending_line = i
+    return blocks
+
+
+def _steam_activator_slices(text):
+    u"""-> ({(gid, input, activator, idx): (startLine, endLine)}, lines)
+       idx 与 _steam_parse_file 的 `name[i]` 序号一致（同名 activator 按文件顺序）"""
+    lines = text.splitlines()
+    blocks = _steam_index_blocks(text)
+    out = {}
+    for g in blocks:
+        if g.get('key') != 'group':
+            continue
+        gid = str(g.get('id') or '')
+        inner = [b for b in blocks if g['start'] < b['start'] and b['end'] < g['end']]
+        for ab in inner:
+            if ab.get('key') != 'activators':
+                continue
+            parent = None
+            for b in inner:
+                if b['start'] < ab['start'] and b['end'] > ab['end'] and b.get('key') != 'inputs':
+                    if parent is None or b['start'] > parent['start']:
+                        parent = b
+            if not parent:
+                continue
+            iname = str(parent.get('key') or '')
+            counter = {}
+            for act in inner:
+                if not (ab['start'] < act['start'] and act['end'] < ab['end']):
+                    continue
+                an = str(act.get('key') or '')
+                if an in ('disabled_activators',):
+                    continue
+                idx = counter.get(an, 0)
+                counter[an] = idx + 1
+                out[(gid, iname, an, idx)] = (act['start'], act['end'])
+    return out, lines
+
+
+# v7243：Tab -> 不中断空格，保证 tips（HTML）里缩进不被折叠
+_VDF_INDENT = u'\u00A0\u00A0'
+
+
+def _steam_vdf_src(slices, lines, gid, iname, label):
+    u"""取该 activator 的原文片段（含 bindings + settings）"""
+    m = re.match(r'^(.*?)(?:\[(\d+)\])?$', str(label or ''))
+    if not m:
+        return ''
+    an = m.group(1)
+    idx = int(m.group(2) or 0)
+    sl = slices.get((str(gid), str(iname), an, idx))
+    if not sl:
+        return ''
+    seg = lines[sl[0]:sl[1] + 1]
+    # v7243：去掉公共前导 Tab（原文 5 层缩进，tips 宽度有限），保留相对层级
+    _mind = None
+    for x in seg:
+        if not x.strip():
+            continue
+        _n = len(x) - len(x.lstrip('\t'))
+        if _mind is None or _n < _mind:
+            _mind = _n
+    if _mind:
+        seg = [x[_mind:] if len(x) >= _mind else x.lstrip('\t') for x in seg]
+    return u'\n'.join(x.replace(u'\t', _VDF_INDENT) for x in seg)
+
+
+def _steam_is_identity(inp, arg, src=''):
+    u"""该条 binding 是否「未改键」（输出就是该物理键自身应有的输出）。
+
+       v7244（用户口径「但是 触摸板 并不是默认配成十字键的啊？你的判定默认逻辑有问题，
+                检查是否还有其他同类判定问题」）根因：
+         _STEAM_IDENTITY / _STEAM_CLICK 里的「默认输出」是**按输入名**写的，但同一输入名
+         在不同 source 下默认行为完全不同 ——
+           · source=dpad 的 dpad_north   默认才是 DPAD_UP
+           · source=left_trackpad 的 dpad_north 默认不是方向键（触摸板默认是鼠标）
+         ⇒ 左触摸板「配成十字键模式」是**用户改动**，不能判成恒等。
+         现加 source 约束，两类判据都只在物理 source 下成立。"""
     a = str(arg or '').strip().upper()
+    s = str(src or '')
     if inp == 'click':
+        # click 的 JOYSTICK_* / TRIGGER_* 只在摇杆 / 扳机 source 下才是默认
+        if s and s not in ('joystick', 'right_joystick', 'left_trigger', 'right_trigger', 'trigger'):
+            return False
         return a in _STEAM_CLICK
     want = _STEAM_IDENTITY.get(inp)
-    return bool(want) and a == want
+    if not want or a != want:
+        return False
+    # dpad_* 的 DPAD_* 输出只在物理十字键（source=dpad）下才是默认
+    if inp.startswith('dpad_') and s and s != 'dpad':
+        return False
+    return True
 
 
 
@@ -23728,8 +23884,10 @@ def _steam_dpad_is_touchpad(g):
          物理十字键组（如模板 #1）settings 为空。"""
     # v7233（用户口径「径向菜单 我证实了 是属于十字键的；其他那些才是触摸板的」）：
     #   touch_menu_button_* 不再作为触摸板判据 —— #54（径向菜单）属十字键。
+    # v7244（用户口径「触摸板 并不是默认配成十字键的啊」）：`requires_click` 也不是触摸板特征 ——
+    #   #9(dpad) / #56/#57/#63(gyro) 都带它。真正的触摸板指纹只有 deadzone / layout / edge_binding_*。
     st = g.get('settings') or {}
-    return bool(('requires_click' in st) or st.get('deadzone') or st.get('layout')
+    return bool(st.get('deadzone') or st.get('layout')
                 or st.get('edge_binding_radius') or st.get('edge_binding_invert'))
 
 
@@ -23863,6 +24021,8 @@ def _steam_changed_keys(root=None, appid=None):
     parsed = _steam_parse_file(active['path'])
     # v7225：物理源改读 preset.group_source_bindings（事实源），不再靠 settings 猜
     _srcmap = _steam_source_map(parsed.get('preset'))
+    # v7243：activator 原文切片索引（每行独立 tips 用）
+    _slices, _slines = _steam_activator_slices(parsed.get('text') or '')
     items, total, ident_n = [], 0, 0
     for g in parsed['groups']:
         _gsrc = _srcmap.get(str(g.get('id'))) or {}
@@ -23894,7 +24054,8 @@ def _steam_changed_keys(root=None, appid=None):
                     _ck, _cl = _steam_chord_from_mask(av.get('settings'))
                 for b in av['bindings']:
                     total += 1
-                    is_id = _steam_is_identity(iv['input'], b['arg']) and av['activator'] == 'Full_Press'
+                    is_id = (_steam_is_identity(iv['input'], b['arg'], _gsrc.get('src'))
+                             and av['activator'] == 'Full_Press')
                     if is_id:
                         ident_n += 1
                         continue
@@ -23909,7 +24070,12 @@ def _steam_changed_keys(root=None, appid=None):
                         'chordLabel': _cl,
                         'physSrc': (_gsrc.get('src') or ''),
                         'inputKey': _steam_input_key((_gsrc.get('src') or ''), iv['input']),
+                        'inputPanelKey': _steam_panel_key(
+                            _steam_input_key((_gsrc.get('src') or ''), iv['input']),
+                            (_gsrc.get('src') or '')),
                         'outputText': _steam_action_text(b['type'], b['arg'], b['raw']),
+                        'vdfSrc': _steam_vdf_src(_slices, _slines, g.get('id'),
+                                                 iv['input'], av['activator']),
                         'output': b['raw'], 'type': b['type'], 'arg': b['arg'],
                         'keyName': _steam_key_name(b['type'], b['arg']),
                         'writable': b['type'] in ('key_press', 'xinput_button',

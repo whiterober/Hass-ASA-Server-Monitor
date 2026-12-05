@@ -16883,6 +16883,53 @@ function lbShowLoginPrompt(){
 function lbGoLogin(){
   lbOpenLoginModal();
 }
+// ===== v7259：记住密码 / 自动登录（用户口径「因为token要求重新登录，应该要自动填好账户名和记住密码」）=====
+//   用户选定：level=fill_and_auto（自动填入 + 默认开一个「自动登录」开关）、
+//            store=form_native（**密码不落本项目任何存储**，一律交给浏览器密码管理器）。
+//   两条硬约束：
+//     ① 登录框必须是**真 <form>** + 标准 autocomplete —— 浏览器密码管理器只认 form 结构；
+//        原来纯 div + JS 提交，保存/自动填充都不会触发（密码框永远空白）。
+//     ② AJAX 登录浏览器不会弹「保存密码」⇒ 登录成功要主动 navigator.credentials.store()，
+//        下次 token 过期才能 silent 取回，形成闭环。
+var LB_LOGIN_AUTOTRIED = false;   // 同一页面生命周期只自动试一次，避免静默死循环
+function lbLoginAutoOn(){
+  try{ var v = localStorage.getItem('lb_login_auto'); return (v === null || v === '') ? true : (v === '1'); }catch(e){ return true; }
+}
+function lbLoginAutoSet(on){
+  try{ localStorage.setItem('lb_login_auto', on ? '1' : '0'); }catch(e){}
+}
+function lbLoginSubmit(ev){
+  try{ ev.preventDefault(); }catch(e){}
+  try{ lbDoLogin(); }catch(e2){}
+  return false;
+}
+function lbLoginCredOk(){
+  return !!(window.PasswordCredential && navigator.credentials && navigator.credentials.get);
+}
+// 打开登录框后调用：静默取浏览器已保存凭据 → 拿到就直接登录（token 过期时用户完全无感）
+function lbLoginAutoTry(){
+  if (LB_LOGIN_AUTOTRIED) return;
+  if (!lbLoginAutoOn()) return;
+  if (!lbLoginCredOk()) return;          // 浏览器不支持 ⇒ 退化为「表单自动填充 + 手点登录」
+  var u = document.getElementById('lbLoginUser');
+  var p = document.getElementById('lbLoginPwd');
+  if (!u || !p) return;
+  if (p.value) return;                   // 已有值（浏览器已填充）就不抢
+  LB_LOGIN_AUTOTRIED = true;
+  var pr = null;
+  try{ pr = navigator.credentials.get({ password: true, mediation: 'silent' }); }catch(e0){ return; }
+  if (!pr || !pr.then) return;
+  pr.then(function(cred){
+    if (!cred || !cred.password) return;
+    try{
+      if (cred.id) u.value = String(cred.id);
+      p.value = String(cred.password);
+      var msg = document.getElementById('lbLoginMsg');
+      if (msg) msg.textContent = '正在用浏览器保存的密码自动登录…';
+      lbDoLogin();
+    }catch(e1){}
+  }).catch(function(){ /* 没存过凭据 / 被策略拦 ⇒ 静默失败，手输或点登录即可 */ });
+}
 // 独立登录表单（新架构）——复用 .lb-picker-overlay 浮窗样式
 function lbOpenLoginModal(force){
   try{ if(typeof lbFuncPanelsPurge === 'function') lbFuncPanelsPurge(false); }catch(e0){}   // v4393：防功能面板定时器泄漏（旁路：登录弹窗只删 DOM 不清定时器）
@@ -16891,6 +16938,7 @@ function lbOpenLoginModal(force){
   var _f = !!force || !!(LB_AUTH_EXP && LB_AUTH_EXP.at);
   var _pre = '';
   try{ _pre = (JSON.parse(localStorage.getItem('dinoAuth') || 'null') || {}).user || ''; }catch(e1){}
+  var _auto = lbLoginAutoOn();   // v7259：自动登录开关当前状态（只存开关偏好，不存密码）
   var old = document.querySelector('.lb-picker-overlay'); if(old) old.remove();
   var overlay = document.createElement('div'); overlay.className='lb-picker-overlay';
   overlay.onclick = function(e){ if(e.target===overlay) overlay.remove(); };
@@ -16899,13 +16947,21 @@ function lbOpenLoginModal(force){
     +   (_f ? '🔐 登录已过期' : '🔐 登录') + '</div>'
     + (_f ? ('<div style="font-size:11.5px;color:#fbbf24;line-height:1.7;margin-bottom:14px">'
              + '会话凭证已失效，需重新登录才能查看服务器状态与执行操作。</div>') : '')
-    + '<input id="lbLoginUser" placeholder="账号" autocomplete="username" value="' + lbCfgAttr(_pre) + '" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;margin-bottom:10px;font-size:13px">'
-    + '<input id="lbLoginPwd" type="password" placeholder="密码" autocomplete="current-password" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;margin-bottom:16px;font-size:13px">'
+    // v7259：改成**真正的 <form>** + 标准 autocomplete —— 浏览器密码管理器只认 form 结构，
+    //   纯 div + JS 提交不会触发「保存密码 / 自动填充」（这正是密码框一直空白的根因）。
+    //   密码**不落本项目存储**（store=form_native），交给浏览器密码管理器保管。
+    + '<form id="lbLoginForm" autocomplete="on" onsubmit="return lbLoginSubmit(event)">'
+    + '<input id="lbLoginUser" name="username" autocomplete="username" placeholder="账号" value="' + lbCfgAttr(_pre) + '" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;margin-bottom:10px;font-size:13px">'
+    + '<input id="lbLoginPwd" name="password" type="password" autocomplete="current-password" placeholder="密码" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #333;background:#12121a;color:#ddd;margin-bottom:12px;font-size:13px">'
+    + '<label class="lb-login-auto" title="登录框打开时，用浏览器已保存的密码自动登录（密码只存在浏览器里）">'
+    +   '<input type="checkbox" id="lbLoginAuto"' + (_auto ? ' checked' : '') + ' onchange="lbLoginAutoSet(this.checked)">'
+    +   '<span>自动登录（用浏览器已保存的密码）</span></label>'
     + '<div style="display:flex;gap:8px">'
-    + '<button onclick="lbDoLogin()" style="flex:1;padding:8px 0;border-radius:6px;border:none;background:#7c3aed;color:#fff;cursor:pointer;font-size:13px">登录</button>'
-    + '<button onclick="this.closest(\'.lb-picker-overlay\').remove()" style="padding:8px 16px;border-radius:6px;border:1px solid #333;background:transparent;color:#888;cursor:pointer;font-size:13px">取消</button>'
+    + '<button type="submit" id="lbLoginBtn" style="flex:1;padding:8px 0;border-radius:6px;border:none;background:#7c3aed;color:#fff;cursor:pointer;font-size:13px">登录</button>'
+    + '<button type="button" onclick="this.closest(\'.lb-picker-overlay\').remove()" style="padding:8px 16px;border-radius:6px;border:1px solid #333;background:transparent;color:#888;cursor:pointer;font-size:13px">取消</button>'
     + '</div>'
     + '<div id="lbLoginMsg" style="margin-top:10px;font-size:12px;color:#f87171;min-height:14px"></div>'
+    + '</form>'
     + '</div>';
   overlay.innerHTML = html;
   document.body.appendChild(overlay);
@@ -16913,9 +16969,9 @@ function lbOpenLoginModal(force){
   /* 预填了账号 ⇒ 焦点直接落在密码框，少一步操作 */
   if(u && _pre) { var _pw0 = document.getElementById('lbLoginPwd'); if(_pw0) _pw0.focus(); }
   else if(u){ u.focus(); }
-  if(u){ u.addEventListener('keydown', function(e){ if(e.key==='Enter'){ var p=document.getElementById('lbLoginPwd'); if(p) p.focus(); } }); }
-  var p = document.getElementById('lbLoginPwd');
-  if(p){ p.addEventListener('keydown', function(e){ if(e.key==='Enter'){ lbDoLogin(); } }); }
+  /* v7259：Enter 提交交给 form 原生（onsubmit → lbLoginSubmit），不再手写 keydown。
+     打开即尝试静默取浏览器已存凭据 ⇒ 拿到就直接登录（token 过期无感）。 */
+  try{ lbLoginAutoTry(); }catch(e2){}
 }
 // 提交独立登录
 function lbDoLogin(){
@@ -16927,8 +16983,8 @@ function lbDoLogin(){
   var password = (p.value||'').trim();
   if(!username || !password){ msg.textContent='请输入账号和密码'; return; }
   var btn = null;
-  var btns = document.querySelectorAll('.lb-picker-overlay button');
-  for(var i=0;i<btns.length;i++){ if(String(btns[i].getAttribute('onclick')||'').indexOf('lbDoLogin')>=0){ btn=btns[i]; break; } }
+  // v7259：改成 <form> 后按钮就是 type=submit 的 #lbLoginBtn，不再靠 onclick 文本反查
+  btn = document.getElementById('lbLoginBtn');
   if(btn){ btn.disabled=true; btn.textContent='登录中…'; }
   // v1109：登录优先 + 自动重试 —— 页面同时在跑 30 个数据下载 + 600 张图预取（同一域名 data.*），
   //   登录 POST 会排在它们后面而超时（用户报「一直登录中」）。登录期间让出网络（见 LB._loginBusy 闸门），失败自动重试 2 次。
@@ -16953,6 +17009,14 @@ function lbDoLogin(){
     }).then(function(r){ return r.json().then(function(j){ _clr(); return j; }); }).then(function(j){
       if(j && j.ok){
         try{ localStorage.setItem('dinoAuth', JSON.stringify({ user: username, nick: j.nick, role: (j && j.role) ? j.role : undefined, token: (j && j.token) ? j.token : undefined, at: Date.now() })); }catch(e){}
+        /* v7259（store=form_native）：AJAX 登录浏览器**不会**弹「保存密码」⇒ 主动存进浏览器密码管理器，
+           下次 token 过期才能被 lbLoginAutoTry 的 silent get 取回（自动登录闭环）。
+           ⚠ 密码只交给浏览器，**不写本项目任何存储**（localStorage / sessionStorage / prefs 都不写）。 */
+        try{
+          if (lbLoginCredOk() && navigator.credentials.store && window.PasswordCredential){
+            navigator.credentials.store(new window.PasswordCredential({ id: username, password: password, name: username }));
+          }
+        }catch(eSt){}
         _setBusy(false);
         location.reload();
       } else {
@@ -51379,7 +51443,7 @@ function lbKeymapBodyHtml(){
    入口：键位配置浮窗 →「只看改动」视图顶部
    数据：后端 GET /api/steamcfg/keys（解析 VDF，返回「输出≠该键自身默认输出」的条目）
    状态只在前端内存（LB_KM_STEAM.sel），不落盘 */
-var LB_KM_STEAM = { st: 'idle', err: '', data: null, sel: {}, open: false };   // v7220：默认折叠
+var LB_KM_STEAM = { st: 'idle', err: '', data: null, sel: {}, open: false, wb: false, wbSel: {}, _wbRows: [], exp: {} };   // v7220：默认折叠；v7250：wb = 写回面板；v7262：exp = 展开了明细的行
 function lbKmSteamToggleOpen(){
   LB_KM_STEAM.open = !LB_KM_STEAM.open;
   try { lbKeymapRender(); } catch (eSO) {}
@@ -51425,6 +51489,347 @@ function lbKmSteamSelCount(){
   for (var k in s) if (Object.prototype.hasOwnProperty.call(s, k) && s[k]) n++;
   return n;
 }
+// v7246（用户口径「配置改键 不是对应手柄类型的么？为啥我切到 xbox，还是显示了配置改键？
+//        我们本地不是只有 steam 手柄的 vdf 么？」）：
+//   VDF 是「某一款手柄硬件」的整份配置，只在对应设备页显示。
+//   controller_type → 设备 id（本项目 LB_KEYMAP_DEVICE 的 id）。
+//   本地目前只有 controller_triton（Steam Controller 2 代）⇒ 归 'steam'。
+function lbKmSteamCtrlDev(ct){
+  var s = String(ct || '').toLowerCase();
+  if (!s) return '';
+  if (/index|knuckles/.test(s)) return 'valveindex';
+  if (/frame/.test(s)) return 'steamframe';
+  if (/triton|neptune|steamcontroller|gordon|deck/.test(s)) return 'steam';
+  return '';
+}
+function lbKmSteamDevOk(){
+  var dev = 'steam';
+  try { dev = String((window.LB_KEYMAP || {}).device || 'steam'); } catch (e0) { dev = 'steam'; }
+  var data = (window.LB_KM_STEAM && LB_KM_STEAM.data) || null;
+  var want = lbKmSteamCtrlDev(data && data.controllerType);
+  // 未加载到 controllerType 时按「本机只有 Steam 配置」兜底
+  if (!want) return dev === 'steam';
+  return dev === want;
+}
+// v7248（用户口径「实现之前 先实现配置改件里面 显示对应的功能」）：
+//   在 Steam 改键每一行显示该输出键**对应的游戏动作名**（写回要靠它建立映射关系）。
+//   索引 = { 键名 -> [动作中文名...] }，键名覆盖 主键 / 组合键 / 备选键（pad 列 + kbm 列）。
+//   未命中 → 不显示（保持"能不显示文字就别显示"的既有口径）。
+// v7256（用户口径「* 应该改过键了 在键鼠里应该能找到」）：
+//   同一个物理键（小键盘 *）在项目里有两种命名 —— Steam/ARK 侧写 `keyboard_asterisk`，
+//   项目字体/动作表侧写 `keyboard_numpad_multiply`。实测动作表只有后者（wh_land1 口哨"让飞行生物降落"），
+//   前者查不到 ⇒ 那行被判「无对应功能」。这里建双向别名，索引时同时登记。
+var _LB_KM_STEAM_KEY_ALIAS = {
+  'keyboard_asterisk': 'keyboard_numpad_multiply',
+  'keyboard_numpad_multiply': 'keyboard_asterisk'
+};
+function lbKmSteamActIndex(){
+  var idx = {};
+  // v7248：项目的绑定值有两形态 —— k 多为数组，但 alt[n].k 可能是**字符串**
+  //   （实测 `transfer` 动作 alt[0].k = 'steamdeck_trackpad_r'）。
+  //   直接 `(x||[]).forEach` 对字符串会抛 TypeError，被外层 catch 吞掉后**整个循环中断**
+  //   （曾导致 126 个动作只建出 6 个键）。
+  var toArr = function(x){
+    if (Array.isArray(x)) return x;
+    return (x === undefined || x === null || x === '') ? [] : [x];
+  };
+  var addOne = function(kk, it){
+    if (!idx[kk]) idx[kk] = [];
+    for (var i = 0; i < idx[kk].length; i++) if (idx[kk][i].id === it.id) return;
+    idx[kk].push(it);
+  };
+  var add = function(k, it){
+    k = String(k || '');
+    if (!k) return;
+    addOne(k, it);
+    if (_LB_KM_STEAM_KEY_ALIAS[k]) addOne(_LB_KM_STEAM_KEY_ALIAS[k], it);
+  };
+  var collect = function(n, it){
+    if (!n) return;
+    toArr(n.k).forEach(function(x){ add(x, it); });
+    if (n.chord) add(n.chord, it);
+    toArr(n.alt).forEach(function(o){
+      if (!o) return;
+      toArr(o.k).forEach(function(x){ add(x, it); });
+      if (o.chord) add(o.chord, it);
+    });
+  };
+  var acts = LB_KEYMAP_ACTIONS || [];
+  for (var i = 0; i < acts.length; i++){
+    var a = acts[i], e = null;
+    try { e = lbKeymapEff(a.id); } catch (e0) { continue; }
+    if (!e) continue;
+    var it = { id: a.id, nm: a.zhPad || a.zh || a.id };
+    collect(e.kbmN, it);
+    collect(e.padN, it);
+  }
+  return idx;
+}
+// ===== v7250：写回（把勾选的 Steam 手柄组合填进「键位配置」对应功能的手柄列）=====
+//   用户口径：写回 = 填进界面，不是写 VDF；一个输出键对应多个功能时逐个选。
+// v7256（用户口径「触摸板边缘 直接当成 普通点击 写回即可」+「滚轮也当成整块触摸板点击」）：
+//   Steam 的 `input=edge`（触摸板边缘）/ `scroll_wheel_list_N`（触摸板滚轮）在键池里没有对应字形，
+//   但它们**物理上都是按下整块触摸板** ⇒ 回落成「整块触摸板」（`steamdeck_trackpad_l/r`，无方向的那个）。
+//   后端给这类行的 physKey 是组级兜底 `steam_trackpad_L/R`（Steam 1 代命名），换到 Deck 命名即可。
+var _LB_KM_STEAM_PK_ALIAS = {
+  'steam_trackpad_L': 'steamdeck_trackpad_l',
+  'steam_trackpad_R': 'steamdeck_trackpad_r',
+  'steam_trackpad_l': 'steamdeck_trackpad_l',
+  'steam_trackpad_r': 'steamdeck_trackpad_r'
+};
+function lbKmSteamPanelKey(it){
+  if (!it) return '';
+  var pool = LB_KM_STEAM._wbPool;
+  if (!pool) { try { pool = lbKmSteamPadPool(); } catch (e) { pool = {}; } }
+  // 顺序口径：inputKey（输入方向的实物键，触摸板方向就靠它）
+  //          → physKey（物理键 / 物理源）→ inputPanelKey（后端给的 Xbox 键，兜底）
+  var cands = [it.inputKey, it.physKey, it.inputPanelKey];
+  for (var i = 0; i < cands.length; i++){
+    var c = String(cands[i] || '');
+    if (!c) continue;
+    var tries = [c];
+    if (_LB_KM_STEAM_PK_ALIAS[c]) tries.push(_LB_KM_STEAM_PK_ALIAS[c]);
+    for (var t = 0; t < tries.length; t++){
+      var raw = tries[t], st = raw;
+      try { st = lbKmStoreKey(raw) || raw; } catch (e1) { st = raw; }
+      if (pool[st]) return st;
+    }
+  }
+  return '';
+}
+function lbKmSteamPadPool(){
+  var out = {};
+  // v7254（用户口径「触摸板四方向、陀螺仪 全都有啊」）根因：
+  //   原来从 126 个动作的**现有绑定**反推键池 ⇒ 拿到的全是 Xbox 布局键（动作默认绑定就用 Xbox 名），
+  //   于是触摸板 / 陀螺仪被判成「面板无此键」。
+  //   正确口径 = **当前手柄设备的键池** `lbKeymapDevKeys(dev)`（实测 Steam 111 个字形 → 归一后 91 个存储键，
+  //   含 steamdeck_trackpad_l/r_up|down|left|right、_all（全向）、steamdeck_gyro）。
+  //   归一用项目既有 lbKmStoreKey（去 _outline + 设备键→Xbox 基准键），与写入层同一口径。
+  try {
+    (lbKeymapDevKeys(lbKmPadDevId()) || []).forEach(function(k){
+      if (!k) return;
+      var st = k;
+      try { st = lbKmStoreKey(k) || k; } catch (e) { st = k; }
+      out[st] = 1;
+    });
+  } catch (e0) {}
+  return out;
+}
+function lbKmSteamWbToggle(){
+  var S = LB_KM_STEAM;
+  S.wb = !S.wb;
+  if (S.wb) S.wbSel = {};
+  try { lbKeymapRender(); } catch (e) {}
+}
+function lbKmSteamWbPick(ai, actId){
+  var S = LB_KM_STEAM;
+  if (!S.wbSel) S.wbSel = {};
+  S.wbSel[ai] = String(actId || '');
+  try { lbKeymapRender(); } catch (e) {}
+}
+function lbKmSteamWbClose(){
+  LB_KM_STEAM.wb = false;
+  LB_KM_STEAM.wbSel = {};
+  try { lbKeymapRender(); } catch (e) {}
+}
+// v7257：默认选中的功能 —— 优先「还没一致」的（已一致的选了等于没变化），全一致则取第一个
+function lbKmSteamWbDefault(r){
+  if (!r || !r.fns || !r.fns.length) return '';
+  for (var i = 0; i < r.fns.length; i++) if (!r.fns[i].ok) return r.fns[i].id;
+  return r.fns[0].id;
+}
+function lbKmSteamWbHtml(){
+  var S = LB_KM_STEAM, rows = S._wbRows || [], sel = S.wbSel || {};
+  // ⚠ pkOk 必须一起过滤：否则「面板无此键」的行会显示在预演里，但确认时又被跳过（UI 与行为不一致）
+  var picked = rows.filter(function(r){ return r.allOn && r.pkOk && r.fns.length; });
+  var skipNoKey = 0, skipNoFn = 0;
+  rows.forEach(function(r){
+    if (!r.allOn) return;
+    if (!r.pkOk) skipNoKey++;
+    else if (!r.quick && !r.fns.length) skipNoFn++;   // v7262：快捷轮盘行不算「无对应功能」
+  });
+  if (!picked.length){
+    return '<div class="lb-km-sfoot" style="color:#f87171">'
+      + '没有可写回的项（面板无法表达 ' + skipNoKey + ' 行 · 无对应功能 ' + skipNoFn + ' 行）'
+      + ' <button class="lb-km-sbtn" onclick="lbKmSteamWbClose()">关闭</button></div>';
+  }
+  var chipK = function(k){
+    if (!k) return '';
+    // 写回目标是**当前手柄设备**（Steam 块只在 steam 设备下渲染），所以要走 skin 映射，
+    //   把 Xbox 键名（xbox_elite_paddle_top_right）显示成 Steam 的 controller_button_r4。
+    var sk = k;
+    try { sk = lbKeymapSkinKey(k) || k; } catch (e) { sk = k; }
+    try { return lbKeyChipHtml(sk, 20, '') || ''; } catch (e) { return ''; }
+  };
+  var h = '<div style="margin:8px 10px 12px;border:1px solid rgba(167,139,250,.35);border-radius:10px;overflow:hidden;background:rgba(167,139,250,.05)">';
+  // v7257：v7257 一致行数汇总（用户口径「标识出哪些配置改键里已经和界面里是一致的」）
+  var _allSame = 0;
+  picked.forEach(function(r){ if (r.matchN >= r.fns.length) _allSame++; });
+  h += '<div class="lb-km-shead" style="cursor:default;background:rgba(167,139,250,.12)">'
+     + '<i class="mdi mdi-arrow-down-bold-box" style="color:#a78bfa"></i><b>写回预演</b>'
+     + '<span class="lb-km-smeta">勾选 ' + picked.length + ' 行可写回'
+     + (_allSame ? (' · 其中 <b style="color:#4ade80">' + _allSame + '</b> 行已全部一致') : '')
+     + (skipNoKey ? (' · 跳过 ' + skipNoKey + ' 行（面板无此键）') : '')
+     + (skipNoFn ? (' · 跳过 ' + skipNoFn + ' 行（无对应功能）') : '') + '</span></div>';
+  h += '<table class="lb-km-table lb-km-stable"><tbody>';
+  h += '<tr class="lb-km-ghead on"><td style="width:1%;white-space:nowrap">手柄组合 → 输出键</td>'
+     + '<td>写回哪个功能（同一功能被多行写回 ⇒ 首行作主键，其余自动变备选键）</td></tr>';
+  for (var i = 0; i < picked.length; i++){
+    var r = picked[i];
+    var srcK = r.inputKey || r.physKey;
+    // v7261（用户口径「span.lb-km-kvb.cus 这类不需要着色；背映射键位才要保留着色」）：
+    //   手柄输入（左）= 中性灰，只有「被映射到的输出键」（右）保留 .cus 紫底 —— 紫色专门表示"这是映射结果"。
+    var handHtml = '<span class="lb-km-kvb">' + chipK(r.chord) + chipK(srcK) + '</span>';
+    var outHtml = '<span class="lb-km-kvb cus">';
+    for (var k2 = 0; k2 < r.keys.length && k2 < 6; k2++) outHtml += chipK(r.keys[k2]);
+    if (r.keys.length > 6) outHtml += '<span class="lb-km-sraw">+' + (r.keys.length - 6) + '</span>';
+    outHtml += '</span>';
+    var cur = sel[r.ai];
+    if (!cur) cur = lbKmSteamWbDefault(r);
+    var chips = '';
+    for (var f2 = 0; f2 < r.fns.length; f2++){
+      var f = r.fns[f2], on = (cur === f.id);
+      // 已一致的功能：绿色描边 + 对勾，一眼看出「这条不用再写」
+      chips += '<button class="lb-km-sbtn' + (f.ok ? ' lb-km-sfok' : '') + '" style="margin:0 4px 0 0;vertical-align:middle'
+        + (on ? ';background:rgba(167,139,250,.28);border-color:#a78bfa;color:#e8e8f2' : '')
+        + '" title="' + lbAttr(f.ok ? '手柄列已经是这套组合键' : '手柄列还不是这套组合键') + '"'
+        + ' onclick="lbKmSteamWbPick(' + r.ai + ',\'' + lbAttr(f.id) + '\')">'
+        + (f.ok ? '<i class="mdi mdi-check" style="font-size:12px;margin-right:2px"></i>' : '')
+        + escapeHtml(f.nm) + '</button>';
+    }
+    var rowTag = '';
+    if (r.matchN >= r.fns.length) rowTag = '<div style="margin-top:4px"><span class="lb-km-sok"><i class="mdi mdi-check-circle"></i>已全部一致</span></div>';
+    else if (r.matchN > 0) rowTag = '<div style="margin-top:4px"><span class="lb-km-swb">' + r.matchN + '/' + r.fns.length + ' 已一致</span></div>';
+    h += '<tr class="lb-km-row">'
+      + '<td style="width:1%;white-space:nowrap;vertical-align:middle">' + handHtml
+      + ' <i class="mdi mdi-arrow-right" style="font-size:13px;color:#4a4a5e;vertical-align:middle;margin:0 5px"></i> '
+      + outHtml + '</td>'
+      + '<td style="vertical-align:middle">' + chips + rowTag + '</td>'
+      + '</tr>';
+  }
+  h += '</tbody></table>';
+  h += '<div class="lb-km-sfoot">'
+     + '<button class="lb-km-sbtn" onclick="lbKmSteamWbApply()">确认写回</button> '
+     + '<button class="lb-km-sbtn" onclick="lbKmSteamWbClose()">取消</button>'
+     + '</div></div>';
+  return h;
+}
+function lbKmSteamWbApply(){
+  var S = LB_KM_STEAM, rows = S._wbRows || [], sel = S.wbSel || {};
+  var prof = null;
+  try { prof = lbKeymapProf(); } catch (e0) { prof = null; }
+  if (!prof || !prof.map){ try { if (typeof lbToast === 'function') lbToast('读取键位配置失败'); } catch (e1) {} return; }
+  // 现有占用表（键 -> 动作 id 列表），用于写回后提示「同一手柄键被多个动作占用」
+  var used = {};
+  try {
+    (LB_KEYMAP_ACTIONS || []).forEach(function(a){
+      var e = null;
+      try { e = lbKeymapEff(a.id); } catch (eI) { return; }
+      if (!e || !e.padN) return;
+      var nn = null;
+      try { nn = lbKmN(e.padN); } catch (eN) { return; }
+      (nn.k || []).forEach(function(k){ if (k){ if (!used[k]) used[k] = []; used[k].push(a.id); } });
+      if (nn.chord){ if (!used[nn.chord]) used[nn.chord] = []; used[nn.chord].push(a.id); }
+    });
+  } catch (eU) {}
+  // ── 先归集：**同一功能被多行写回**是合法的（多个键都能触发同一动作）——
+  //   第一行作主键，其余作备选键 alt，绝不互相覆盖（用户口径「一个方向对应一堆按键」的反面同理）。
+  var byAct = {}, order = [], skipped = 0, wbIdx = [];
+  for (var i = 0; i < rows.length; i++){
+    var r = rows[i];
+    if (!r.allOn || !r.pkOk || !r.fns.length) continue;
+    var actId = sel[r.ai];
+    if (!actId) actId = lbKmSteamWbDefault(r);
+    if (!actId){ skipped++; continue; }
+    if (!byAct[actId]){ byAct[actId] = []; order.push(actId); }
+    var dup = false;
+    for (var d = 0; d < byAct[actId].length; d++){
+      if (byAct[actId][d].pk === r.pk && byAct[actId][d].chord === (r.chord || '')){ dup = true; break; }
+    }
+    if (!dup) byAct[actId].push({ pk: r.pk, chord: r.chord || '' });
+    wbIdx.push(r.ai);
+  }
+  var done = 0, clash = 0, altN = 0;
+  for (var oi = 0; oi < order.length; oi++){
+    var aid = order[oi], arr = byAct[aid];
+    var main = arr[0], alts = [];
+    for (var a3 = 1; a3 < arr.length; a3++){
+      alts.push({ k: arr[a3].pk, mode: (arr[a3].chord ? 'chord' : ''), chord: arr[a3].chord });
+      altN++;
+    }
+    try {
+      var hit = (used[main.pk] || []).filter(function(x){ return x !== aid; });
+      if (hit.length) clash++;
+      // 走项目既有写入口（自动区分共享层 / 设备独立层 + 存储键归一），不自己拼 map[id].pad
+      _lbKmRawSet(aid, 'pad', {
+        k: [main.pk], mode: (main.chord ? 'chord' : ''), chord: main.chord, alt: alts
+      });
+      done++;
+    } catch (e2) { skipped++; }
+  }
+  // 已写回的行取消勾选，方便看清还剩哪些
+  for (var w = 0; w < wbIdx.length; w++){
+    var rr = null;
+    for (var q = 0; q < rows.length; q++) if (rows[q].ai === wbIdx[w]) { rr = rows[q]; break; }
+    if (!rr) continue;
+    for (var q2 = 0; q2 < rr.idxs.length; q2++) S.sel[rr.idxs[q2]] = false;
+  }
+  S.wb = false; S.wbSel = {};
+  try { lbKeymapSave(); } catch (e3) {}
+  try { lbKeymapRender(); } catch (e4) {}
+  try {
+    if (typeof lbToast === 'function'){
+      lbToast('已写回 ' + done + ' 个功能' + (altN ? (' · ' + altN + ' 个作备选键') : '')
+        + (skipped ? (' · 未选功能 ' + skipped + ' 行') : '') + (clash ? (' · ' + clash + ' 处键位重复') : ''));
+    }
+  } catch (e5) {}
+}
+// v7258（用户口径「你是指应该是模拟视图里实体键的图标」）根因：
+//   组标题拿的是 `physKey` 原值，而它是**子操作名**（steamdeck_stick_l_press = 按下符号、
+//   steamdeck_dpad_all = 全向符号、steamdeck_trackpad_r_all = 全向触摸板），
+//   画出来的是「按下 / 全向」的指示符号，不是按键实物。
+//   模拟视图早就踩过同一个坑（v7092「摇杆和触摸板实体键图标明显不对，纠正过好多次」），
+//   解法同源：**取实体键本体** —— 用项目权威表 LB_KM_FAM（按长度降序）找最精确的键位族根，
+//   拼回设备前缀（steamdeck_ + dpad / stick_l / trackpad_r），并校验字体里确有该字形。
+//   例：steamdeck_stick_l_press → steamdeck_stick_l；steamdeck_dpad_all → steamdeck_dpad。
+function lbKmSteamPhysIconKey(k){
+  var s = String(k || '');
+  if (!s) return s;
+  var ph = null;
+  try { ph = lbKmPhysOf(s); } catch (e0) { ph = null; }
+  if (!ph) return s;
+  var fb = s, bb = s;
+  try { fb = lbKmBase(s); } catch (e1) { fb = s; }          // 保留设备前缀：steamdeck_dpad_all
+  try { bb = lbKmSemBase(s); } catch (e2) { bb = fb; }      // 去设备前缀：dpad_all
+  var cut = fb.length - bb.length;
+  if (cut <= 0) return s;
+  var low = String(bb || '').toLowerCase();
+  for (var i = 0; i < LB_KM_FAM.length; i++){
+    var f = LB_KM_FAM[i].f;
+    if (low === f || low.indexOf(f + '_') === 0){
+      var cand = fb.slice(0, cut) + f;
+      if (window.LB_KEYFONT && LB_KEYFONT[cand]) return cand;
+      break;
+    }
+  }
+  return s;
+}
+// v7262（用户口径「快捷轮盘那种 无需显示对应的功能，因为语义不是用于功能，而是用于快捷输入」）：
+//   径向菜单 / 快捷轮盘（快捷轮盘）的输出是**打字用的字母键**（R/E/A/T/W/SPACE…），
+//   语义是快捷输入而不是游戏功能 ⇒ 不能拿去匹配动作表（否则会误报「待写回 / 已一致」）。
+//   指纹：input 以 `touch_menu_button_` 开头，或 modeLabel === '径向菜单'（实测本机 34 条）。
+function lbKmSteamQuick(it){
+  if (!it) return false;
+  if (/^touch_menu_button_/i.test(String(it.input || ''))) return true;
+  if (String(it.modeLabel || '') === '径向菜单') return true;
+  return false;
+}
+function lbKmSteamToggleExp(ai){
+  var S = LB_KM_STEAM;
+  if (!S.exp) S.exp = {};
+  S.exp[ai] = !S.exp[ai];
+  try { lbKeymapRender(); } catch (e) {}
+}
 function lbKmSteamBlockHtml(){
   var S = LB_KM_STEAM;
   var h = '<div class="lb-km-sblk">';
@@ -51450,7 +51855,24 @@ function lbKmSteamBlockHtml(){
   if (S.st === 'err'){ h += '<div class="lb-km-empty">读取失败：' + escapeHtml(S.err) + '</div></div>'; return h; }
   var items = (S.data && S.data.items) || [];
   if (!items.length){ h += '<div class="lb-km-empty">配置文件里没有改过的键位</div></div>'; return h; }
+  // v7248：键名 -> 动作名索引（按 profile 对象引用缓存，profile 变了才重建）
+  var _prof = null;
+  try { _prof = lbKeymapProf(); } catch (eP0) { _prof = null; }
+  var _actIdx = (S._actIdx && S._actIdxProf === _prof) ? S._actIdx : null;
+  if (!_actIdx){
+    _actIdx = lbKmSteamActIndex();
+    S._actIdx = _actIdx; S._actIdxProf = _prof;
+  }
   var order = [], grp = {};
+  // v7250：写回数据准备（把每行的「手柄组合 + 候选功能」收集起来）
+  //   用户口径：写回 = 把勾选的项**填进界面**（键位配置的手柄列），不是写 VDF。
+  //   一个输出键可能对应多个功能 ⇒ 写回面板里逐个选。
+  //   ⚠ 必须在**组循环之外**初始化（否则每个组开头都把已收集的行清空，只剩最后一组）。
+  //   键池不用自建缓存：lbKeymapDevKeys 自己有 LB_KEYMAP_KCACHE，归一 111 项开销可忽略。
+  var _wbPool = lbKmSteamPadPool();
+  S._wbPool = _wbPool;
+  S._wbRows = [];
+  var _wbSeq = 0;
   for (var i = 0; i < items.length; i++){
     var it = items[i];
     // v7228（用户口径「同一个按键里的键位应该都显示在一个组里，比如不应该有多个触摸板组」）：
@@ -51470,8 +51892,16 @@ function lbKmSteamBlockHtml(){
     //   右侧文字用项目 .lb-km-smode（否则看不出左右 / #id）。physKey 为真但本设备无此键时（lb-km-na）不渲染图标。
     var _pkIco = '';
     try {
-      if (f0.physKey) _pkIco = lbKmKeyViews({ k: [f0.physKey] }, 'pad', 20, true);
-      if (_pkIco && _pkIco.indexOf('lb-km-na') >= 0) _pkIco = '';
+      if (f0.physKey){
+        // v7258：先归一到**实体键本体**（v7092 同源口径），再走项目键帽渲染链
+        var _ikk = lbKmSteamPhysIconKey(f0.physKey);
+        _ikk = lbKeymapSkinKey(_ikk) || _ikk;
+        var _ich = lbKeyChipHtml(lbKeySrc(_ikk), 20, '');
+        // v7245（用户口径「i.lbk-steamdeck_stick_l_press 这些无需着色的」）：
+        //   组标题图标不再继承 `.lb-km-ghead td` 的紫色文字色，胶囊也不染紫（去掉 .cus）；
+        //   色值沿用项目已有的中性色 #c9c9d6（与 .lb-km-sraw 一致）。
+        if (_ich) _pkIco = '<span class="lb-km-kvb" style="color:#c9c9d6">' + _ich + '</span>';
+      }
     } catch (eK0) { _pkIco = ''; }
     // v7234（用户口径「span.lb-km-smode span.lb-km-smode 这种没必要显示」）：
     //   组标题只留【物理源】一个 smode；modeLabel 与它语义重复（互相包含，如「左摇杆」+「摇杆」）时不显示；
@@ -51497,8 +51927,13 @@ function lbKmSteamBlockHtml(){
       if (!_it0.keyName) continue;
       var _at0 = String(_it0.activator || '').replace(/\[\d+\]$/, '');
       var _ak0 = [_it0.gid, _it0.input, _at0, _it0.mode || ''].join('|');
-      if (!_agg[_ak0]){ _agg[_ak0] = { it: _it0, keys: [], idxs: [], writable: false }; _aOrder.push(_ak0); }
+      if (!_agg[_ak0]){ _agg[_ak0] = { it: _it0, keys: [], idxs: [], writable: false, quick: false }; _aOrder.push(_ak0); }
       var _gg = _agg[_ak0];
+      // v7262（用户口径「快捷轮盘那种 无需显示对应的功能，因为语义不是用于功能，而是用于快捷输入」）：
+      //   径向菜单 / 快捷轮盘的输出是**打字用的字母键**（R/E/A/T/W/SPACE…），不是 ARK 功能，
+      //   不能拿它去匹配动作表（否则会误报「待写回 / 已一致」）。
+      //   指纹：input 以 `touch_menu_button_` 开头，或 modeLabel === '径向菜单'（实测 34 条）。
+      if (lbKmSteamQuick(_it0)) _gg.quick = true;
       _gg.keys.push(_it0.keyName);
       _gg.idxs.push(_ix0);
       if (_it0.writable) _gg.writable = true;
@@ -51511,61 +51946,218 @@ function lbKmSteamBlockHtml(){
       var _ik0 = [_gh.it.physKey || '', _gh.it.physSrc || '', _gh.it.inputKey || '',
                   _gh.it.mode || '', _gh.keys.join(',')].join('|');
       if (!_agg2[_ik0]){
-        _agg2[_ik0] = { it: _gh.it, keys: _gh.keys, idxs: _gh.idxs.slice(), writable: _gh.writable };
+        _agg2[_ik0] = { it: _gh.it, keys: _gh.keys, idxs: _gh.idxs.slice(), writable: _gh.writable, quick: !!_gh.quick };
         _a2.push(_ik0);
       } else {
         _agg2[_ik0].idxs = _agg2[_ik0].idxs.concat(_gh.idxs);
         if (_gh.writable) _agg2[_ik0].writable = true;
+        if (_gh.quick) _agg2[_ik0].quick = true;
       }
     }
+    // ===== v7250：写回数据准备 =====
     for (var ai = 0; ai < _a2.length; ai++){
       var _g = _agg2[_a2[ai]];
       var it2 = _g.it;
       var _allOn = true;
       for (var q0 = 0; q0 < _g.idxs.length; q0++){ if (!S.sel[_g.idxs[q0]]){ _allOn = false; break; } }
-      // v7229（用户口径「组合键不是应该直接显示实际的组合键么？」+ 选「去掉两指图标」）：
-      //   chord 行已画出**实际修饰键键帽**（如 [R4][Q]），不再叠加「两指」方式图标 ⇒ 不传 forceMod。
-      //   长按 / 双击 / 释放按压 的方式图标仍由 _modOf 原生输出；普通按压始终无图标。
-      // v7232（用户口径「上轮加的方向图标 不应该放在键位内」）：方向图标放在键帽胶囊**外**（行首），
-      //   用项目 .lb-km-ico 容器 + lbKeyChipHtml 渲染；胶囊内只留 [组合键][输出键帽]。
-      var _inIco = '';
+      // v7239（用户口径「对于配置改键的逻辑来说，主要是手柄按键映射，而不是界面上的按键对应功能；
+      //   所以 i.lbk-controller_button_l1 / i.lbk-touch_tap_hold 这类组合键和操作才是应该放在同一个框架内，
+      //   然后对应映射的键位单独在一个框架内」）：
+      //   语义 = 手柄按键映射。拆成两个框架：
+      //     A 触发源（手柄侧）= 输入方向图标 + 组合键修饰键 + 操作方式图标   → 同一个 .lb-km-kvb
+      //     B 映射结果（键鼠侧）= 输出的键位序列                         → 另一个 .lb-km-kvb
+      //   A→B 之间用项目既有 mdi 箭头 inline 写法（同 app_core.js:31137），不新造样式。
+      var _chipK = function(k){
+        if (!k) return '';
+        try {
+          var kk = lbKeymapSkinKey(k) || k;
+          return lbKeyChipHtml(lbKeySrc(kk), 20, '') || '';
+        } catch (eCk) { return ''; }
+      };
+      var _handH = '';
       try {
-        if (it2.inputKey) _inIco = lbKeyChipHtml(lbKeySrc(it2.inputKey), 20, 'lb-km-ico') || '';
-      } catch (eIco) { _inIco = ''; }
+        // A 侧手柄键：优先输入方向图标（更精确）；无方向图标时用物理键（如摇杆按下 / L4 / L5）。
+        //   edge（触摸板边缘）按用户口径不显示图标（v7235），故排除。
+        var _srcK = it2.inputKey || ((String(it2.input || '') === 'edge') ? '' : (it2.physKey || ''));
+        // v7241（用户口径「你没有用项目原有的逻辑，组合键应该在前面」）：
+        //   严格对齐项目 lbKmKeyFrags._one 的 v7097 顺序（app_core.js:48957 三分支）
+        // v7242（用户口径「i.lbk-touch_tap_hold 这个按照现有规则也应该在前面，你不要挤牙膏，全面检查类似问题」）：
+        //   三分支全部照搬，-- 无组合键时方式图标在**最前**（`else h = _modH + _tail`），
+        //   不能把方式图标一路挂到末尾。
+        var _chordH = _chipK(it2.chordKey);
+        var _mainH = _chipK(_srcK);
+        var _modH = '';
+        var _md2 = lbKmMode(it2.mode || '');
+        // 普通按压（空 mode）与 chord 不出方式图标（v7229 口径）；长按/双击/释放才出
+        if (it2.mode && it2.mode !== 'chord' && _md2 && _md2.ic){
+          _modH = '<span class="lb-km-mod" title="' + _md2.n + '">' + lbKeyChipHtml(_md2.ic, 16, '') + '</span>';
+        }
+        var _hc;
+        if (_modH){
+          if (_chordH && it2.modeOn === 'chord') _hc = _modH + _chordH + _mainH;   // 方式作用在组合键
+          else if (_chordH) _hc = _chordH + _modH + _mainH;                       // 方式作用在主键
+          else _hc = _modH + _mainH;                                             // 无组合键：方式在最前
+        } else {
+          _hc = _chordH + _mainH;
+        }
+        // v7261：手柄输入胶囊去紫（中性灰）；输出键胶囊保留 .cus 紫底
+        if (_hc) _handH = '<span class="lb-km-kvb">' + _hc + '</span>';
+      } catch (eHd) { _handH = ''; }
       var _outH = '';
       try {
-        _outH = lbKmKeyViews({
-          k: _g.keys,
-          mode: it2.mode || '',
-          chord: it2.chordKey || '',
-          modeOn: (it2.chordKey ? 'chord' : '')
-        }, 'pad', 20, true);
-      } catch (eKv) { _outH = ''; }
-      // 无法映射成键帽的项（如 controller_action MOUSE_POSITION）走 lbKmKeyFrags 的 `不适用` 分支 ——
-      // 那不是「设备无此键」，是本区块无法画键帽（v7236：不再回落文本，见下）。
-      // v7236（用户口径「span.lb-km-sraw 这个就不用显示了，已经有键位表示了，具体移动多少也不用了解」）：
-      //   controller_action 的人话文本不再渲染（同行键帽已表达动作，坐标细节不需要）。
-      //   仅当整行没有任何键帽时才用 — 占位，避免空行。
-      if (!_outH || _outH.indexOf('lb-km-na') >= 0) _outH = '';
-      if (!_outH) _outH = '<span class="lb-km-na">—</span>';
-      if (_inIco) _outH = _inIco + ' ' + _outH;
-      // v7238（用户口径「span.lb-km-smode ... 这些都什么意思？我的意思是这里能不显示文字就别显示」）：
-      //   行内不再显示 modeLabel（方向 / 滚轮 / 滚动），信息只留 title。
-      var _cbHtml = '<span class="lb-km-scb' + (_allOn ? ' on' : '') + ((_g.writable) ? '' : ' dis') + '"'
-        + ' role="checkbox" aria-checked="' + (_allOn ? 'true' : 'false') + '"'
-        + ((_g.writable) ? (' onclick="lbKmSteamToggleGroup(\'' + _g.idxs.join(',') + '\',' + (_allOn ? 'false' : 'true') + ')"') : '')
-        + '><i class="mdi mdi-' + (_allOn ? 'checkbox-marked' : 'checkbox-blank-outline') + '"></i></span>';
+        var _oc = '';
+        for (var ki = 0; ki < _g.keys.length; ki++) _oc += _chipK(_g.keys[ki]);
+        if (_oc) _outH = '<span class="lb-km-kvb cus">' + _oc + '</span>';
+      } catch (eOt) { _outH = ''; }
+      var _mapH = (_handH && _outH)
+        ? '<i class="mdi mdi-arrow-right" style="font-size:13px;color:#4a4a5e;vertical-align:middle;margin:0 5px"></i>'
+        : '';
+      var _bodyH = _handH + _mapH + _outH;
+      if (!_bodyH) _bodyH = '<span class="lb-km-na">—</span>';
+      // v7248（用户口径「先实现配置改件里面 显示对应的功能」）：
+      //   该行输出键对应的游戏动作名（多键行去重，最多显示 2 个 + 「等N个」）。
+      // v7262：快捷轮盘行（_g.quick）**不显示功能** —— 语义是快捷输入，不是游戏功能。
+      var _fnH = '';
+      var _fns = [];
+      try {
+        _fns = []; var _seenFn = {};
+        if (!_g.quick){
+          for (var ki2 = 0; ki2 < _g.keys.length; ki2++){
+            var _lst = _actIdx[_g.keys[ki2]] || [];
+            for (var li = 0; li < _lst.length; li++){
+              if (_seenFn[_lst[li].id]) continue;
+              _seenFn[_lst[li].id] = 1; _fns.push(_lst[li]);
+            }
+          }
+        }
+      } catch (eFn) { _fns = []; }
+      // v7250：记录本行写回信息（勾选后才用）
+      // v7257（用户口径「要标识出 哪些配置改键里已经和界面里是一致的」）：
+      //   逐功能比对「本行组合键（chord + 主键）」是否已经在面板的手柄列里 ——
+      //   主键 k 或备选键 alt 任一命中即算一致（用户选定 main_or_alt 口径）。
+      var _wbPk = '', _wantC = (it2.chordKey || ''), _matchN = 0;
+      var _fns2 = [], _ai = -1;
+      try {
+        _wbPk = lbKmSteamPanelKey(it2);
+        for (var fm = 0; fm < _fns.length; fm++){
+          var _pn = null;
+          try { var _ee = lbKeymapEff(_fns[fm].id); _pn = (_ee && _ee.padN) ? lbKmN(_ee.padN) : null; } catch (eM0) { _pn = null; }
+          var _okM = false;
+          if (_pn && _wbPk){
+            if (String(_pn.chord || '') === _wantC){
+              for (var mk = 0; mk < (_pn.k || []).length; mk++) if (_pn.k[mk] === _wbPk){ _okM = true; break; }
+            }
+            if (!_okM){
+              for (var ma = 0; ma < (_pn.alt || []).length; ma++){
+                var _ao = _pn.alt[ma];
+                if (_ao && _ao.k === _wbPk && String(_ao.chord || '') === _wantC){ _okM = true; break; }
+              }
+            }
+          }
+          if (_okM) _matchN++;
+          _fns2.push({ id: _fns[fm].id, nm: _fns[fm].nm, ok: _okM });
+        }
+        _ai = _wbSeq++;
+        S._wbRows.push({
+          ai: _ai, pk: _wbPk, pkOk: !!(_wbPk && _wbPool[_wbPk]),
+          physKey: it2.physKey || '', inputKey: it2.inputKey || '',
+          chord: _wantC, mode: it2.mode || '',
+          keys: _g.keys.slice(), fns: _fns2, matchN: _matchN,
+          idxs: _g.idxs.slice(), allOn: _allOn, quick: !!_g.quick,
+          physLabel: it2.physLabel || '', writable: !!_g.writable
+        });
+      } catch (eWb0) {}
+      // v7262（用户口径「这些我都不知道哪些键一致啊？」+「行内功能名按状态着色」）：
+      //   每个功能名单独着色 —— 已一致的变绿 + 小勾，待写回保持灰（在 _fns2 算完之后才能渲染）。
+      if (_fns2.length){
+        var _fp = [];
+        for (var _fi = 0; _fi < _fns2.length && _fi < 2; _fi++){
+          var _fo = _fns2[_fi];
+          _fp.push(_fo.ok
+            ? ('<span class="lb-km-sfn-ok"><i class="mdi mdi-check"></i>' + escapeHtml(_fo.nm) + '</span>')
+            : escapeHtml(_fo.nm));
+        }
+        _fnH = ' <span class="lb-km-smode">' + _fp.join(' / ')
+             + (_fns2.length > 2 ? (' 等' + _fns2.length + '个') : '') + '</span>';
+      }
+      // v7260（用户口径「span.lb-km-scb span.lb-km-swb 这两种合并成同一个控件」+「这些要右对齐」）：
+      //   左侧勾选框 + 一致性状态标签 → **合并为行尾唯一控件**（右对齐）：
+      //     · 已全部一致 → 绿「已一致」，不可点（写回不会有变化）
+      //     · 其余       → 可点勾选框（图标示勾选态）+ 短状态文字（待写回 / N/M 已一致）
+      var _oneH = '';
+      var _expBtnH = '';
+      var _expRowH = '';
+      try {
+        if (_g.quick){
+          // v7262：快捷轮盘 —— 输出是打字用的字母键，不对应游戏功能 ⇒ 不参与一致性判定、不可写回
+          _oneH = '<span class="lb-km-sone qk" title="快捷轮盘：输出的是打字 / 快捷输入用的按键，不对应游戏功能">'
+            + '<i class="mdi mdi-gesture-tap"></i>快捷输入</span>';
+        } else {
+        var _canPick = !!_g.writable;
+        var _pick = (_canPick ? (' onclick="lbKmSteamToggleGroup(\'' + _g.idxs.join(',') + '\',' + (_allOn ? 'false' : 'true') + ')"') : '');
+        var _allSame = !!(_wbPk && _fns2.length && _matchN >= _fns2.length);
+        // v7262（用户口径「这些我都不知道哪些键一致啊？」）：
+        //   tips 里列出**完整明细**（已一致 / 待写回 逐个点名），不再只是笼统的「部分功能已经…」
+        var _dl = [], _okN = [], _noN = [];
+        for (var _di = 0; _di < _fns2.length; _di++){ (_fns2[_di].ok ? _okN : _noN).push(_fns2[_di].nm); }
+        if (_okN.length) _dl.push('✓ 已一致：' + _okN.join('、'));
+        if (_noN.length) _dl.push('○ 待写回：' + _noN.join('、'));
+        var _det = _dl.length ? ('【一致性明细】\n' + _dl.join('\n')) : '';
+        if (_allSame){
+          _oneH = '<span class="lb-km-sone ok"' + (_det ? (' title="' + lbAttr(_det) + '"') : ' title="手柄列已经就是这套组合键，写回不会有变化"') + '>'
+            + '<i class="mdi mdi-check-circle"></i>已一致</span>';
+        } else {
+          var _lab = '';
+          var _tip = _det || '没有对应的面板功能';
+          if (_fns2.length){
+            if (_matchN === 0){ _lab = '待写回'; }
+            else { _lab = (_matchN + '/' + _fns2.length + ' 已一致'); }
+          }
+          _oneH = '<span class="lb-km-sone cb' + (_allOn ? ' on' : '') + (_canPick ? '' : ' dis') + '"'
+            + ' role="checkbox" aria-checked="' + (_allOn ? 'true' : 'false') + '"'
+            + (_tip ? (' title="' + lbAttr(_tip) + '"') : '') + _pick + '>'
+            + '<i class="mdi mdi-' + (_allOn ? 'checkbox-marked' : 'checkbox-blank-outline') + '"></i>'
+            + (_lab ? escapeHtml(_lab) : '') + '</span>';
+        }
+        // v7262：多功能的行给一个「展开明细」小箭头（单功能无需展开）
+        if (_fns2.length > 1){
+          var _expOpen = !!(_ai >= 0 && S.exp && S.exp[_ai]);
+          _expBtnH = '<span class="lb-km-sone exp" role="button"'
+            + ' title="' + (_expOpen ? '收起一致性明细' : '展开一致性明细（哪些功能已一致）') + '"'
+            + ' onclick="lbKmSteamToggleExp(' + _ai + ')">'
+            + '<i class="mdi mdi-chevron-' + (_expOpen ? 'up' : 'down') + '"></i></span>';
+          if (_expOpen){
+            var _eh = '';
+            if (_okN.length) _eh += '<div class="lb-km-exp-line"><span class="lb-km-exp-tag ok">'
+              + '<i class="mdi mdi-check-circle"></i>已一致 ' + _okN.length + '</span>' + escapeHtml(_okN.join('、')) + '</div>';
+            if (_noN.length) _eh += '<div class="lb-km-exp-line"><span class="lb-km-exp-tag no">'
+              + '<i class="mdi mdi-circle-outline"></i>待写回 ' + _noN.length + '</span>' + escapeHtml(_noN.join('、')) + '</div>';
+            _expRowH = '<tr class="lb-km-row lb-km-exprow"><td colspan="2">' + _eh + '</td></tr>';
+          }
+        }
+        }
+      } catch (eOne) { _oneH = ''; }
+      // v7243（用户口径「能把对应的vdf源码以自定义tips显示出来么？每一个对应独立显示」）：
+      //   每行独立挂 .lb-tipb + title（项目自定义 tips 引擎：#lbTipBox 读 title 按 \n 分行渲染），
+      //   内容 = 该 activator 在 .vdf 里的**原始块**（含 bindings + settings）。
+      //   属性值必须用 lbAttr（v476：escapeHtml 不转义引号，VDF 源码里全是引号）。
+      var _vtip = it2.vdfSrc ? ('【VDF 源码】\n' + it2.vdfSrc) : '';
       h += '<tr class="lb-km-row' + (_allOn ? ' custom' : '') + '"'
-        + (it2.modeLabel ? (' title="' + escapeHtml(it2.modeLabel) + '"') : '') + '>'
-        + '<td class="lb-km-act" style="width:34px;text-align:center">' + _cbHtml + '</td>'
-        + '<td>' + _outH
+        + (it2.modeLabel ? (' title="' + lbAttr(it2.modeLabel) + '"') : '') + '>'
+        + '<td' + (_vtip ? (' class="lb-tipb" title="' + lbAttr(_vtip) + '"') : '') + '>' + _bodyH + _fnH
         + ((_g.writable) ? '' : ' <span class="lb-km-sro">只读</span>') + '</td>'
-        + '</tr>';
+        + '<td class="lb-km-sone-td">' + _expBtnH + _oneH + '</td>'
+        + '</tr>'
+        + _expRowH;
     }
   }
   h += '</table>';
   var n = lbKmSteamSelCount();
-  h += '<div class="lb-km-sfoot">已选 <b>' + n + '</b> 项' + (n ? ' · 写回功能下一版开放' : '') + '</div>';
+  h += '<div class="lb-km-sfoot">已选 <b>' + n + '</b> 项'
+    + (n ? (' <button class="lb-km-sbtn" style="margin-left:8px" onclick="lbKmSteamWbToggle()">'
+        + (LB_KM_STEAM.wb ? '收起写回' : '写回选中项') + '</button>') : '')
+    + '</div>';
+  if (LB_KM_STEAM.wb && n) h += lbKmSteamWbHtml();
   h += '</div>';
   return h;
 }
@@ -51579,7 +52171,7 @@ function lbTipify(root){
 function lbKeymapTableHtml(){
   var conf = lbKeymapConflicts();
   var diff = (LB_KEYMAP_UI.mode === 'diff');
-  var _stmS = diff ? lbKmSteamBlockHtml() : '';   // v7217：只看改动视图顶部挂 Steam 配置改键区块
+  var _stmS = (diff && lbKmSteamDevOk()) ? lbKmSteamBlockHtml() : '';   // v7217 挂载；v7246 加设备匹配（Xbox 等不显示）
   var col = lbKeymapShowCol();
   // v5450（用户口径「物种物品的操作动作去掉分类」）：
   //   分类粒度上移为「每个物种/器械 = 一个分类」⇒ 页面内不再按 g 分组折叠，一律平铺，按名称排序
