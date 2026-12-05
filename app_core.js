@@ -51622,9 +51622,27 @@ function lbKmSteamWbToggle(){
   try { lbKeymapRender(); } catch (e) {}
 }
 function lbKmSteamWbPick(ai, actId){
+  // v7264（用户口径「多功能的要能具体选写回哪几个」）：单选 → **多选切换**。
+  //   wbSel[ai] 由字符串升级为 { actId: 1 }；旧字符串值这里自动兼容。
   var S = LB_KM_STEAM;
   if (!S.wbSel) S.wbSel = {};
-  S.wbSel[ai] = String(actId || '');
+  actId = String(actId || '');
+  if (!actId) return;
+  var cur = S.wbSel[ai];
+  if (typeof cur === 'string'){ var o0 = {}; if (cur) o0[cur] = 1; cur = o0; }
+  if (!cur || typeof cur !== 'object') cur = {};
+  if (cur[actId]) delete cur[actId]; else cur[actId] = 1;
+  S.wbSel[ai] = cur;
+  try { lbKeymapRender(); } catch (e) {}
+}
+// v7264：整行全选 / 全不选
+function lbKmSteamWbPickAll(ai, on){
+  var S = LB_KM_STEAM, r = null;
+  try { (S._wbRows || []).forEach(function(x){ if (x.ai === ai) r = x; }); } catch (e) {}
+  if (!r) return;
+  var o = {};
+  if (on){ for (var i = 0; i < r.fns.length; i++) o[r.fns[i].id] = 1; }
+  S.wbSel[ai] = o;
   try { lbKeymapRender(); } catch (e) {}
 }
 function lbKmSteamWbClose(){
@@ -51633,10 +51651,26 @@ function lbKmSteamWbClose(){
   try { lbKeymapRender(); } catch (e) {}
 }
 // v7257：默认选中的功能 —— 优先「还没一致」的（已一致的选了等于没变化），全一致则取第一个
-function lbKmSteamWbDefault(r){
-  if (!r || !r.fns || !r.fns.length) return '';
-  for (var i = 0; i < r.fns.length; i++) if (!r.fns[i].ok) return r.fns[i].id;
-  return r.fns[0].id;
+// v7264：改为**返回集合**（多选）；有未一致的 ⇒ 全部未一致的默认选中，否则取第一个
+function lbKmSteamWbDefaultSel(r){
+  var o = {};
+  if (!r || !r.fns || !r.fns.length) return o;
+  var _anyNo = false;
+  for (var i = 0; i < r.fns.length; i++){ if (!r.fns[i].ok){ _anyNo = true; break; } }
+  for (var j = 0; j < r.fns.length; j++){
+    if (_anyNo){ if (!r.fns[j].ok) o[r.fns[j].id] = 1; }
+    else if (j === 0) o[r.fns[j].id] = 1;
+  }
+  return o;
+}
+// 该行当前选中的功能集合（兼容：未设 / 旧字符串 / 新对象）
+// ⚠ 必须区分「未设置」(undefined ⇒ 用默认) 与「显式全不选」({} ⇒ 保持空)，否则「全不选」会被默认值盖回去
+function lbKmSteamWbSelSet(r, ai){
+  var o;
+  try { o = (LB_KM_STEAM.wbSel || {})[ai]; } catch (e) { o = undefined; }
+  if (typeof o === 'string'){ var s = {}; if (o) s[o] = 1; return s; }
+  if (o && typeof o === 'object') return o;
+  return lbKmSteamWbDefaultSel(r);
 }
 function lbKmSteamWbHtml(){
   var S = LB_KM_STEAM, rows = S._wbRows || [], sel = S.wbSel || {};
@@ -51665,15 +51699,21 @@ function lbKmSteamWbHtml(){
   // v7257：v7257 一致行数汇总（用户口径「标识出哪些配置改键里已经和界面里是一致的」）
   var _allSame = 0;
   picked.forEach(function(r){ if (r.matchN >= r.fns.length) _allSame++; });
+  // v7264：统计「实际要写回多少个功能」（多选后的真实数量）
+  var _pickTotal = 0;
+  picked.forEach(function(r){
+    var ss = lbKmSteamWbSelSet(r, r.ai);
+    _pickTotal += Object.keys(ss).length;
+  });
   h += '<div class="lb-km-shead" style="cursor:default;background:rgba(167,139,250,.12)">'
      + '<i class="mdi mdi-arrow-down-bold-box" style="color:#a78bfa"></i><b>写回预演</b>'
-     + '<span class="lb-km-smeta">勾选 ' + picked.length + ' 行可写回'
+     + '<span class="lb-km-smeta">勾选 ' + picked.length + ' 行 · 将写回 <b style="color:#c4b5fd">' + _pickTotal + '</b> 个功能'
      + (_allSame ? (' · 其中 <b style="color:#4ade80">' + _allSame + '</b> 行已全部一致') : '')
      + (skipNoKey ? (' · 跳过 ' + skipNoKey + ' 行（面板无此键）') : '')
      + (skipNoFn ? (' · 跳过 ' + skipNoFn + ' 行（无对应功能）') : '') + '</span></div>';
   h += '<table class="lb-km-table lb-km-stable"><tbody>';
   h += '<tr class="lb-km-ghead on"><td style="width:1%;white-space:nowrap">手柄组合 → 输出键</td>'
-     + '<td>写回哪个功能（同一功能被多行写回 ⇒ 首行作主键，其余自动变备选键）</td></tr>';
+     + '<td>写回哪几个功能（<b>可多选</b>：点亮的都会写回；同一功能被多行写回 ⇒ 首行作主键，其余自动变备选键）</td></tr>';
   for (var i = 0; i < picked.length; i++){
     var r = picked[i];
     var srcK = r.inputKey || r.physKey;
@@ -51684,27 +51724,36 @@ function lbKmSteamWbHtml(){
     for (var k2 = 0; k2 < r.keys.length && k2 < 6; k2++) outHtml += chipK(r.keys[k2]);
     if (r.keys.length > 6) outHtml += '<span class="lb-km-sraw">+' + (r.keys.length - 6) + '</span>';
     outHtml += '</span>';
-    var cur = sel[r.ai];
-    if (!cur) cur = lbKmSteamWbDefault(r);
+    var curSet = lbKmSteamWbSelSet(r, r.ai);
+    var _selN = Object.keys(curSet).length;
     var chips = '';
     for (var f2 = 0; f2 < r.fns.length; f2++){
-      var f = r.fns[f2], on = (cur === f.id);
+      var f = r.fns[f2], on = !!curSet[f.id];
       // 已一致的功能：绿色描边 + 对勾，一眼看出「这条不用再写」
-      chips += '<button class="lb-km-sbtn' + (f.ok ? ' lb-km-sfok' : '') + '" style="margin:0 4px 0 0;vertical-align:middle'
-        + (on ? ';background:rgba(167,139,250,.28);border-color:#a78bfa;color:#e8e8f2' : '')
-        + '" title="' + lbAttr(f.ok ? '手柄列已经是这套组合键' : '手柄列还不是这套组合键') + '"'
+      // v7264：选中态 = 紫底 + 实心方框图标（明确表达"会被写回"）
+      chips += '<button class="lb-km-sbtn' + (f.ok ? ' lb-km-sfok' : '') + (on ? ' lb-km-sfsel' : '')
+        + '" style="margin:0 4px 0 0;vertical-align:middle"'
+        + ' title="' + lbAttr((on ? '已选中：会写回' : '未选中：不会写回') + (f.ok ? '（手柄列已经是这套组合键）' : '')) + '"'
         + ' onclick="lbKmSteamWbPick(' + r.ai + ',\'' + lbAttr(f.id) + '\')">'
+        + '<i class="mdi mdi-' + (on ? 'checkbox-marked' : 'checkbox-blank-outline') + '" style="font-size:12px;margin-right:2px"></i>'
         + (f.ok ? '<i class="mdi mdi-check" style="font-size:12px;margin-right:2px"></i>' : '')
         + escapeHtml(f.nm) + '</button>';
     }
     var rowTag = '';
-    if (r.matchN >= r.fns.length) rowTag = '<div style="margin-top:4px"><span class="lb-km-sok"><i class="mdi mdi-check-circle"></i>已全部一致</span></div>';
-    else if (r.matchN > 0) rowTag = '<div style="margin-top:4px"><span class="lb-km-swb">' + r.matchN + '/' + r.fns.length + ' 已一致</span></div>';
+    if (r.matchN >= r.fns.length) rowTag = ' <span class="lb-km-sok"><i class="mdi mdi-check-circle"></i>已全部一致</span>';
+    else if (r.matchN > 0) rowTag = ' <span class="lb-km-swb">' + r.matchN + '/' + r.fns.length + ' 已一致</span>';
+    if (r.fns.length > 1){
+      rowTag += ' <span class="lb-km-smeta" style="margin-left:4px">已选 ' + _selN + '/' + r.fns.length + '</span>';
+      if (_selN > 1) rowTag += ' <span class="lb-km-sbtn" style="margin-left:4px;padding:1px 6px"'
+        + ' onclick="lbKmSteamWbPickAll(' + r.ai + ',0)">全不选</span>';
+      if (_selN < r.fns.length) rowTag += ' <span class="lb-km-sbtn" style="margin-left:4px;padding:1px 6px"'
+        + ' onclick="lbKmSteamWbPickAll(' + r.ai + ',1)">全选</span>';
+    }
     h += '<tr class="lb-km-row">'
       + '<td style="width:1%;white-space:nowrap;vertical-align:middle">' + handHtml
       + ' <i class="mdi mdi-arrow-right" style="font-size:13px;color:#4a4a5e;vertical-align:middle;margin:0 5px"></i> '
       + outHtml + '</td>'
-      + '<td style="vertical-align:middle">' + chips + rowTag + '</td>'
+      + '<td style="vertical-align:middle">' + chips + (rowTag ? ('<div style="margin-top:3px">' + rowTag + '</div>') : '') + '</td>'
       + '</tr>';
   }
   h += '</tbody></table>';
@@ -51734,19 +51783,24 @@ function lbKmSteamWbApply(){
   } catch (eU) {}
   // ── 先归集：**同一功能被多行写回**是合法的（多个键都能触发同一动作）——
   //   第一行作主键，其余作备选键 alt，绝不互相覆盖（用户口径「一个方向对应一堆按键」的反面同理）。
+  // v7264（用户口径「多功能的要能具体选写回哪几个」）：
+  //   一行可勾选**多个功能** ⇒ 逐个 actId 归集（每个 actId 都拿到这一行的组合键）。
   var byAct = {}, order = [], skipped = 0, wbIdx = [];
   for (var i = 0; i < rows.length; i++){
     var r = rows[i];
     if (!r.allOn || !r.pkOk || !r.fns.length) continue;
-    var actId = sel[r.ai];
-    if (!actId) actId = lbKmSteamWbDefault(r);
-    if (!actId){ skipped++; continue; }
-    if (!byAct[actId]){ byAct[actId] = []; order.push(actId); }
-    var dup = false;
-    for (var d = 0; d < byAct[actId].length; d++){
-      if (byAct[actId][d].pk === r.pk && byAct[actId][d].chord === (r.chord || '')){ dup = true; break; }
+    var _set = lbKmSteamWbSelSet(r, r.ai);
+    var _aids = Object.keys(_set);
+    if (!_aids.length){ skipped++; continue; }
+    for (var _ai2 = 0; _ai2 < _aids.length; _ai2++){
+      var actId = _aids[_ai2];
+      if (!byAct[actId]){ byAct[actId] = []; order.push(actId); }
+      var dup = false;
+      for (var d = 0; d < byAct[actId].length; d++){
+        if (byAct[actId][d].pk === r.pk && byAct[actId][d].chord === (r.chord || '')){ dup = true; break; }
+      }
+      if (!dup) byAct[actId].push({ pk: r.pk, chord: r.chord || '' });
     }
-    if (!dup) byAct[actId].push({ pk: r.pk, chord: r.chord || '' });
     wbIdx.push(r.ai);
   }
   var done = 0, clash = 0, altN = 0;

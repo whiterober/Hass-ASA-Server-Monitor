@@ -4528,6 +4528,11 @@ code,kbd,samp{font-family:inherit}
 .lb-km-swb .mdi{font-size:12px;vertical-align:-1px;margin-right:2px}
 .lb-km-sfok{border-color:rgba(74,222,128,.55)!important;color:#a7f3c0!important}
 .lb-km-sfok:hover{background:rgba(74,222,128,.16)!important}
+/* v7264（用户口径「多功能的要能具体选写回哪几个」）：写回预演里的功能 chip 改为多选，
+   选中态 = 紫底 + 亮边；未选中 = 透明（点一下切换） */
+.lb-km-sfsel{background:rgba(167,139,250,.30)!important;border-color:#a78bfa!important;color:#f0edff!important}
+.lb-km-sfsel:hover{background:rgba(167,139,250,.42)!important}
+.lb-km-sfsel.lb-km-sfok{background:rgba(74,222,128,.20)!important;border-color:rgba(74,222,128,.8)!important}
 /* v7259：登录框「自动登录」勾选行（密码只存浏览器密码管理器，本项目不落库） */
 .lb-login-auto{display:flex;align-items:center;gap:7px;font-size:11.5px;color:#8b8b9a;
   margin:0 0 14px;cursor:pointer;user-select:none;line-height:1.4}
