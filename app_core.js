@@ -1826,12 +1826,13 @@ function lbVersionPrompt(newVer, curVer){
 }
 // 服务器列表：后端 /api/servers（唯一事实源 = srv_registry.json）→ localStorage 快照 → 本文件兜底
 // v7100：⚠ 本兜底常量由后端 `GET /api/servers?format=js` 自 srv_registry.json 生成，**请勿手改**；
-//        新增服务器后调用该接口刷新即可（运行时优先用 localStorage 快照，兜底仅在首访且后端不可达时生效）
+//        新增服务器后调用该接口刷新即可（运行时优先用 localStorage 快照与 /api/servers，兜底仅在首访且后端不可达时生效）
+// v7218（用户口径）：已按当前注册表刷新（12 台，含新建 Dra；已归档 TEST 不参与）。
 var LB_FALLBACK_SERVERS = [
   {abbr:'Isl',name:'孤岛',icon:'🏝️'},{abbr:'Sco',name:'焦土',icon:'🔥'},{abbr:'Cen',name:'核心岛',icon:'💎'},
   {abbr:'Abe',name:'畸变',icon:'☢️'},{abbr:'Ext',name:'灭绝',icon:'☄️'},{abbr:'Ast',name:'星耀',icon:'✨'},
   {abbr:'Rag',name:'仙境',icon:'🗼'},{abbr:'Val',name:'瓦尔盖罗',icon:'🌲'},{abbr:'Bob',name:'俱乐部',icon:'🎉'},
-  {abbr:'Los',name:'失落地',icon:'🏰'},{abbr:'Gen',name:'创世',icon:'🧬'}
+  {abbr:'Los',name:'失落地',icon:'🏰'},{abbr:'Gen',name:'创世',icon:'🧬'},{abbr:'Dra',name:'Dra',icon:'🐉'}
 ];
 function lbInitServers(){
   try{
@@ -3985,7 +3986,7 @@ function lbCfgPeerLoad(cb){
     LB_CFG_PEER_CBS = [];
     cbs.forEach(function(f){ try{ f(); }catch(e){} });
   }
-  var srvs = Object.keys(LB_CFG_PORT_FALLBACK).filter(function(s){ return LB_CFG_SRV_HIDE.indexOf(s) < 0; });
+  var srvs = lbCfgSrvAbbrs().filter(function(s){ return LB_CFG_SRV_HIDE.indexOf(s) < 0; });
   var jobs = [];
   srvs.forEach(function(s){ jobs.push([s, 'GUS']); jobs.push([s, 'GAME']); });
   var idx = 0, done = 0;
@@ -5537,6 +5538,14 @@ function lbCfgRowHtml(x, noDefault, fk){
 var LB_CFG_DOMAIN = null;        // null = 尚未拉取；'' = 未配置
 var LB_CFG_DOMAIN_TRIED = false;
 var LB_CFG_PORT_FALLBACK = { Isl: 7777, Sco: 7779, Cen: 7781, Abe: 7783, Ext: 7785, Ast: 7787, Rag: 7789, Val: 7791, Bob: 7775, Los: 7793, Gen: 7795 };
+/* v7218（用户口径 2026-12-11「三处硬编码改成动态取 LB.SERVERS / 注册表」）：
+   自助配置的服务器清单**优先取 LB.SERVERS**（后端 /api/servers ← srv_registry.json，含新建服）；
+   上面的常量只作为「后端不可达 + 无本地快照」时的最后兜底。 */
+function lbCfgSrvAbbrs(){
+  var arr = [];
+  try { arr = (LB.SERVERS || []).map(function(x){ return x && x.abbr; }).filter(Boolean); } catch(e){ arr = []; }
+  return arr.length ? arr : Object.keys(LB_CFG_PORT_FALLBACK);
+}
 function lbCfgAttr(s){
   return String(s === null || s === undefined ? '' : s)
     .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -5555,7 +5564,13 @@ function lbCfgPortOf(srv, gAll){
     if(p) return;
     if(String(x.key || '').trim().toLowerCase() === 'port') p = String(x.value === null || x.value === undefined ? '' : x.value).trim();
   });
-  if(!p) p = String(LB_CFG_PORT_FALLBACK[srv] || '');
+  if(!p){
+    /* v7218：端口兜底也改成动态 —— 优先 LB.SERVERS 里的 port（后端注册表下发），
+       常量只在 LB.SERVERS 没有该服时兜底。 */
+    var _s0 = null;
+    try { _s0 = (LB.SERVERS || []).filter(function(x){ return x && x.abbr === srv; })[0] || null; } catch(e0){ _s0 = null; }
+    p = String((_s0 && _s0.port) || LB_CFG_PORT_FALLBACK[srv] || '');
+  }
   return p;
 }
 function lbCfgEntryCmd(srv, gAll){
@@ -6693,13 +6708,19 @@ function lbUpdConfirmLoad(){
            .then(function(r){ return r.json(); })
            .catch(function(){ return null; });
   } catch (e) { p2 = Promise.resolve(null); }
+  /* v7219：同时刷新 /api/api/status —— 确认浮窗要用它的 cache（每服本地分代）提前判断
+     「目标服是否缺分代」，避免用旧快照误拦/漏拦。 */
+  var p3 = lbSrvCtlFetchW(api + '/api/api/status?t=' + Date.now())
+             .then(function(r){ return r.json(); })
+             .catch(function(){ return null; });
   /* 超时保护：任一请求卡住都不允许无限转圈 */
   var pT = new Promise(function(_, rej){
     setTimeout(function(){ rej(new Error('读取超时（12 秒）')); }, 12000);
   });
-  Promise.race([Promise.all([p1, p2]), pT]).then(function(a){
+  Promise.race([Promise.all([p1, p2, p3]), pT]).then(function(a){
     LB_UPD_CF.data = a[0] || {};
     LB_UPD_CF.news = a[1] || null;
+    if (a[2] && typeof a[2] === 'object') { LB_UPD.api = a[2]; }   /* v7219：分代缓存判据数据源 */
     LB_UPD_CF.busy = false;
     LB_UPD_CF.chkAt = Date.now();
     LB_UPD_CF.ms = LB_UPD_CF.t0 ? (LB_UPD_CF.chkAt - LB_UPD_CF.t0) : 0;
@@ -6745,6 +6766,19 @@ function lbUpdConfirmChk(v){
   if (typeof lbUpdRender === 'function') { try { lbUpdRender(); } catch (e) { } }
 }
 
+/* v7219（用户口径 2026-12-11「根治」）：本次目标服里哪些缺「本地分代缓存」。
+   数据来自 /api/api/status 的 cache（lbUpdFetch 已并行拉取）；无数据时返回 []（不拦，交给后端兜底）。 */
+function lbUpdGenMissingOf(list){
+  try {
+    var A = LB_UPD.api || {};
+    var c = A.cache || {};
+    if (!Object.keys(c).length) return [];
+    var miss = [];
+    (list || []).forEach(function(s){ if (!((c[s] || {}).ready)) miss.push(s); });
+    return miss;
+  } catch (e) { return []; }
+}
+
 function lbUpdConfirmGo(){
   var aa = lbUpdAsaApiState();
   var vk = String(((LB_UPD_CF.data || {}).verKind || {}).kind || 'unknown');
@@ -6757,6 +6791,13 @@ function lbUpdConfirmGo(){
   var _gateOkG = (aa.state === 'ready') || (_hasSvG && vk === 'forced');
   if (_gateOnG && !_gateOkG && !LB_UPD_CF.chk) {
     if (typeof lbToast === 'function') lbToast('库偏移表未就绪：更新游戏本体前请先勾选确认，或点【重新检查】');
+    return;
+  }
+  /* v7219（用户口径 2026-12-11「根治」）：只检查**本次目标服**是否有本地分代
+     —— 原后端按「全服齐备」判，新建一台从未启动的服（Dra）就拦住所有人的本体分发。 */
+  var _missGenG = _hasSvG ? lbUpdGenMissingOf(LB_UPD_CF.sel || []) : [];
+  if (_gateOnG && _missGenG.length && !LB_UPD_CF.chk) {
+    if (typeof lbToast === 'function') lbToast('目标服缺少本地分代缓存：' + _missGenG.join('、') + '（先启动一次生成，或勾选确认强制）');
     return;
   }
   var cb = LB_UPD_CF.cb;
@@ -6916,6 +6957,16 @@ function lbUpdConfirmHtml(){
             + String(aa.text || '').slice(0, 120) + '（' + String(aa.updated || '-') + '）',
         risk: '强行替换 dll 后，若 offsets 与当前游戏版本不匹配，服务器可能起不来'
             + '（已自动备份到 _upd_cache/_apibak，可回滚，但仍会停机返工）' });
+    }
+    /* v7219（用户口径 2026-12-11「根治」）：目标服缺本地分代（新建后从未启动过）——
+       提前在这里点名，不再等点了「确认分发」才被后端拦。其余服不受影响。 */
+    var _missGen2 = _tgHasSv ? lbUpdGenMissingOf(LB_UPD_CF.sel || []) : [];
+    if (_missGen2.length) {
+      _warns.push({ ic: 'mdi-alert-circle-outline',
+        t: '目标服缺少本地分代缓存：' + _missGen2.join('、'),
+        why: '这些服还没有生成 AsaApi 本地分代（通常是新建后从未启动过）',
+        risk: '分发本体后 offsets 与游戏版本不匹配，服务器可能起不来；'
+            + '先启动一次生成分代，或在下方勾选强制（不影响其它已就绪的服）' });
     }
     if (_tgHasZh && !_zrdy0) {
       _warns.push({ ic: 'mdi-download-off-outline',
@@ -7703,6 +7754,7 @@ function lbUpdCbxMini(k, on, txt, dis, tip){
 function lbUpdModsNeed(){
   var M = LB_UPD.mods;
   if (!M || !M.ok) return 0;
+  if (M.policyBroken) return 0;   /* v7213：策略未配置/读取失败 ⇒ 不可分发（与后端安全闸同口径） */
   var base = M.baseFid || {}, n = 0;
   Object.keys(M.servers || {}).forEach(function(sv){
     var si = M.servers[sv] || {};
@@ -7819,6 +7871,14 @@ function lbUpdModsCardHtml(_card){
   if (!M || M.ok === false){
     h += '<div style="color:#6b7280">' + (LB_UPD.loading ? '读取中…' : '未获取') + '</div></div>';
     return h;
+  }
+  if (M.policyBroken){
+    /* v7213：策略未配置/读取失败 —— 不再把磁盘全部 MOD 当「多余」，明确提示去配策略 */
+    h += '<div style="margin-top:6px;border-left:3px solid #f87171;background:rgba(248,113,113,.10);'
+       + 'border-radius:6px;padding:6px 9px;font-size:11.5px;color:#fca5a5;line-height:1.7">'
+       + '<i class="mdi mdi-shield-alert-outline" style="font-size:13px"></i> '
+       + 'MOD 策略未配置或读取失败：无法判断「缺失 / 多余」，本次分发将跳过清理。'
+       + '请到 系统管理 → MOD 策略 检查后保存。</div>';
   }
   var conf = M.conformCount || 0, sc = M.serverCount || 11;
   h += '<div style="color:#9ca3af">符合策略：<b style="color:' + (conf >= sc ? '#4ade80' : '#fbbf24') + '">'
@@ -13396,7 +13456,7 @@ function lbSrvCtlChipsHtml(selObj, toggleFn, smap, officialVer, ipBadFn, badgeFn
       _bootTxt = _bd.getFullYear() + '-' + _p2(_bd.getMonth() + 1) + '-' + _p2(_bd.getDate())
                + ' ' + _p2(_bd.getHours()) + ':' + _p2(_bd.getMinutes());
     })();
-    var ver = d ? lbSrvCtlVer(d.serverVersion || d.version).replace(/^v/i, '') : '';   /* v5981：角标显示该服**实际**版本（ServerVersion），非官方网络值 */
+    var ver = d ? lbSrvCtlVer(d.arkVersion || d.serverVersion || d.version).replace(/^v/i, '') : '';   /* v7214（换口径）：优先该服**实跑版本** arkVersion（后端读日志 ARK Version）；serverVersion/version 仅作旧后端兜底 */
     var mis = !!(_official && ver && ver !== _official);   /* v5980：与官服版本不一致 -> 呼吸外环（底色不变） */
     /* v6162（用户口径·方案 B）：角标版本号看不清 —— 底色加深一号 + 白字 700 + 字号 9.5px + 内边距 4px */
     var _bf = (typeof badgeFn === 'function') ? badgeFn(s, d) : null;
@@ -13427,7 +13487,10 @@ function lbSrvCtlChipsHtml(selObj, toggleFn, smap, officialVer, ipBadFn, badgeFn
        v6312 更正：实测 11 台各自 Saved\\Logs 的「ARK Version」都是 96.9，与 /server-status 一致
        ⇒ serverVersion 是**该服实际运行的版本**（不是全局陈旧值）；
          buildId 是**磁盘上已安装的版本**。两者必须都显示，
-         才能看出「已下载更新但还没重启」（Bob: buildId 035 / 运行 96.9）。 */
+         才能看出「已下载更新但还没重启」（Bob: buildId 035 / 运行 96.9）。
+       v7214（2026-12-11 根因修复）：`ver` 优先取 `arkVersion`（后端直接读日志 ARK Version），
+         serverVersion 仅在旧后端兜底 —— 曾因后端把**官方最新版**回填进 serverVersion，
+         导致 11 台角标全部显示官方版本（实跑 98.28 却显示 101.9）。 */
     var _useBf = !!(_bf && _bf.text);
     var tipFull = (s.name || s.abbr)
                 /* v6732（用户口径）：记录浮窗的地图 TAB（noStatus=true）不显示【状态】—— 该处状态恒未知，无意义 */
@@ -36381,7 +36444,10 @@ function lbLoadThemes(){
             /* v7177：再保留 `color` —— 客户端要把它合并进 ARKBK_SRV_COLOR（跨服路径/在线色），
                否则新建服配色恒回落 #c4b5fd。 */
             return { abbr: x.abbr, name: x.name || x.abbr, icon: x.icon || '',
-                     map: x.map || '', mdi: x.mdi || '', color: x.color || '' };
+                     map: x.map || '', mdi: x.mdi || '', color: x.color || '',
+                     /* v7218（用户口径）：保留端口 —— 「自助配置」的服务器清单与入口命令端口
+                        改成动态取 LB.SERVERS（后端 /api/servers ← 注册表），不再依赖手写常量。 */
+                     port: x.port || '', queryPort: x.queryPort || '', rconPort: x.rconPort || '' };
           });
         });
     }
@@ -70302,7 +70368,9 @@ function lbSrvMgrRender(){
         + (x.enabled
             ? '<span class="lb-tipb" onclick="lbSrvMgrEdit(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #7c3aed;color:#c9bcff"><i class="mdi mdi-pencil"></i> 编辑</span>'
               + '<span class="lb-tipb" onclick="lbSrvMgrArchive(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #444;color:#f59e0b"' + (x.running ? ' title="需先停服"' : '') + '><i class="mdi mdi-archive-arrow-down"></i> 归档</span>'
-            : '<span class="lb-tipb" onclick="lbSrvMgrRestore(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #22c55e;color:#86efac"><i class="mdi mdi-restore"></i> 恢复</span>')
+            : '<span class="lb-tipb" onclick="lbSrvMgrRestore(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #22c55e;color:#86efac"><i class="mdi mdi-restore"></i> 恢复</span>'
+              /* v7217（用户口径「归档项要有清除按钮」）：彻底清除归档项（注册表 + 目录） */
+              + '<span class="lb-tipb" onclick="lbSrvMgrPurge(\'' + x.abbr + '\')" style="cursor:pointer;font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #f8717155;color:#f87171"><i class="mdi mdi-delete-forever"></i> 清除</span>')
         + '</span></div>';
     });
     return h;
@@ -70537,6 +70605,72 @@ function lbSrvMgrArchiveGo(abbr, noPrune){
     LB_SRVMGR.msg = '<span style="color:#4ade80"><i class="mdi mdi-check-circle"></i> 已归档</span> 释放 '
       + lbSrvMgrFmt(pr.bytes) + '（' + (pr.files || 0) + ' 个文件），存档完好';
     var b3 = document.getElementById('lbSrvMgrSub'); if (b3) b3.innerHTML = '';
+    lbSrvMgrLoad(1);
+    try { if (typeof lbLoadThemes === 'function') lbLoadThemes(); } catch(e){}
+  }).catch(function(e){
+    LB_SRVMGR.msg = '<span style="color:#f87171">网络错误：' + escapeHtml(String(e).slice(0, 100)) + '</span>';
+    lbSrvMgrRender();
+  });
+}
+
+/* v7217（用户口径「归档项要有清除按钮」）：彻底清除归档服 —— 注册表条目 + 磁盘目录。
+   两步确认：先预演（目录/占用），再输入缩写确认（输入正确前删除按钮不可点）。后端只允许 enabled=false。 */
+function lbSrvMgrPurge(abbr){
+  var box = document.getElementById('lbSrvMgrSub');
+  if (!box) return;
+  box.innerHTML = '<div style="margin-top:12px;padding:11px 12px;border-radius:9px;background:#1d1d29;border:1px solid #f8717144;font-size:12px;color:#9aa0b5">正在预演清除范围…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/purge_plan' + lbSrvAddAuthQs() + '&server=' + encodeURIComponent(abbr) + '&t=' + Date.now(), { cache: 'no-store' })
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (!j || !j.ok || !j.exists){
+        box.innerHTML = '<div style="margin-top:12px;padding:11px;border-radius:9px;background:#1d1d29;border:1px solid #f8717155;font-size:12px;color:#f87171">无法清除：' + escapeHtml((j && (j.error || j.code)) || '目录不存在') + '</div>';
+        return;
+      }
+      box.innerHTML = '<div style="margin-top:12px;padding:11px 12px;border-radius:9px;background:#1d1d29;border:1px solid #f8717144">'
+        + '<div style="font-size:12.5px;color:#f87171;font-weight:600;margin-bottom:6px"><i class="mdi mdi-delete-forever"></i> 彻底清除 ' + escapeHtml(abbr) + '</div>'
+        + '<div style="font-size:12px;color:#cbd5e1;line-height:1.9">'
+        + '将删除：<b>注册表条目</b> + <b>磁盘目录</b><br>'
+        + '目录：<code style="color:#f87171">' + escapeHtml(j.dir || '') + '</code><br>'
+        + '占用：<b>' + lbSrvMgrFmt(j.bytes) + '</b>（' + (j.files || 0) + ' 个文件）<br>'
+        + '<span style="color:#f87171">此操作不可恢复（存档一并删除）</span>'
+        + '</div>'
+        + '<div style="margin-top:8px"><input id="srvMgrPurgeInp" placeholder="输入 ' + escapeHtml(abbr) + ' 确认" style="width:100%;box-sizing:border-box;padding:6px 9px;border-radius:6px;border:1px solid #444;background:#12121a;color:#ddd;font-size:12.5px" oninput="lbSrvMgrPurgeCheck(\'' + abbr + '\')"></div>'
+        + '<div style="display:flex;gap:8px;margin-top:10px">'
+        + '<span id="srvMgrPurgeBtn" class="lb-tipb" style="cursor:not-allowed;padding:6px 13px;border-radius:6px;background:#3a1d1d;color:#f87171;font-weight:600;font-size:12px;opacity:.5"><i class="mdi mdi-delete-forever"></i> 彻底删除</span>'
+        + '<span class="lb-tipb" onclick="document.getElementById(\'lbSrvMgrSub\').innerHTML=\'\'" style="cursor:pointer;padding:6px 13px;border-radius:6px;border:1px solid #333;color:#bbb;font-size:12px">取消</span>'
+        + '</div></div>';
+    })
+    .catch(function(e){
+      box.innerHTML = '<div style="margin-top:12px;padding:11px;border-radius:9px;background:#1d1d29;border:1px solid #f8717155;font-size:12px;color:#f87171">预演网络错误：' + escapeHtml(String(e).slice(0, 100)) + '</div>';
+    });
+}
+
+function lbSrvMgrPurgeCheck(abbr){
+  var i = document.getElementById('srvMgrPurgeInp');
+  var b = document.getElementById('srvMgrPurgeBtn');
+  if (!i || !b) return;
+  var ok = String(i.value || '').trim() === abbr;
+  b.style.cursor = ok ? 'pointer' : 'not-allowed';
+  b.style.opacity = ok ? '' : '.5';
+  b.style.background = ok ? '#b91c1c' : '#3a1d1d';
+  b.onclick = ok ? function(){ lbSrvMgrPurgeGo(abbr); } : null;
+}
+
+function lbSrvMgrPurgeGo(abbr){
+  var i = document.getElementById('srvMgrPurgeInp');
+  if (!i || String(i.value || '').trim() !== abbr) return;
+  var box = document.getElementById('lbSrvMgrSub');
+  if (box) box.innerHTML = '<div style="margin-top:12px;font-size:12px;color:#f87171">正在删除（大目录约需 10~60 秒）…</div>';
+  fetch(lbSrvCtlApi() + '/api/servers/purge' + lbSrvAddAuthQs(), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ server: abbr, confirm: 'DELETE' })
+  }).then(function(r){ return r.json(); }).then(function(j){
+    if (!j || !j.ok){
+      LB_SRVMGR.msg = '<span style="color:#f87171"><i class="mdi mdi-alert-circle-outline"></i> 清除失败：' + escapeHtml((j && (j.error || j.code)) || '未知') + '</span>';
+      lbSrvMgrRender(); return;
+    }
+    LB_SRVMGR.msg = '<span style="color:#4ade80"><i class="mdi mdi-check-circle"></i> 已清除 ' + escapeHtml(abbr) + '</span> 释放 ' + lbSrvMgrFmt(j.bytes) + '（' + (j.files || 0) + ' 个文件）';
+    var b2 = document.getElementById('lbSrvMgrSub'); if (b2) b2.innerHTML = '';
     lbSrvMgrLoad(1);
     try { if (typeof lbLoadThemes === 'function') lbLoadThemes(); } catch(e){}
   }).catch(function(e){
@@ -70970,7 +71104,7 @@ function lbSrvAddRender(){
   if (s === 1){
     var sn = f.sessionName + (f.abbr ? '' : '');
     body += '<div style="font-size:11.5px;color:#777;margin-bottom:9px">缩写决定目录名 <code style="color:#a78bfa">D:\\ARK Server\\Servers\\&lt;缩写&gt;</code>，建后不可改</div>';
-    body += '<div style="font-size:12px;color:#999;margin-bottom:4px">缩写（2~8 位字母/数字）</div>' + lbSrvAddInp('srvAddAbbr', f.abbr, '2~8 位字母/数字');
+    body += '<div style="font-size:12px;color:#999;margin-bottom:4px">缩写（2~8 位字母/数字，自动首字母大写）</div>' + lbSrvAddInp('srvAddAbbr', f.abbr, '如 Isl（自动首字母大写）');
     body += '<div style="font-size:12px;color:#999;margin-bottom:4px">中文名（可选，用于前端显示）</div>' + lbSrvAddInp('srvAddName', f.name, '可选');
     body += '<div style="font-size:12px;color:#999;margin-bottom:4px">地图</div>' + lbSrvAddMapTabs() + lbSrvAddMapCodeInp();
     body += '<div style="font-size:12px;color:#999;margin-bottom:4px">进服公告</div>' + lbSrvAddMotdInp();
@@ -71113,7 +71247,10 @@ function lbSrvAddRender(){
   if (ab && s === 1){
     ab.focus();
     ab.oninput = function(){
-      var v = (ab.value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      /* v7215（用户口径 2026-12-11）：与既有 11 台同形态 —— 首字母大写 + 其余小写（isl/ISL/iSl → Isl）。
+         原来是无条件 toUpperCase()，新建出来的服会变 ISL，与旧服（Isl/Sco/…）不一致。 */
+      var raw = (ab.value || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 8);
+      var v = raw ? (raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase()) : '';
       if (ab.value !== v) ab.value = v;
       var se = document.getElementById('srvAddSess');
       if (se) se.value = 'Chishibaba9102-Pocalypse(Never Resets)-' + v;
@@ -71181,7 +71318,10 @@ function lbSrvAddCollect(){
   function v(id){ var e = document.getElementById(id); return e ? String(e.value || '').trim() : ''; }
   var f = LB_SRVADD.form;
   f.abbr = v('srvAddAbbr') || f.abbr;
-  f.name = v('srvAddName');
+  /* v7220（用户口径 2026-12-11 根因）：name 必须判存 —— step2 起没有 `srvAddName` 输入框，
+     原写法 `v()` 返回空串会**无条件覆盖**用户 step1 填的中文名 ⇒ 建服后 meta.name 落成缩写。
+     与 abbr / port 等字段同口径：DOM 不存在就不动 form 里的原值。 */
+  if (document.getElementById('srvAddName')) f.name = v('srvAddName');
   /* v7165：地图/平台已改为 TAB / 胶囊，不再是 <select>；点选时已直接写回 form，
      故不再从 DOM 读（否则会用不存在的 id 把值清空）。保留 select 式回读仅为兼容旧缓存页面。 */
   if (document.getElementById('srvAddMap')) f.map = v('srvAddMap');

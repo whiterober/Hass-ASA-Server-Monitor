@@ -118,7 +118,7 @@ window.lbAssetFail = function(name){
 </div>
 
 <script>
-var LB_VERSION = 'v20261205-7265';   // v7249：修动作索引中断（alt[].k 字符串形态）
+var LB_VERSION = 'v20261211-7220'; // v7220：新建服中文名不再被第二步清空（step2 起不覆盖 form.name）；Dra 中文名设为龙国
 var LB_DEBUG = /[?&]debug=1/.test(location.search);   // 2026-11-05 P2-4：诊断日志开关，默认关闭；需要排查时给页面加 ?debug=1
 </script>
 <script src="/app_core.min.js?v=v20261205-7265" onerror="lbAssetFail('app_core.min.js')"></script>
