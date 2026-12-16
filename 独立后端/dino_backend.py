@@ -14928,6 +14928,11 @@ def _steamdb_pair_loop():
                 _steamdb_remember(bid, man, st.get('timeupdated'))
             # v6416：顺手把 SteamCMD 日志里的权威配对同步进来
             _steamdb_sync_content_log()
+            # v7223：定时刷新 SteamDB RSS（自带 1 小时 TTL；不打开「拉取指定版本」也能看到新 build）
+            try:
+                _steamdb_builds()
+            except Exception:
+                _sexc('steamdb_rss_loop')
         except Exception:
             _sexc('steamdb_pair_loop')
         time.sleep(STEAMDB_PAIR_INTERVAL)
@@ -14955,10 +14960,11 @@ def _depot_versions(force=False):
         _sexc('depot_local')
     latest_bid, latest_man, latest_at = '', '', 0
     try:
-        _st = _steam_latest_build()
-        latest_bid = str(_st.get('buildid') or '')
-        latest_man = str(_st.get('manifest') or '')
-        latest_at = int(_st.get('timeupdated') or 0)
+        # v7223（根治）：最新 = max(api.steamcmd.net, SteamDB RSS/累积库)，不再单信滞后的 api
+        _lr0 = _latest_release()
+        latest_bid = str(_lr0.get('buildid') or '')
+        latest_man = str(_lr0.get('manifest') or '')
+        latest_at = int(_lr0.get('at') or 0)
     except Exception as e:
         out['err'] = '%s:%s' % (type(e).__name__, str(e)[:100])
     # ② SteamDB RSS
@@ -15868,6 +15874,39 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user, mode=''):
         #   depot（含 depot 1004 = Steamworks 通用运行库 64.7 MB，内容是 _CommonRedist：
         #   DirectX/VCRedist 安装包，**专用服务器用不上**，以前也从未进过分发链）。
         #   这里用**白名单**只复制本体 + 清单，steamcmd 运行库与 steamapps 暂存目录一概不进缓存。
+        # v7223（根治）：latest 模式走匿名 app_update，版本由 Steam 自己决定 ——
+        #   收尾一律用**本次实际下载到的** buildId + depot manifest 写 acf / 入库。
+        #   （此前沿用调用方传入值：上游 api 滞后时那是旧版本的 manifest，会被写进新 buildId 的 acf）
+        if _mode == 'latest':
+            _real_bid, _real_man = '', ''
+            try:
+                _sa = _upd_read_acf(os.path.join(STEAMCMD_STAGE, 'steamapps', UPDATE_ACF_NAME))
+                if _sa.get('ok') and str(_sa.get('buildid') or '').isdigit():
+                    _real_bid = str(_sa['buildid'])
+                    if str(_sa.get('manifest') or '').isdigit():
+                        _real_man = str(_sa['manifest'])
+            except Exception:
+                _sexc('cachepull_stage_acf')
+            if not _real_bid or not _real_man:
+                try:
+                    _STEAMDB_LOG_CACHE['ts'] = 0.0      # 强制重读，别吃 300s 旧缓存
+                    _lm3 = dict(_steamdb_scan_content_log() or {})
+                    if _real_bid:
+                        _m9 = str(_lm3.get(_real_bid) or '')
+                        if _m9.isdigit():
+                            _real_man = _m9
+                    elif _lm3:
+                        _kid = max(_lm3.keys(), key=lambda x: int(x))
+                        if str(_lm3.get(_kid) or '').isdigit():
+                            _real_bid, _real_man = str(_kid), str(_lm3[_kid])
+                except Exception:
+                    _sexc('cachepull_log_pair')
+            if _real_bid:
+                buildid = _real_bid
+            if _real_man:
+                manifest = _real_man
+            if _real_bid or _real_man:
+                _t(u'实际下载：buildId %s · manifest %s' % (buildid or '-', manifest or '-'), 93)
         _n = _cache_copy_tree(_src_dir, UPDATE_CACHE_PATH, only=_SRV_CACHE_STAGE_ALLOW)
         _t(u'回写完成，正在写 acf…（%d 个文件）' % _n, 94)
         try:
@@ -15879,6 +15918,12 @@ def _cache_pull_run(srvuser, manifest, buildid, cred_user, mode=''):
             _sexc('cachepull_acf')
             _t(u'文件已落，但 acf 写入失败', 95, 'fail', repr(e)[:300])
             return
+        # v7223：本次拿到的权威配对入库（拉取完成后「拉取指定版本」列表立刻有清单）
+        try:
+            if _mode == 'latest' and str(buildid or '').isdigit() and str(manifest or '').isdigit():
+                _steamdb_remember(str(buildid), str(manifest), int(time.time()), verified=True)
+        except Exception:
+            _sexc('cachepull_remember')
         try:
             _depot_ver_cache_clear()      # v6425：拉完立刻让版本池反映新缓存
         except Exception:
@@ -16190,6 +16235,90 @@ def _steam_latest_build(force=False):
     return dict(_STEAM_INFO)
 
 
+def _steamdb_builds_cached():
+    """v7223：只读「内存缓存 / steamdb_builds.json」的 SteamDB 版本列表 —— 绝不发网络请求。
+    给 _upd_status 等请求路径用（RSS 抓取最长 25s，不能拖慢接口）。"""
+    try:
+        if _STEAMDB_CACHE.get('list'):
+            return _STEAMDB_CACHE['list']
+    except Exception:
+        pass
+    store = {}
+    try:
+        with open(STEAMDB_BUILDS_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            for _k, _v in (d.get('builds') or {}).items():
+                if isinstance(_v, dict):
+                    store[str(_k)] = {'at': int(_v.get('at') or 0), 'man': str(_v.get('man') or '')}
+                else:
+                    store[str(_k)] = {'at': int(_v or 0), 'man': ''}
+    except Exception:
+        store = {}
+    out = []
+    for _k, _v in store.items():
+        try:
+            out.append({'buildId': str(_k), 'at': int(_v.get('at') or 0),
+                        'man': str(_v.get('man') or '')})
+        except Exception:
+            pass
+    try:
+        out.sort(key=lambda x: -int(x['buildId']))
+    except Exception:
+        pass
+    if out:
+        try:
+            _STEAMDB_CACHE['list'] = out   # 填内存缓存但不动 ts ⇒ 下次 _steamdb_builds() 仍会按 TTL 刷新
+        except Exception:
+            pass
+    return out
+
+
+def _latest_release():
+    """v7223（根治）：统一的「最新已发布 build」入口。
+    根因：`_steam_latest_build()`（api.steamcmd.net）会滞后（实测 2026-12-16 08:24 已发 27425485，
+    该站 Last-Modified 还停在 06:26，仍返回 27369476）⇒ 卡片判「已最新」、自动拉取不触发。
+    口径：api.steamcmd.net 的 buildid 与 SteamDB RSS/累积库的最大 buildId **取最大**；
+    manifest 只取与「该 buildId 配对」的那条（不借旧版本的 manifest），未配对则为空。
+    返回 {'buildid','manifest','at','src','apiBuildId','rssBuildId','err'}"""
+    st = {}
+    try:
+        st = _steam_latest_build() or {}
+    except Exception:
+        st = {}
+    api_bid = str(st.get('buildid') or '')
+    api_man = str(st.get('manifest') or '')
+    try:
+        api_at = int(st.get('timeupdated') or 0)
+    except Exception:
+        api_at = 0
+    rss_bid, rss_man, rss_at = '', '', 0
+    try:
+        for _e in (_steamdb_builds_cached() or []):
+            _b = str((_e or {}).get('buildId') or '')
+            if not _b.isdigit():
+                continue
+            if (not rss_bid) or int(_b) > int(rss_bid):
+                rss_bid = _b
+                rss_man = str((_e or {}).get('man') or '')
+                try:
+                    rss_at = int((_e or {}).get('at') or 0)
+                except Exception:
+                    rss_at = 0
+    except Exception:
+        _sexc('latest_release_rss')
+    bid, man, at, src = api_bid, api_man, api_at, 'steamcmd'
+    if rss_bid.isdigit() and (not api_bid.isdigit() or int(rss_bid) > int(api_bid)):
+        bid, man, at, src = rss_bid, rss_man, rss_at, 'steamdb'
+    elif rss_bid.isdigit() and api_bid.isdigit() and int(rss_bid) == int(api_bid):
+        if rss_man:
+            man = rss_man
+    err = ''
+    if not bid:
+        err = str(st.get('err') or 'no_buildid')
+    return {'buildid': bid, 'manifest': man, 'at': at, 'src': src,
+            'apiBuildId': api_bid, 'rssBuildId': rss_bid, 'err': err}
+
 
 # ===== v7025（阶段 4 用户口径）：更新缓存**自动触发** =====
 #   背景：原来只能人工在「更新」浮窗点「拉取缓存」。阶段 4 = 定期比对 Steam 官方最新 build
@@ -16259,13 +16388,14 @@ def _updcache_auto_once(src='loop'):
         UPDCACHE_AUTO['lastResult'] = reason
         return r
 
-    st = _steam_latest_build()
-    lb = str(st.get('buildid') or '')
-    lm = str(st.get('manifest') or '')
+    # v7223（根治）：与卡片同口径 —— 最新版本 = max(api.steamcmd.net, SteamDB RSS/累积库)
+    lr = _latest_release()
+    lb = str(lr.get('buildid') or '')
+    lm = str(lr.get('manifest') or '')
     r['latestBuild'] = lb
     r['latestManifest'] = lm
-    if st.get('err') or not (lb or lm):
-        return _set('skip', u'Steam 查询失败：' + str(st.get('err') or u'无 buildid/manifest'), False)
+    if lr.get('err') or not (lb or lm):
+        return _set('skip', u'Steam 查询失败：' + str(lr.get('err') or u'无 buildid/manifest'), False)
 
     cache = _upd_cache_status()
     cb = str(cache.get('buildId') or '')
@@ -16367,13 +16497,15 @@ def _upd_status(include_players=False):
     # v6397：缓存卡的「缓存待升级」判据 —— 本地缓存 buildId vs Steam 官方最新 buildId
     _t0 = time.time()
     try:
-        _st = _steam_latest_build()
-        _lb = str(_st.get('buildid') or '')
+        # v7223（根治）：最新版本判定改用统一入口（api.steamcmd.net 可能滞后，需与 SteamDB 取 max）
+        _lr = _latest_release()
+        _lb = str(_lr.get('buildid') or '')
         cache['latestBuildId'] = _lb
-        cache['latestManifest'] = str(_st.get('manifest') or '')
-        cache['latestAt'] = (time.strftime('%Y-%m-%d %H:%M', time.localtime(int(_st.get('timeupdated') or 0)))
-                             if int(_st.get('timeupdated') or 0) else '')
-        cache['latestErr'] = str(_st.get('err') or '')
+        cache['latestManifest'] = str(_lr.get('manifest') or '')
+        cache['latestSrc'] = str(_lr.get('src') or '')
+        cache['latestAt'] = (time.strftime('%Y-%m-%d %H:%M', time.localtime(int(_lr.get('at') or 0)))
+                             if int(_lr.get('at') or 0) else '')
+        cache['latestErr'] = str(_lr.get('err') or '')
         cache['needUpgrade'] = bool(_lb and cbuild and _lb != str(cbuild))
     except Exception as e:
         cache['latestBuildId'] = ''
