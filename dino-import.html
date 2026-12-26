@@ -118,7 +118,7 @@ window.lbAssetFail = function(name){
 </div>
 
 <script>
-var LB_VERSION = 'v20261211-7220'; // v7220：新建服中文名不再被第二步清空（step2 起不覆盖 form.name）；Dra 中文名设为龙国
+var LB_VERSION = 'v20261227-7225'; // v7225：按 MccPanel P135 契约改独立窗顶条拖动/双击最大化（20px 隐形条 cursor:move + mousedown/mousemove/dblclick → mcc-panel-drag-start / mcc-panel-toggle-max）；v7224 右下角贴角按钮组保留
 var LB_DEBUG = /[?&]debug=1/.test(location.search);   // 2026-11-05 P2-4：诊断日志开关，默认关闭；需要排查时给页面加 ?debug=1
 </script>
 <script src="/app_core.min.js?v=v20261205-7265" onerror="lbAssetFail('app_core.min.js')"></script>
@@ -305,5 +305,83 @@ var LB_DEBUG = /[?&]debug=1/.test(location.search);   // 2026-11-05 P2-4：诊�
      加载入口：app_core.js 的 lbUIEnsure()（首次点服务器控制/安全回档/资讯广场/Wiki 入口时注入）。
      回滚：把下面这行注释放开即可恢复"首屏同步加载"行为（其余守卫与占位层留着无害）：
      <script id="lbWikiJs" src="/app_ui.min.js?v=v20261105-6104"></script> -->
+
+<!-- v7224 / v7225：方舟中心独立窗（MccPanel WebView2）窗口控制 —— 仅 window.__mccTrayHost === true 时渲染；普通浏览器不显示任何东西。
+     关闭 × 贴死右下角（右边/下边无边框，与窗口边缘合并）；— 最小化紧挨其左；点击 → postMessage mcc-panel-close / mcc-panel-minimize。
+     v7225（MccPanel P135 契约）：WebView2 的 app-region:drag 在 MccPanel 里无效（WM_NCHITTEST 仍 HTCLIENT）→ 顶部 20px 透明 header 拖拽条（cursor:move；顶部 6 DIP 是窗口缩放边命中不到 DOM，20px 条使有效可拖带 6~20 DIP）改为 JS 监听：按住移动 ≥4px → postMessage mcc-panel-drag-start（宿主 Native.StartCaptionDrag 原生 caption 拖动）；双击 → postMessage mcc-panel-toggle-max（最大化 / 还原切换）。 -->
+<style id="mccWinCtlCss">
+#mccDragBar{position:fixed;top:0;left:0;right:0;height:20px;z-index:2147483001;background:transparent;cursor:move;app-region:no-drag;-webkit-app-region:no-drag}
+#mccWinCtl{position:fixed;right:0;bottom:0;z-index:2147483002;display:none;align-items:stretch;line-height:0;-webkit-app-region:no-drag}
+#mccWinCtl.mcc-on{display:flex}
+#mccWinCtl>button{width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center;padding:0;margin:0;border:0;border-top:1px solid rgba(148,163,184,.34);border-left:1px solid rgba(148,163,184,.34);border-radius:0;background:rgba(17,17,24,.62);color:rgba(203,213,225,.55);cursor:pointer;opacity:.62;-webkit-app-region:no-drag;backdrop-filter:blur(4px);transition:opacity .18s ease,border-color .18s ease,color .18s ease,background .18s ease}
+#mccWinCtl>#mccWinMin{border-top-left-radius:8px}
+#mccWinCtl>button:hover{opacity:1;color:#e5e7eb;background:rgba(30,30,44,.85);border-top-color:rgba(148,163,184,.6)}
+#mccWinCtl>#mccWinClose:hover{color:#fca5a5;background:rgba(127,29,29,.55);border-top-color:rgba(248,113,113,.62)}
+#mccWinCtl>button:active{background:rgba(45,45,62,.9)}
+#mccWinCtl>button:focus-visible{outline:2px solid rgba(167,139,250,.85);outline-offset:-2px;opacity:1}
+</style>
+<header id="mccDragBar" aria-hidden="true"></header>
+<div id="mccWinCtl" role="group" aria-label="窗口控制">
+  <button id="mccWinMin" type="button" title="最小化" aria-label="最小化"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19,13H5V11H19V13Z"/></svg></button>
+  <button id="mccWinClose" type="button" title="关闭窗口" aria-label="关闭窗口"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"/></svg></button>
+</div>
+<script>
+(function(){
+  // 方舟中心独立窗（MccPanel WebView2）窗口控制：宿主注入 window.__mccTrayHost = true 才渲染；普通浏览器移除隐形 header 并直接退出
+  if (window.__mccTrayHost !== true) {
+    var _h = document.getElementById('mccDragBar');
+    if (_h && _h.parentNode) _h.parentNode.removeChild(_h);
+    return;
+  }
+  var ctl = document.getElementById('mccWinCtl');
+  if (!ctl) return;
+  ctl.classList.add('mcc-on');
+  function _mccSend(msg){ try { window.chrome.webview.postMessage(msg); } catch (e) {} }
+  document.getElementById('mccWinMin').addEventListener('click', function(ev){ ev.stopPropagation(); _mccSend({ type: 'mcc-panel-minimize' }); });
+  document.getElementById('mccWinClose').addEventListener('click', function(ev){ ev.stopPropagation(); _mccSend({ type: 'mcc-panel-close' }); });
+  // v7225（MccPanel P135 契约）：隐形条拖动 / 双击最大化 —— 不走 app-region（MccPanel 实测无效，WM_NCHITTEST 仍 HTCLIENT），改 DOM 位移检测 → postMessage
+  var bar = document.getElementById('mccDragBar');
+  if (bar) {
+    var _ds = { down: false, sx: 0, sy: 0 };
+    bar.addEventListener('mousedown', function(ev){
+      if (ev.button !== 0) return;
+      _ds.down = true; _ds.sx = ev.screenX; _ds.sy = ev.screenY;
+      ev.preventDefault();
+    });
+    bar.addEventListener('dblclick', function(ev){
+      ev.preventDefault();
+      _mccSend({ type: 'mcc-panel-toggle-max' });
+    });
+    document.addEventListener('mousemove', function(ev){
+      if (!_ds.down) return;
+      if (ev.buttons === 0) { _ds.down = false; return; }
+      if (Math.abs(ev.screenX - _ds.sx) + Math.abs(ev.screenY - _ds.sy) >= 4) {
+        _ds.down = false;
+        _mccSend({ type: 'mcc-panel-drag-start' });
+      }
+    });
+    document.addEventListener('mouseup', function(){ _ds.down = false; });
+  }
+  // 避让：追踪浮窗 / 底部功能条 / 繁育栏 / 结果面板显示时，按钮组上移到它们上方
+  function _mccPlace(){
+    var minTop = window.innerHeight;
+    var ids = ['lbBreedBar', 'lbFuncBar', 'lbBreedResult', 'lbRankResult', 'lbTrackFloat'];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el) continue;
+      var cs = window.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      var r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.top < minTop) minTop = r.top;
+    }
+    var b = window.innerHeight - minTop;
+    ctl.style.bottom = (b > 0 ? (b + 4) : 0) + 'px';
+  }
+  _mccPlace();
+  window.addEventListener('resize', _mccPlace);
+  setInterval(_mccPlace, 800);
+})();
+</script>
 </body>
 </html>
