@@ -69,7 +69,12 @@ def main():
         w('缺文件: %s / %s' % (htmlp, jsonp))
         dump()
         return
-    html = io.open(htmlp, encoding='utf-8', errors='ignore').read()
+    # 2026-12-29（v7226）：前端已外置（app_core.js 硬编码数组 / app_data.js LB_SPECIAL_NAMES）→ 三文件合并读取
+    html = ''
+    for _hp in ('dino-import.html', 'app_core.js', 'app_data.js'):
+        _p = os.path.join(ROOT, _hp)
+        if os.path.exists(_p):
+            html += io.open(_p, encoding='utf-8', errors='ignore').read() + '\n'
     j = json.load(io.open(jsonp, encoding='utf-8'))
     w('[文件] html %dB | dino_rules.json %dB (ver=%s)' % (
         len(html.encode('utf-8')), os.path.getsize(jsonp), j.get('ver', '?')))

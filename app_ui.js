@@ -9292,7 +9292,7 @@ function lbWikiAgo(ts){
    而本文件自 v6105 起是**按需加载**的 ⇒ 首屏取不到，入口被永久判为不可见。
    约定：**纯配置/纯数据放 app_data.js；本文件只留行为与运行时状态**（LB_MW / LB_MW_IDX / LB_MW_NAMES / LB_MW_TABS 仍留在此处）。 */
 var LB_MW_NAMES = { Isl:'孤岛', Sco:'焦土', Cen:'核心岛', Abe:'畸变', Ext:'灭绝',
-                    Ast:'星耀', Rag:'仙境', Val:'瓦尔盖罗', Los:'失落地', Gen:'创世' };
+                    Ast:'星耀', Rag:'仙境', Val:'瓦尔盖罗', Los:'失落地', Gen:'创世', Dra:'龙之国度' }; // v7227：+Dra 龙之国度
 /* TAB：与物种侧同口径 —— 有原文或有 AI 整理才显示，空块不显示 */
 var LB_MW_TABS = [['OVERVIEW','概览'], ['BIOME','群系'], ['RES','资源'], ['CAVE','洞穴'],
                   ['CREATURE','生物'], ['BOSS','首领'],

@@ -157,6 +157,16 @@ var LB_SPECIAL_NAMES = {
   ,'Iguanodon_Character_BP_Corrupted_Zombie_C': '怨灵禽龙 (Revenant Iguanodon)'
   ,'Therizino_Character_BP_Corrupted_Zombie_C': '怨灵镰刀龙 (Revenant Therizinosaur)'
   ,'Therizino_Character_BP_Corrupted_Zombie_Boss_C': '屈服怨灵镰刀龙 (Succumbed Revenant Therizinosaur)'
+  // v7226（用户口径 2026-12-29）：龙之国度 Dragontopia 12/10 新龙 ×9（ASB 未收录 → 预览组 LB_TEST_EXTRA；中文名取中文 wiki 现行译名）
+  ,'ClassicDragon_Grass_Character_BP_C': '盘根龙 (Silvanor)'
+  ,'ClassicDragon_Crystal_Character_BP_C': '雷晶龙 (Vitryon)'
+  ,'ClassicDragon_Ice_Character_BP_C': '凛霜龙 (Nanuqo)'
+  ,'ClassicDragon_Fire_Character_BP_C': '熔焰龙 (Pyraxus)'
+  ,'DracoPorcupine_Character_BP_C': '棘弹龙 (Zuffin)'
+  ,'Qilin_Character_BP_C': '麒麟 (Qilin)'
+  ,'DracoHydra_Character_BP_C': '晶毒双首龙 (Khoron)'
+  ,'XWing_Character_BP_C': '狂翼龙 (Xeranox)'
+  ,'TitanDragon_Character_BP_C': '德拉索拉克 (Drathorak)'
 };
 
 /* ===== LB_CONT_CAP（外置于 2026-11-05 B1b） ===== */
@@ -605,7 +615,7 @@ var LB_KEYMAP_ACTIONS = [
    按「纯配置/纯数据放 app_data.js，行为与运行时状态留 app_ui.js」的约定迁到此处。 ===== */
 var LB_MW_API = 'https://data.whiterober.ccwu.cc/api/mapwiki/';
 var LB_MW_SLUGS = { Isl:'the-island', Sco:'scorched-earth', Cen:'the-center', Abe:'aberration', Ext:'extinction',
-                    Ast:'astraeos', Rag:'ragnarok', Val:'valguero', Los:'lost-colony', Gen:'genesis' };
+                    Ast:'astraeos', Rag:'ragnarok', Val:'valguero', Los:'lost-colony', Gen:'genesis', Dra:'dragontopia' }; // v7227：+Dra 龙之国度（wikily 中文地图页 dragontopia）
 
 /* ===== v6770：地图宣传片（Steam 商店 HLS，来源 map_videos.json）=====
    hls 需要 hls.js（Chrome/Edge/Firefox）；Safari/iOS 原生支持，直接 src。

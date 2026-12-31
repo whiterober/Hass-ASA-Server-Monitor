@@ -39,8 +39,8 @@ def main():
     w('--- ① 物种库（ASB）---')
     for p in [r'p:\私人共享\ASA\DinoExports\ASA-values.json',
               r'p:\私人共享\ASA\DinoExports\values.json',
-              r'b:\项目\引用\ARKStatsExtractor-dev\ARKBreedingStats\json\values\ASA-values.json',
-              r'b:\项目\引用\ARKStatsExtractor-dev\ARKBreedingStats\json\values\values.json']:
+              os.path.join(ROOT, 'ARKStatsExtractor-dev', 'ARKBreedingStats', 'json', 'values', 'ASA-values.json'),
+              os.path.join(ROOT, 'ARKStatsExtractor-dev', 'ARKBreedingStats', 'json', 'values', 'values.json')]:
         if os.path.exists(p):
             c = raw_contains(p, species, 100)
             w('  %s | %s | mtime=%s' % (p, ('含 ' + species) if c else '不含', time.strftime('%m-%d %H:%M', time.localtime(os.path.getmtime(p)))))
@@ -139,6 +139,19 @@ def main():
         except Exception:
             pass
     w('  扫描 %d 个文件（按 mtime 取最新 30），命中 %d 个：%s' % (scanned, len(hits), ', '.join(hits) if hits else '无'))
+
+    w('--- ⑧ Eagle 图库收录（协作中心 hub 索引）---')
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import eagle_backfill as _EB
+        _es = _EB.eagle_urls(_EB.hub_items())
+        if url and url.lower() in _es:
+            w('  %s -> Eagle: 有' % url)
+        else:
+            w('  %s -> Eagle: 缺（回填: python 流程\\工具\\eagle_backfill.py --apply --url %s）' % (url, url))
+    except Exception as _ex:
+        w('  Eagle 索引查询失败: %r（手动跑 python 流程\\工具\\eagle_backfill.py --check）' % (_ex,))
     w('--- 完成 ---')
     dump()
 

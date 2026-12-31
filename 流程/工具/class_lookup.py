@@ -161,7 +161,7 @@ def main():
     # ASB 通道：引用\ARKStatsExtractor-dev\{ASA-values,values}.json（S0 更新后的物种库，直出 blueprintPath 类名）
     asb_hits = []
     for af in ('ASA-values.json', 'values.json'):
-        p = os.path.join(os.path.dirname(ROOT), '引用', 'ARKStatsExtractor-dev', af)
+        p = os.path.join(ROOT, 'ARKStatsExtractor-dev', af)
         if not os.path.exists(p):
             continue
         try:

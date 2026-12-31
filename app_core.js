@@ -1884,6 +1884,7 @@ var LB_MAP_INFO = {
   Gen:{img:'gen_s', shift:50, mult:8200, oceanImg:'gen_ocean_s', oceanZ:200000, oceanMultLat:21793, oceanShiftLat:49.60, oceanMultLon:21683, oceanShiftLon:49.99}, // 2026-08-12 海图两锚点校准（海潮厅45.9,49.2 + 炮艇56.4,13.7）
   Los:{img:'los_s', shiftLat:49.85, shiftLon:49.96, multLat:8206, multLon:8528}, // 2026-08-12 Wikily 任务点校准（73/73 匹配，原 3200 严重错误）
   Ast:{img:'ast_s', shiftLat:49.40, shiftLon:49.63, multLat:16432, multLon:15879}, // 2026-08-12 Wikily 洞穴校准
+  Dra:{img:'dra_s'}, // v7227：龙之国度（Dragontopia）底图；坐标换算参数未校准（shift/mult 缺省 ⇒ lbWorldToPx 返回 bad 自动跳过打点，不误画）
   Bob:null
 };
 var LB_MAP_BASE = 'https://dino.whiterober.ccwu.cc/maps/'; // 地图底图根目录（CF Pages 打包，maps/）
@@ -33135,6 +33136,16 @@ var LB_TEST_EXTRA = [
   // v492：屈服复生镰刀龙移出预览组（用户 2026-08-30）
   // v6886（用户口径「新幽灵都放到变体里面」）：2026 Fear Ascended 幽灵生物 ×7 移出「预览」组 ——
   //   改靠 LB_SPECIAL_KEYWORDS 的 Ghost 关键词自动收进「变体」组（类名仍在 LB_SPECIAL_NAMES 中 ⇒ 仍在 keys 里，不会消失）
+  // v7226（用户口径 2026-12-29）：龙之国度 Dragontopia 12/10 完整更新新龙 ×9 —— ASB 物种库未收录 → 「预览」组（类名来自 ark.wiki.gg；中文名见 LB_SPECIAL_NAMES）
+  'ClassicDragon_Grass_Character_BP_C',         // 盘根龙 (Silvanor)
+  'ClassicDragon_Crystal_Character_BP_C',       // 雷晶龙 (Vitryon)
+  'ClassicDragon_Ice_Character_BP_C',           // 凛霜龙 (Nanuqo)
+  'ClassicDragon_Fire_Character_BP_C',          // 熔焰龙 (Pyraxus)
+  'DracoPorcupine_Character_BP_C',              // 棘弹龙 (Zuffin)
+  'Qilin_Character_BP_C',                       // 麒麟 (Qilin)
+  'DracoHydra_Character_BP_C',                  // 晶毒双首龙 (Khoron)
+  'XWing_Character_BP_C',                       // 狂翼龙 (Xeranox)
+  'TitanDragon_Character_BP_C'                  // 德拉索拉克 (Drathorak)
 ];
 // v239：强制隐藏（BOSS 不显示，用户确认）：冰原/沙漠/森林泰坦、贝拉；v240 加君王泰坦、恐熊LL
 // v264：IceKaiju/DesertKaiju/ForestKaiju 移出（玩家可拥有的泰坦 BOSS 归特殊，见 LB_HIDDEN_SPECIAL）；FirstFlock/Beyla/KingKaiju/Direbear_LL 保持隐藏

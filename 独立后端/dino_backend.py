@@ -2005,7 +2005,14 @@ def _wiki_log(msg):
 
 def _wiki_fetch_page(url, timeout=18):
     import urllib.request as _u
-    req = _u.Request(url, headers={'User-Agent': WIKI_UA, 'Accept': 'text/html'})
+    # v7227（2026-12-31）：wikily 加 Referer 防爬（缺 Referer 全站 403）→ 自动带同站父路径做 Referer
+    _us = str(url)
+    _ref = _us.rsplit('/', 1)[0] if (_us.count('/') > 3) else ''
+    _hd = {'User-Agent': WIKI_UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'}
+    if _ref:
+        _hd['Referer'] = _ref
+    req = _u.Request(url, headers=_hd)
     r = _u.urlopen(req, timeout=timeout)
     return r.read().decode('utf-8', 'replace')
 
@@ -4619,9 +4626,10 @@ _MW_SLUGS = {
     'Isl': 'the-island', 'Sco': 'scorched-earth', 'Cen': 'the-center', 'Abe': 'aberration',
     'Ext': 'extinction', 'Ast': 'astraeos', 'Rag': 'ragnarok', 'Val': 'valguero',
     'Los': 'lost-colony', 'Gen': 'genesis',
+    'Dra': 'dragontopia',   # v7227：龙之国度（Dragontopia）
 }
 _MW_NAMES = {'Isl': u'孤岛', 'Sco': u'焦土', 'Cen': u'核心岛', 'Abe': u'畸变', 'Ext': u'灭绝',
-             'Ast': u'星耀', 'Rag': u'仙境', 'Val': u'瓦尔盖罗', 'Los': u'失落地', 'Gen': u'创世'}
+             'Ast': u'星耀', 'Rag': u'仙境', 'Val': u'瓦尔盖罗', 'Los': u'失落地', 'Gen': u'创世', 'Dra': u'龙之国度'}
 _MW_VER = 7   # v5899：ark 页地址修正 → 旧缓存失效重抓
 # 块键 -> TAB 中文名（顺序即 TAB 顺序；空块不显示，与物种侧「留空的不显示 TAB」同口径）
 _MW_TABS = (
@@ -4649,13 +4657,13 @@ _MW_BLOCKS = tuple(k for (k, _z) in _MW_TABS)
 #   固定标题硬匹配只能认出孤岛 ⇒ 改为「语义归类」，顺序即优先级（先命中先归类）。
 _MW_TITLE_MAP = (
     ('CAVE',     u'洞穴|神器'),
-    ('RES',      u'资源|物资|材料'),          # 优先于「指南」：「必备资源指南」应归资源
+    ('RES',      u'资源|物资|材料|矿脉|金矿'),          # 优先于「指南」：「必备资源指南」应归资源；v7227 +矿脉|金矿（Dragontopia 元素矿脉/金矿石）
     ('BASE',     u'基地'),
     ('BOSS',     u'首领|竞技场|arena'),
-    ('CREATURE', u'独有生物|关注.*生物'),
-    ('BIOME',    u'区域|群系|地标|地形|环境|生态'),   # 「生物群系」含「群系」⇒ 需排在生物之前
-    ('OVERVIEW', u'独特|特色|机制|气候|天气|神话|外观|模组'),   # 优先于「挑战」：「独特之处与挑战」归概览
-    ('TIPS',     u'生存|技巧|策略|指南|路线|挑战'),
+    ('CREATURE', u'独有生物|关注.*生物|龙巢|巢穴|虚空中的生物'),   # v7227 +龙巢|巢穴|虚空中的生物（Dragontopia）
+    ('BIOME',    u'区域|群系|地标|地形|环境|生态|元素岛'),   # 「生物群系」含「群系」⇒ 需排在生物之前；v7227 +元素岛
+    ('OVERVIEW', u'独特|特色|机制|气候|天气|神话|外观|模组|包含什么'),   # 优先于「挑战」：「独特之处与挑战」归概览；v7227 +包含什么
+    ('TIPS',     u'生存|技巧|策略|指南|路线|挑战|喂食|瞭望塔|前哨'),   # v7227 +喂食|瞭望塔|前哨（Dragontopia）
     ('LORE',     u'探险家笔记|explorer'),
     ('STATS',    u'统计'),
 )
@@ -4668,7 +4676,7 @@ assert set((k for (k, _kw) in _MW_TITLE_MAP)) <= set((k for (k, _z) in _MW_TABS)
 _MW_ARK_PAGES = {
     'Isl': 'The_Island', 'Sco': 'Scorched_Earth', 'Cen': 'The_Center', 'Abe': 'Aberration',
     'Ext': 'Extinction', 'Ast': 'Astraeos', 'Rag': 'Ragnarok', 'Val': 'Valguero',
-    'Los': 'Lost_Colony', 'Gen': 'Genesis:_Part_1',   # v5899：原 'Genesis' 是消歧义页（实测 40KB / 10 个导航标题），真正创世页为 Genesis:_Part_1（836KB / 41 小节）
+    'Los': 'Lost_Colony', 'Gen': 'Genesis:_Part_1', 'Dra': 'Dragontopia',   # v5899：原 'Genesis' 是消歧义页（实测 40KB / 10 个导航标题），真正创世页为 Genesis:_Part_1（836KB / 41 小节）
 }
 _ARK_MAP_SEC = (
     ('OVERVIEW', r'^(?:overview|introduction|unique environmental features|environmental features)\b'),
@@ -4682,7 +4690,8 @@ _ARK_MAP_SEC = (
 )
 # 明确丢弃（导航/模板/FAQ/其他地图）
 _MW_SKIP = (u'精选地图地点', u'热门建筑模板', u'Spawn Containers', u'地图问题',
-            u'探索其他地图', u'野外指南', u'探险家笔记系列')
+            u'探索其他地图', u'野外指南', u'探险家笔记系列',
+            u'切换游戏', u'官方地图', u'模组地图')
 
 
 def _mw_h_segs(raw):

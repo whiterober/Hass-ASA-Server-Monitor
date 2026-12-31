@@ -6,7 +6,7 @@ from urllib.request import Request, urlopen
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))          # b:\项目\Hass ASA Server Monitor
-DEV = os.path.join(os.path.dirname(ROOT), '引用', 'ARKStatsExtractor-dev')
+DEV = os.path.join(ROOT, 'ARKStatsExtractor-dev')
 OUT = os.path.join(HERE, '_last_asb_update.txt')
 try:
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
